@@ -36,3 +36,27 @@ pub(crate) fn normalize_remote_url(input: &str) -> Option<String> {
     }
     Some(format!("https://{host}/{path}"))
 }
+
+pub(crate) fn normalize_repo_input(input: &str) -> Option<String> {
+    let raw = input.trim();
+    let path = [
+        "https://github.com/",
+        "github.com/",
+        "www.github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ]
+    .iter()
+    .find_map(|prefix| raw.strip_prefix(prefix))
+    .unwrap_or(raw);
+    let (owner, repo) = path.split_once('/')?;
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let valid = |segment: &str| {
+        !matches!(segment, "" | "." | "..")
+            && segment.len() <= 100
+            && segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    (valid(owner) && valid(repo)).then(|| format!("https://github.com/{owner}/{repo}"))
+}

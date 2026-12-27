@@ -6,19 +6,51 @@ use crate::{api, state};
 use nacho_contracts::projects::{AddProjectReq, LocalFsListReq, ProjectInfo};
 use nacho_contracts::providers::{ReadEnvKeyReq, ReadEnvKeyRes};
 
-const REVISION: &str = "workspace_path_revision";
-const ERROR: &str = "workspace_folder_error";
-
-fn revision(studio: &StudioState) -> u64 {
-    studio
-        .preferences
-        .get(REVISION)
-        .and_then(Value::as_u64)
-        .unwrap_or_default()
+struct Form {
+    revision: &'static str,
+    error: &'static str,
+    field: &'static str,
+    action: &'static str,
+    button: &'static str,
+    label: &'static str,
+    placeholder: &'static str,
+    icon: &'static str,
 }
 
-fn field_id(studio: &StudioState) -> String {
-    format!("workspace_path-{}", revision(studio))
+const REPO: Form = Form {
+    revision: "workspace_repo_revision",
+    error: "workspace_repo_error",
+    field: "workspace_repo",
+    action: "submit_workspace_repo",
+    button: "project-add-repo",
+    label: "Add repository",
+    placeholder: "owner/repo or GitHub URL",
+    icon: "git-branch",
+};
+
+const FOLDER: Form = Form {
+    revision: "workspace_path_revision",
+    error: "workspace_folder_error",
+    field: "workspace_path",
+    action: "submit_workspace_folder",
+    button: "project-add",
+    label: "Add folder",
+    placeholder: "Folder path",
+    icon: "folder-plus",
+};
+
+impl Form {
+    fn revision(&self, studio: &StudioState) -> u64 {
+        studio
+            .preferences
+            .get(self.revision)
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+    }
+
+    fn field_id(&self, studio: &StudioState) -> String {
+        format!("{}-{}", self.field, self.revision(studio))
+    }
 }
 
 pub(super) fn section(projects: &ProjectsView, studio: &StudioState, mobile: bool) -> UiNode {
@@ -34,24 +66,15 @@ pub(super) fn section(projects: &ProjectsView, studio: &StudioState, mobile: boo
             rows.push(removal::confirmation(project, studio));
         }
     }
-    let mut children = if mobile {
-        vec![section_title(
-            "Workspaces",
-            if rows.is_empty() {
-                "No workspaces are available. Add folders on desktop."
-            } else {
-                "Choose a workspace when starting a new thread. Add folders on desktop."
-            },
-        )]
+    let subtitle = if mobile {
+        "Add a GitHub repository here, then choose a workspace in New Thread."
     } else {
-        vec![
-            section_title(
-                "Local Workspaces",
-                "Add folders here, then choose a workspace in New Thread.",
-            ),
-            add_row(studio),
-        ]
+        "Add local folders or GitHub repositories, then choose a workspace in New Thread."
     };
+    let mut children = vec![section_title("Workspaces", subtitle), repo_add_row(studio)];
+    if !mobile {
+        children.push(folder_add_row(studio));
+    }
     if !rows.is_empty() {
         children.push(nodes::boxed(settings_group_style(), rows));
     }
@@ -59,7 +82,7 @@ pub(super) fn section(projects: &ProjectsView, studio: &StudioState, mobile: boo
 }
 
 fn project_row(project: &ProjectInfo, confirming: bool) -> UiNode {
-    let mut detail = project.root_path.clone();
+    let mut detail = projects::workspace_detail(project);
     if let Some(branch) = &project.git_branch {
         detail.push_str(&format!(" · {branch}"));
     }
@@ -75,21 +98,42 @@ fn project_row(project: &ProjectInfo, confirming: bool) -> UiNode {
         .payload(json!({"project_id": project.id}))
         .build()
     });
-    identity_row("folder", &project.name, &detail, remove)
+    identity_row(
+        projects::workspace_icon(project),
+        &project.name,
+        &detail,
+        remove,
+    )
 }
 
-fn add_row(studio: &StudioState) -> UiNode {
-    let id = field_id(studio);
+fn repo_add_row(studio: &StudioState) -> UiNode {
+    let hint = nodes::text(
+        "Private repositories use your connected GitHub account.",
+        TextSize::Xs,
+        UiTone::Muted,
+    );
+    UiNode::Column {
+        gap: 8,
+        children: vec![add_row(studio, &REPO), hint],
+    }
+}
+
+fn folder_add_row(studio: &StudioState) -> UiNode {
+    add_row(studio, &FOLDER)
+}
+
+fn add_row(studio: &StudioState, form: &Form) -> UiNode {
+    let id = form.field_id(studio);
     let field = UiNode::TextInput {
         field_id: id.clone(),
-        placeholder: "Folder path".into(),
+        placeholder: form.placeholder.into(),
         value: String::new(),
-        icon: Some("folder-plus".into()),
+        icon: Some(form.icon.into()),
         shortcut_hint: None,
         masked: false,
         service: SERVICE.into(),
         plugin_id: ID.into(),
-        submit_action: Some("submit_workspace_folder".into()),
+        submit_action: Some(form.action.into()),
     };
     let input = nodes::boxed(
         NodeStyle {
@@ -98,20 +142,28 @@ fn add_row(studio: &StudioState) -> UiNode {
         },
         vec![field],
     );
-    let add = Action::new("project-add", SERVICE, "submit_workspace_folder")
-        .label("Add workspace")
+    let add = Action::new(form.button, SERVICE, form.action)
+        .label(form.label)
         .fields(&[&id])
         .build();
     let mut children = vec![nodes::justify_row(8, Justify::Between, vec![input, add])];
-    if let Some(error) = studio.preferences.get(ERROR).and_then(Value::as_str) {
+    if let Some(error) = studio.preferences.get(form.error).and_then(Value::as_str) {
         children.push(feedback(error, UiTone::Danger));
     }
     UiNode::Column { gap: 8, children }
 }
 
 pub(super) async fn add<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
+    submit(host, payload, &FOLDER).await
+}
+
+pub(super) async fn add_repo(host: &impl Host, payload: &Value) -> Result<UiActionRes, HostError> {
+    submit(host, payload, &REPO).await
+}
+
+async fn submit(host: &impl Host, payload: &Value, form: &Form) -> Result<UiActionRes, HostError> {
     let studio = state::load(host).await?;
-    let field = field_id(&studio);
+    let field = form.field_id(&studio);
     let input = state::payload_field(payload, &field).or_else(|| {
         (payload["field_id"] == field)
             .then(|| state::payload_string(payload, "value"))
@@ -119,23 +171,35 @@ pub(super) async fn add<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
     });
     let Some(input) = input else {
         return Ok(api::failed(
-            "The folder field has changed. Try again.".into(),
+            "The workspace field has changed. Try again.".into(),
         ));
     };
-    let result = add_folder(host, input.trim()).await;
+    let result = if form.action == REPO.action {
+        let request = AddProjectReq {
+            path: String::new(),
+            name: None,
+            remote_url: Some(input.trim().to_owned()),
+        };
+        call_json(host, services::PROJECTS, "register", &request)
+            .await
+            .map_err(|error| api::clean_error_message(&error.message))
+    } else {
+        add_folder(host, input.trim()).await.map_err(str::to_owned)
+    };
     api::update(host, |current| {
-        if revision(current) != revision(&studio) {
+        if form.revision(current) != form.revision(&studio) {
             return;
         }
         match &result {
             Ok(_) => {
-                current.preferences.remove(ERROR);
-                current
-                    .preferences
-                    .insert(REVISION.into(), json!(revision(&studio).wrapping_add(1)));
+                current.preferences.remove(form.error);
+                current.preferences.insert(
+                    form.revision.into(),
+                    json!(form.revision(&studio).wrapping_add(1)),
+                );
             }
             Err(message) => {
-                current.preferences.insert(ERROR.into(), json!(message));
+                current.preferences.insert(form.error.into(), json!(message));
             }
         }
     })

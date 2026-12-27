@@ -541,7 +541,7 @@ async fn load_stage_inputs<H: Host>(
     let sid = studio.selected_session_id.as_deref();
     let pending = pending::load(host, sid).await;
     let (
-        ((sessions, runtimes), (providers, (projects, slash))),
+        ((sessions, mut runtimes), (providers, (projects, slash))),
         ((loaded_events, history_notice, sync), (services, context)),
     ) = join2(
         join2(
@@ -557,6 +557,9 @@ async fn load_stage_inputs<H: Host>(
         ),
     )
     .await;
+    if sid.is_none() {
+        runtime::reconcile_for_project(&mut runtimes, projects.active.as_ref());
+    }
     let context = resolve_context_label(loaded_events.latest_context(), context);
     let (task_views, expanded_groups) = stage_tasks(host, sid, preloaded).await;
     let pending = pending.filter(|draft| !loaded_events.has_user_after(draft.after_seq));
@@ -1788,7 +1791,11 @@ fn header_identity(data: &HeaderData<'_>) -> Vec<UiNode> {
         ]));
     } else {
         left.push(nodes::header::detail(vec![
-            nodes::icon("folder", 13, UiTone::Muted),
+            nodes::icon(
+                data.project.map_or("globe", projects::workspace_icon),
+                13,
+                UiTone::Muted,
+            ),
             nodes::text(project_name, TextSize::Sm, UiTone::Muted),
             nodes::text("/", TextSize::Sm, UiTone::Muted),
         ]));

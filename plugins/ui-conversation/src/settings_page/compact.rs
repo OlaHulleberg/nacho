@@ -69,15 +69,10 @@ fn hint(view: &NavView<'_>, id: &str) -> Option<String> {
         ),
         "accounts" => Some("Manage shared sign-ins".into()),
         "devices" => Some("Pair a phone or revoke access".into()),
-        "workspaces" if view.mobile => Some(match view.projects.projects.len() {
-            0 => "No workspaces available".into(),
+        "workspaces" => Some(match view.projects.projects.len() {
+            0 => "Add a folder or GitHub repository".into(),
             1 => "1 workspace".into(),
             count => format!("{count} workspaces"),
-        }),
-        "workspaces" => Some(match view.projects.projects.len() {
-            0 => "Add a local folder".into(),
-            1 => "1 local folder".into(),
-            count => format!("{count} local folders"),
         }),
         "attachments" => Some(format!(
             "Keep assistant files for {} days",

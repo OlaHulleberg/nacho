@@ -1,3 +1,6 @@
+use crate::projects;
+use nacho_contracts::projects::ProjectInfo;
+use nacho_contracts::runtime::CAPABILITY_REMOTE_WORKSPACE;
 use nacho_contracts::runtime::{
     GetThreadRuntimeReq, ListRuntimesRes, RuntimeReadiness, RuntimeTarget, ThreadRuntimeRes,
 };
@@ -188,5 +191,45 @@ pub(crate) fn icon(target: &RuntimeTarget) -> &str {
         DEFAULT_ICON
     } else {
         target.icon.as_str()
+    }
+}
+
+pub(crate) fn supports_remote_workspace(target: &RuntimeTarget) -> bool {
+    target
+        .capabilities
+        .iter()
+        .any(|cap| cap == CAPABILITY_REMOTE_WORKSPACE)
+}
+
+pub(crate) fn runtime_can_open(target: &RuntimeTarget, project: Option<&ProjectInfo>) -> bool {
+    project.is_none_or(|project| {
+        projects::is_local(project)
+            || (target.enabled && projects::is_repo_only(project) && supports_remote_workspace(target))
+    })
+}
+
+pub(crate) fn select_for_project(
+    list: &ListRuntimesRes,
+    project: Option<&ProjectInfo>,
+) -> Option<RuntimeTarget> {
+    let default = resolve(list, &default_id(list));
+    if project.is_none_or(projects::is_local) {
+        return Some(default);
+    }
+    list.runtimes
+        .iter()
+        .filter(|target| runtime_can_open(target, project))
+        .min_by_key(|target| {
+            (
+                target.readiness != RuntimeReadiness::Ready,
+                target.id != default.id,
+            )
+        })
+        .cloned()
+}
+
+pub(crate) fn reconcile_for_project(view: &mut RuntimeView, project: Option<&ProjectInfo>) {
+    if let Some(target) = select_for_project(&view.list, project) {
+        view.active = target;
     }
 }

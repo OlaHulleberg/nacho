@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::paths;
-use crate::remotes::{normalize_remote_url, origin_url};
+use crate::remotes::{normalize_repo_input, origin_url};
 use crate::store::{self, StoredProject};
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
@@ -169,16 +169,21 @@ async fn add_project<H: Host>(
         ));
     }
     let remote_url = if root.is_empty() {
-        request.remote_url.as_deref().and_then(normalize_remote_url)
+        Some(
+            request
+                .remote_url
+                .as_deref()
+                .and_then(normalize_repo_input)
+                .ok_or_else(|| {
+                    HostError::new(
+                        "invalid_repo",
+                        "Enter a GitHub repository as owner/repo or a GitHub URL.",
+                    )
+                })?,
+        )
     } else {
         origin_url(host, &root).await
     };
-    if root.is_empty() && remote_url.is_none() {
-        return Err(HostError::new(
-            "invalid_path",
-            "project needs a path or remote URL",
-        ));
-    }
     let mut projects = store::load_projects(host).await?;
     let project = upsert_project(&mut projects, root, remote_url, request.name);
     store::save_projects(host, &projects).await?;

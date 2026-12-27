@@ -234,7 +234,12 @@ async fn run_idle_prompt(
         );
         return report_prompt_error(host, studio, msg).await;
     }
-    start_turn(host, studio, input, resolved).await
+    match start_turn(host, studio, input, resolved).await {
+        Err(error) if error.code == "workspace_unavailable" => {
+            report_prompt_error(host, studio, error.message).await
+        }
+        result => result,
+    }
 }
 
 struct Prompt<'a> {
@@ -661,6 +666,7 @@ async fn prepare_session<H: Host>(
             "Model selection changed. Review it and send again.",
         ));
     }
+    let selection = new_thread_runtime(host).await?;
     let session_id = create_session(host, prompt).await?;
     if let Some(content) = title_request {
         let _ = host
@@ -681,8 +687,8 @@ async fn prepare_session<H: Host>(
     studio.selected_session_id = Some(session_id.clone());
     studio.drawer = "closed".into();
     studio.selected_file = None;
-    bind_project(host, &session_id).await;
-    bind_runtime(host, &session_id).await;
+    bind_project(host, &session_id, &selection).await?;
+    bind_runtime(host, &session_id, selection).await?;
     Ok(session_id)
 }
 
@@ -829,25 +835,65 @@ async fn sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
         .map_or_else(|_| Vec::new(), |response| response.sessions)
 }
 
-async fn bind_project<H: Host>(host: &H, session_id: &str) {
-    let project_id = projects::load(host, None)
-        .await
-        .active
-        .map(|project| project.id)
-        .unwrap_or_default();
-    let request = json!({ "session_id": session_id, "project_id": project_id });
-    let _ = call_json::<_, _, Value>(host, services::PROJECTS, "bind_session", &request).await;
+struct ThreadSelection {
+    project_id: String,
+    runtime_id: String,
+    remote_only: bool,
 }
 
-async fn bind_runtime<H: Host>(host: &H, session_id: &str) {
-    let target = runtime::list(host).await.default_runtime_id;
-    if target.is_empty() {
-        return;
+async fn new_thread_runtime(host: &impl Host) -> Result<ThreadSelection, HostError> {
+    let project = projects::load(host, None).await.active;
+    if project.as_ref().is_some_and(projects::is_unavailable) {
+        return Err(HostError::new(
+            "workspace_unavailable",
+            "This workspace is only available on another device. Choose another workspace.",
+        ));
     }
+    let remote_only = project.as_ref().is_some_and(projects::is_repo_only);
+    let list = runtime::list(host).await;
+    let target = runtime::select_for_project(&list, project.as_ref())
+        .filter(|target| {
+            !remote_only || target.readiness == nacho_contracts::runtime::RuntimeReadiness::Ready
+        })
+        .ok_or_else(|| {
+            HostError::new(
+                "workspace_unavailable",
+                "Remote runtime required. Connect a compatible runtime or choose a local folder.",
+            )
+        })?;
+    Ok(ThreadSelection {
+        remote_only,
+        project_id: project.map(|project| project.id).unwrap_or_default(),
+        runtime_id: target.id,
+    })
+}
+
+async fn bind_project(
+    host: &impl Host,
+    session_id: &str,
+    selection: &ThreadSelection,
+) -> Result<(), HostError> {
+    let request = json!({ "session_id": session_id, "project_id": selection.project_id });
+    let result = call_json::<_, _, Value>(host, services::PROJECTS, "bind_session", &request).await;
+    if selection.remote_only {
+        result?;
+    }
+    Ok(())
+}
+
+async fn bind_runtime(
+    host: &impl Host,
+    session_id: &str,
+    selection: ThreadSelection,
+) -> Result<(), HostError> {
     let request = SetThreadRuntimeReq {
         session_id: session_id.to_owned(),
-        runtime_id: target,
+        runtime_id: selection.runtime_id,
     };
-    let _ =
+    let result =
         call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await;
+    if selection.remote_only {
+        result?;
+    }
+    Ok(())
 }

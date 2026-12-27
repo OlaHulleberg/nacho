@@ -8,9 +8,9 @@ use nacho_contracts::agent::{
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse, HttpStreamReq};
 use nacho_contracts::runtime::{
-    ComputeSessionReq, IntegrationSettingsReq, IntegrationSettingsRes, RegisterRuntimeReq,
-    RemoteGitDiffReq, RuntimeDeployPlan, RuntimeDeploymentInventory, RuntimeReadiness,
-    RuntimeTarget, SetDefaultRuntimeReq, UnregisterRuntimeReq,
+    CAPABILITY_REMOTE_WORKSPACE, ComputeSessionReq, IntegrationSettingsReq, IntegrationSettingsRes,
+    RegisterRuntimeReq, RemoteGitDiffReq, RuntimeDeployPlan, RuntimeDeploymentInventory,
+    RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, UnregisterRuntimeReq,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::AppendEventReq;
@@ -745,7 +745,7 @@ async fn run_turn_synced<H: Host>(
     request: &RunTurnReq,
 ) -> Result<Option<(TurnRes, bool)>, HostError> {
     crate::input_files::stage(host, config, &request.session_id, &request.attachments).await?;
-    let _ = sync::sync_project_workspace(host, config, &request.session_id).await;
+    sync::sync_project_workspace(host, config, &request.session_id).await?;
     if cancel::is_locally_cancelled(host, &request.session_id).await {
         return Err(HostError::new("cancelled", "Stopped before cloud dispatch"));
     }
@@ -1530,7 +1530,13 @@ pub(crate) async fn emit_sidebar_slots_updated<H: Host>(host: &H) {
     let _ = host.emit(topics::UPDATES_CHANGED, Value::Null).await;
 }
 
-fn target(state: TargetState, capabilities: Vec<String>) -> RuntimeTarget {
+fn target(state: TargetState, mut capabilities: Vec<String>) -> RuntimeTarget {
+    if !capabilities
+        .iter()
+        .any(|cap| cap == CAPABILITY_REMOTE_WORKSPACE)
+    {
+        capabilities.push(CAPABILITY_REMOTE_WORKSPACE.into());
+    }
     RuntimeTarget {
         id: RUNTIME_ID.to_owned(),
         plugin_id: ID.to_owned(),

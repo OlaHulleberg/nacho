@@ -74,6 +74,7 @@ async fn ui_action<H: Host>(
         "refresh_devices" | "request_device_revoke" | "cancel_device_revoke" | "confirm_device_revoke"
         | "set_attachment_retention"
         | "submit_workspace_folder"
+        | "submit_workspace_repo"
         | "request_workspace_removal"
         | "cancel_workspace_removal"
         | "confirm_workspace_removal"
@@ -492,8 +493,17 @@ async fn set_runtime<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
     let Some(runtime_id) = state::payload_string(payload, "runtime_id") else {
         return Ok(failed("missing runtime_id".to_owned()));
     };
-    set_default_runtime_id(host, &runtime_id).await?;
     let studio = state::load(host).await?;
+    if studio.selected_session_id.is_none() {
+        let projects = crate::projects::load(host, None).await;
+        let target = crate::runtime::resolve(&crate::runtime::list(host).await, &runtime_id);
+        if !crate::runtime::runtime_can_open(&target, projects.active.as_ref()) {
+            return Ok(failed(
+                "This runtime cannot open the selected workspace.".into(),
+            ));
+        }
+    }
+    set_default_runtime_id(host, &runtime_id).await?;
     if let Some(session_id) = studio.selected_session_id.as_deref() {
         let request = SetThreadRuntimeReq {
             session_id: session_id.to_owned(),
