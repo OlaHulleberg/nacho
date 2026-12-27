@@ -161,3 +161,34 @@ fn sandbox_request(
         git_handle: None,
     })
 }
+
+const MATERIALIZE_FAILURE_PREFIX: &str = "Failed to materialize sandbox attachment: ";
+
+fn script_failure(stderr: &str) -> Option<&str> {
+    let reason = stderr
+        .lines()
+        .last()?
+        .strip_prefix(MATERIALIZE_FAILURE_PREFIX)?;
+    ((1..=32).contains(&reason.len())
+        && reason
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
+    .then_some(reason)
+}
+
+fn materialize_failure(
+    exit_code: i32,
+    stdout: &str,
+    stderr: &str,
+    expected: Option<&str>,
+) -> Option<String> {
+    let reason = if exit_code == 0 {
+        if stdout.lines().last() == expected {
+            return None;
+        }
+        "unexpected_output"
+    } else {
+        script_failure(stderr).unwrap_or("exit")
+    };
+    Some(format!("exit {exit_code}: {reason}"))
+}

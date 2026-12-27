@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use super::*;
 use crate::attachment_upload::{PendingUpload, UploadResult};
@@ -67,8 +67,23 @@ fn storage_and_destinations_are_confined_to_owner_session_and_id() {
 }
 
 fn download(target: &ResolveForSessionRes, data: Vec<u8>, with_length: bool) -> bool {
+    download_response(target, data, with_length, "200 OK")
+        .0
+        .status
+        .success()
+}
+
+fn download_response(
+    target: &ResolveForSessionRes,
+    data: Vec<u8>,
+    with_length: bool,
+    status: &'static str,
+) -> (Output, String) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/file/ticket", server.local_addr().unwrap());
+    let url = format!(
+        "http://{}/file/sentinel-ticket-token",
+        server.local_addr().unwrap()
+    );
     let req = sandbox_request("thread", &url, target).unwrap();
     assert_eq!(req.timeout_ms, 300_000);
     assert_eq!(req.backend, ExecBackendHint::Container);
@@ -77,24 +92,31 @@ fn download(target: &ResolveForSessionRes, data: Vec<u8>, with_length: bool) -> 
     let address = server.local_addr().unwrap();
     let handle = std::thread::spawn(move || {
         let (mut client, _) = server.accept().unwrap();
-        let mut request = [0; 4096];
-        let n = client.read(&mut request).unwrap();
-        if n == 0 {
-            return false;
+        let mut request = String::new();
+        for line in BufReader::new(&client).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            request.push_str(&line);
+            request.push('\n');
         }
-        assert!(request[..n].starts_with(b"GET /file/ticket "));
+        if request.is_empty() {
+            return request;
+        }
+        assert!(request.starts_with("GET /file/sentinel-ticket-token "));
         if with_length {
             write!(
                 client,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
                 data.len()
             )
             .unwrap();
         } else {
-            client.write_all(b"HTTP/1.0 200 OK\r\n\r\n").unwrap();
+            write!(client, "HTTP/1.0 {status}\r\n\r\n").unwrap();
         }
         client.write_all(&data).unwrap();
-        true
+        request
     });
     let output = Command::new("sh")
         .args(["-c", &req.code])
@@ -104,13 +126,82 @@ fn download(target: &ResolveForSessionRes, data: Vec<u8>, with_length: bool) -> 
     let _ = std::net::TcpStream::connect(address);
     let requested = handle.join().unwrap();
     if output.status.success() {
-        assert!(requested);
+        assert!(!requested.is_empty());
         assert_eq!(
-            String::from_utf8(output.stdout).unwrap().trim(),
+            String::from_utf8_lossy(&output.stdout).trim(),
             target.session_path.as_deref().unwrap()
         );
     }
-    output.status.success()
+    (output, requested)
+}
+
+#[test]
+fn attachment_download_sets_a_stable_user_agent() {
+    let data = [0, 255, 42];
+    let file = part("agent.bin", &data).file;
+    let target = destination(&object_key("agent", "thread", &file.id), file);
+    let (output, request) = download_response(&target, data.to_vec(), true, "200 OK");
+    assert!(output.status.success());
+    let headers = request.to_ascii_lowercase();
+    assert!(
+        headers
+            .lines()
+            .any(|line| line == "user-agent: nacho-sandbox-input/1.0")
+    );
+    assert!(!headers.contains("python-urllib"));
+    let path = Path::new(target.session_path.as_ref().unwrap());
+    assert_eq!(std::fs::read(path).unwrap(), data);
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn attachment_download_failures_report_a_safe_reason_without_the_ticket_token() {
+    let file = part("denied.bin", &[1]).file;
+    let target = destination(&object_key("denied", "thread", &file.id), file);
+    let (output, _) =
+        download_response(&target, b"error code: 1010".to_vec(), true, "403 Forbidden");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stderr.trim(),
+        "Failed to materialize sandbox attachment: http_403"
+    );
+    assert!(!stderr.contains("sentinel-ticket-token"));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        materialize_failure(
+            output.status.code().unwrap(),
+            "",
+            &stderr,
+            target.session_path.as_deref()
+        )
+        .as_deref(),
+        Some("exit 1: http_403")
+    );
+    let path = Path::new(target.session_path.as_ref().unwrap());
+    std::fs::remove_dir(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn materialize_failure_only_surfaces_allowlisted_reasons() {
+    let expected = Some("/tmp/file");
+    assert_eq!(materialize_failure(0, "/tmp/file\n", "", expected), None);
+    assert_eq!(
+        materialize_failure(0, "", "", expected).as_deref(),
+        Some("exit 0: unexpected_output")
+    );
+    for (reason, message) in [
+        ("timeout", "exit 1: timeout"),
+        ("https://secret", "exit 1: exit"),
+        ("", "exit 1: exit"),
+        ("abcdefghijklmnopqrstuvwxyz1234567", "exit 1: exit"),
+    ] {
+        let stderr = format!("{MATERIALIZE_FAILURE_PREFIX}{reason}\n");
+        assert_eq!(
+            materialize_failure(1, "", &stderr, expected).as_deref(),
+            Some(message)
+        );
+    }
 }
 
 #[test]

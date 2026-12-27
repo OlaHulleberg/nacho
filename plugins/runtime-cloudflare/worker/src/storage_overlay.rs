@@ -138,6 +138,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn only_the_synced_document_routes_to_agents_md() {
+        assert_eq!(account_path("agents_md", "document"), Some(AGENTS_MD_PATH));
+        assert_eq!(account_path("agents_md", "other"), None);
+    }
+
     fn first_snapshot() -> Value {
         json!({
             "rev": 4,

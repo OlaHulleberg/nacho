@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 use worker::{Env, SqlStorage};
 
-use super::{destination, failed, object_key, r2, sandbox_request};
+use super::{destination, failed, materialize_failure, object_key, r2, sandbox_request};
 use crate::output_ticket::Tickets;
 
 pub(crate) struct FileStore {
@@ -84,10 +84,15 @@ impl FileStore {
             .call_service(services::EXEC, "exec", req)
             .await?
             .parse_json()?;
-        if result.exit_code != 0 || result.stdout.lines().last() != target.session_path.as_deref() {
-            return Err(failed(
-                "Could not download attachment into the Linux sandbox",
-            ));
+        if let Some(reason) = materialize_failure(
+            result.exit_code,
+            &result.stdout,
+            &result.stderr,
+            target.session_path.as_deref(),
+        ) {
+            return Err(failed(&format!(
+                "Could not download attachment into the Linux sandbox ({reason})"
+            )));
         }
         Ok(())
     }
