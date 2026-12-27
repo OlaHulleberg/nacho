@@ -17,6 +17,10 @@ impl BootGate {
         self.0.send_replace(true);
     }
 
+    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+
     pub async fn wait(&self) {
         let _ = self.0.subscribe().wait_for(|open| *open).await;
     }

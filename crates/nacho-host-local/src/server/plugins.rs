@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 type Plugins = Vec<Arc<dyn PluginInstance>>;
 
-pub(super) fn standard(_desktop: bool) -> Plugins {
+pub(super) fn standard(_desktop: bool, gate: tokio::sync::watch::Receiver<bool>) -> Plugins {
     let mut plugins: Plugins = vec![
         Arc::new(session_log::SessionLogNativePlugin::new()),
         Arc::new(llm::LlmNativePlugin::new()),
@@ -54,7 +54,7 @@ pub(super) fn standard(_desktop: bool) -> Plugins {
     plugins.push(Arc::new(nacho_decisions::DecisionsNativePlugin::new()));
     plugins.push(Arc::new(nacho_github::GithubNativePlugin::new()));
     plugins.push(Arc::new(
-        nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::new(),
+        nacho_runtime_cloudflare::RuntimeCloudflareNativePlugin::with_start_gate(gate),
     ));
 
     add_remote_access(&mut plugins, _desktop);

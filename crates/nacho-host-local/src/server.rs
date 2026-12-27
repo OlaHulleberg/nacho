@@ -323,9 +323,10 @@ async fn boot_kernel(
         policy,
     );
     let (desktop, overrides) = profile.into_options();
+    let gate = overrides.gate.subscribe();
     let kernel_control =
         mount_host_capabilities(&kernel, db_path, loader, overrides, desktop).await?;
-    mount_standard_plugins(&kernel, desktop).await?;
+    mount_standard_plugins(&kernel, desktop, gate).await?;
     let rpc = Arc::new(RpcAcpPlugin::new());
     kernel
         .register_plugin(
@@ -464,10 +465,14 @@ async fn mount_host_capabilities(
     Ok(kernel_control)
 }
 
-async fn mount_standard_plugins(kernel: &Kernel, desktop: bool) -> Result<(), KernelError> {
+async fn mount_standard_plugins(
+    kernel: &Kernel,
+    desktop: bool,
+    gate: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), KernelError> {
     if !desktop {
         let (registries, extensions): (Vec<_>, Vec<_>) =
-            plugins::standard(false).into_iter().partition(|p| {
+            plugins::standard(false, gate).into_iter().partition(|p| {
                 p.describe().provides.iter().any(|service| {
                     matches!(
                         service.as_str(),
@@ -482,7 +487,7 @@ async fn mount_standard_plugins(kernel: &Kernel, desktop: bool) -> Result<(), Ke
         kernel.register_plugins(registries).await?;
         return kernel.register_plugins(extensions).await;
     }
-    for plugin in plugins::standard(desktop) {
+    for plugin in plugins::standard(desktop, gate) {
         kernel.register_plugin(plugin, Payload::empty()).await?;
     }
     Ok(())

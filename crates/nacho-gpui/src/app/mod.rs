@@ -232,7 +232,7 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut app = Self::mount_seeded(
+        let app = Self::mount_seeded(
             runtime,
             Session::Injected(backend),
             Some(snapshot),
