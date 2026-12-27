@@ -1,6 +1,7 @@
 mod app_update_plugin;
 mod backend;
 mod controls;
+mod downloads;
 mod host;
 pub(crate) mod ime;
 mod installer;

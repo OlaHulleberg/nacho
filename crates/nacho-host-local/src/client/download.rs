@@ -130,7 +130,8 @@ async fn write(
             if !url.username().is_empty() || url.password().is_some() {
                 return Err(invalid());
             }
-            let client = reqwest::Client::builder()
+            let client = crate::capabilities::http_local::tls::http()
+                .map_err(ClientError::Network)?
                 .https_only(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(30))
@@ -215,6 +216,25 @@ impl UiTransport {
             return Err(invalid());
         }
         Ok(download)
+    }
+
+    pub async fn save_download_with_opener<W, O, F, Fut>(
+        &self,
+        req: &UiActionReq,
+        client: &UiClientContext,
+        open_writer: O,
+    ) -> Result<(nacho_contracts::file_store::AttachmentRef, W, F), ClientError>
+    where
+        W: AsyncWrite + Unpin,
+        O: FnOnce(&nacho_contracts::file_store::AttachmentRef) -> Fut,
+        Fut: Future<Output = Result<(W, F), ClientError>>,
+    {
+        let download = self.request_download(req, Some(client)).await?;
+        let file = download.file.clone();
+        let (writer, handle) = open_writer(&file).await?;
+        let mut writer = writer;
+        write(&mut writer, download).await?;
+        Ok((file, writer, handle))
     }
 
     pub async fn download_image(&self, req: &UiActionReq) -> Result<Vec<u8>, ClientError> {
@@ -314,5 +334,100 @@ mod tests {
         assert_eq!(bytes.len() as u64, size);
         download.file.mime_type = "text/plain".into();
         assert!(write(&mut bytes, download).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod opener_tests {
+    use super::*;
+    use nacho_kernel::{
+        BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance,
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct Source;
+
+    impl PluginInstance for Source {
+        fn describe(&self) -> Manifest {
+            Manifest {
+                id: "source".into(),
+                version: "1.0.0".into(),
+                provides: vec!["files".into()],
+                requires: vec![],
+            }
+        }
+
+        fn mount<'a>(&'a self, ctx: Context, _: Payload) -> BoxFuture<'a, Result<(), KernelError>> {
+            Box::pin(async move {
+                ctx.provide_service("files")?;
+                Ok(())
+            })
+        }
+
+        fn invoke_service<'a>(
+            &'a self,
+            _: &'a str,
+            _: &'a str,
+            input: Payload,
+        ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+            Box::pin(async move {
+                let req: UiActionReq = input.parse_json()?;
+                let encoded = if req.action_id == "short" {
+                    "YQ=="
+                } else {
+                    "YWJj"
+                };
+                Payload::json(&json!({"ok":true, "data":{"download":{
+                    "file":{"id":"a","name":"a.txt","size_bytes":3,"mime_type":"text/plain"},
+                    "bytes_base64":encoded
+                }}}))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn validates_before_open_and_checks_exact_size() {
+        let kernel = Kernel::new();
+        kernel
+            .register_plugin(Arc::new(Source), Payload::empty())
+            .await
+            .unwrap();
+        let transport = UiTransport::InProcess { kernel };
+        let client = UiClientContext::default();
+        let mut req = UiActionReq {
+            surface_id: "item".into(),
+            plugin_id: "source".into(),
+            service: "files".into(),
+            action_id: "download_file".into(),
+            payload: json!({"id":"wrong","name":"a.txt"}),
+        };
+        let mut opened = false;
+        let result = transport
+            .save_download_with_opener(&req, &client, |_| {
+                opened = true;
+                async { Ok((Vec::new(), ())) }
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(!opened);
+        req.payload["id"] = json!("a");
+        let open = |file: &nacho_contracts::file_store::AttachmentRef| {
+            let metadata = file.clone();
+            async move { Ok((Vec::new(), metadata)) }
+        };
+        let (file, bytes, metadata) = transport
+            .save_download_with_opener(&req, &client, open)
+            .await
+            .unwrap();
+        assert_eq!(metadata, file);
+        assert_eq!(bytes, b"abc");
+        req.action_id = "short".into();
+        assert!(
+            transport
+                .save_download_with_opener(&req, &client, open)
+                .await
+                .is_err()
+        );
     }
 }

@@ -1,7 +1,7 @@
 use nacho_contracts::ui::{
     UiActionReq, UiActionRes, UiClientContext, UiSnapshot, UiUpdateRes, UiViewport,
 };
-use nacho_gpui::{UiBackend, UiFuture, UiTransport};
+use nacho_gpui::{SavedFile, UiBackend, UiFuture, UiTransport};
 
 use std::{ffi::c_void, sync::LazyLock};
 use tokio::sync::watch;
@@ -20,6 +20,35 @@ pub(super) struct HostBackend {
 }
 
 impl UiBackend for HostBackend {
+    fn supports_downloads(&self) -> bool {
+        true
+    }
+
+    fn save_download(
+        &self,
+        req: UiActionReq,
+        client: UiClientContext,
+        open: bool,
+    ) -> UiFuture<'_, SavedFile> {
+        Box::pin(super::downloads::save_download(
+            &self.transport,
+            req,
+            client,
+            open,
+        ))
+    }
+
+    fn save_image_bytes(
+        &self,
+        filename: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    ) -> UiFuture<'_, SavedFile> {
+        Box::pin(super::downloads::save_image_bytes(
+            filename, mime_type, bytes,
+        ))
+    }
+
     fn first_frame_rendered(&self) {
         self.gate.open();
     }
