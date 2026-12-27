@@ -475,6 +475,8 @@ fn build_exec_response(
         file_changes: delta.file_changes,
         deleted_files: delta.deleted_files,
         workspace_committed: delta.workspace_committed,
+        workspace_epoch: None,
+        workspace_head_seq: None,
         backend_used: format!("boat-{machine}"),
         pending,
     };
