@@ -101,15 +101,11 @@ pub(super) fn profile_summary(
         return ("Nacho Studio".to_owned(), fallback_sub, fallback_tone);
     };
     match account.status {
-        AccountStatus::SignedIn => {
-            let title = account
-                .identity
-                .clone()
-                .filter(|id| !id.trim().is_empty())
-                .unwrap_or_else(|| account.label.clone());
-            let sub = format!("{} · Signed in", account.label);
-            (title, sub, UiTone::Success)
-        }
+        AccountStatus::SignedIn => (
+            account.label.clone(),
+            "Connected".to_owned(),
+            UiTone::Success,
+        ),
         AccountStatus::SigningIn => (
             account.label.clone(),
             "Signing in...".to_owned(),

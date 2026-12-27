@@ -1,9 +1,13 @@
 use super::*;
 use crate::state::{self, StudioState};
 
-#[allow(clippy::unwrap_used)]
 fn viewport(host: &FakeHost, viewport: &str) -> Value {
-    let request = json!({"client_context":{"viewport":viewport, "form_factor":"desktop"}});
+    render_viewport(host, viewport, "desktop")
+}
+
+#[allow(clippy::unwrap_used)]
+fn render_viewport(host: &FakeHost, viewport: &str, form_factor: &str) -> Value {
+    let request = json!({"client_context":{"viewport":viewport, "form_factor":form_factor}});
     block_on(api::dispatch(host, SERVICE, "render_ui", request)).unwrap()["root"].take()
 }
 
@@ -257,7 +261,8 @@ fn drawer_keeps_account_extensions_and_direct_settings_outside_scroll() {
         json!({"view":"settings","tab":"__index"})
     );
     assert_eq!(settings["type"], "clickable");
-    assert!(settings["children"].to_string().contains("Pat"));
+    assert_drawer_profile(settings, "Workspace", "Connected", "success");
+    assert!(!settings["children"].to_string().contains("Pat"));
     assert!(find(dock, "sidebar-profile-menu").is_none());
     let more = find(dock, "rail-more").unwrap();
     assert_eq!(
@@ -294,5 +299,94 @@ fn workspace_search_describes_portable_and_unavailable_projects() {
     assert_eq!(
         missing["subtitle"],
         "Only available on another device · New thread"
+    );
+}
+
+fn assert_drawer_profile(settings: &Value, title: &str, subtitle: &str, tone: &str) {
+    let labels = &settings["children"][1]["children"];
+    assert_eq!(labels[0]["value"], title);
+    let status = &labels[1]["children"];
+    assert_eq!(status[0]["type"], "status_dot");
+    assert_eq!(status[0]["tone"], tone);
+    assert_eq!(status[0]["size"], 5);
+    assert_eq!(status[1]["value"], subtitle);
+    let text_tone = match tone {
+        "warning" | "danger" => tone,
+        _ => "muted",
+    };
+    assert_eq!(status[1]["tone"], text_tone);
+}
+
+fn account_host(status: &str, identity: &str, detail: Option<&str>) -> FakeHost {
+    FakeHost {
+        accounts: Mutex::new(Some(json!({"accounts":[{
+            "id":"workspace", "plugin_id":"identity", "service":"account", "label":"Workspace",
+            "status":status, "identity":identity, "icon":"user", "detail":detail
+        }]}))),
+        ..Default::default()
+    }
+}
+
+fn assert_profiles(host: &FakeHost, title: &str, subtitle: &str, tone: &str) {
+    let wide = viewport(host, "wide");
+    let menu = find(&wide, "sidebar-profile-menu").unwrap_or(&Value::Null);
+    assert_eq!(menu["label"], title);
+    assert_eq!(menu["subtitle"], subtitle);
+    assert_eq!(menu["status_tone"], tone);
+    for size in ["compact", "medium"] {
+        let root = render_viewport(host, size, "mobile");
+        assert_drawer_profile(
+            find(&root, "rail-settings").unwrap_or(&Value::Null),
+            title,
+            subtitle,
+            tone,
+        );
+    }
+}
+
+#[test]
+fn signed_in_profiles_show_provider_instead_of_identity() {
+    for identity in ["pat@example.test", "provider.example.test"] {
+        let host = account_host("signed_in", identity, None);
+        assert_profiles(&host, "Workspace", "Connected", "success");
+    }
+}
+
+#[test]
+fn collapsed_signed_in_profile_remains_avatar_only() {
+    let host = account_host("signed_in", "pat@example.test", None);
+    let studio = StudioState {
+        sidebar_open: false,
+        ..Default::default()
+    };
+    block_on(state::save(&host, &studio)).unwrap();
+    let root = viewport(&host, "wide");
+    let menu = find(&root, "sidebar-profile-menu").unwrap();
+    assert_eq!(menu["label"], "");
+    assert!(menu["subtitle"].is_null());
+    assert_eq!(menu["status_tone"], "success");
+}
+
+#[test]
+fn profiles_preserve_account_states_and_runtime_fallback() {
+    for (status, detail, title, subtitle, tone) in [
+        ("signing_in", None, "Workspace", "Signing in...", "warning"),
+        ("error", None, "Workspace", "Account error", "danger"),
+        ("error", Some("Expired"), "Workspace", "Expired", "danger"),
+        (
+            "signed_out",
+            None,
+            "Local Workspace",
+            "Not signed in",
+            "muted",
+        ),
+    ] {
+        assert_profiles(&account_host(status, "Pat", detail), title, subtitle, tone);
+    }
+    assert_profiles(
+        &FakeHost::default(),
+        "Nacho Studio",
+        "This machine",
+        "success",
     );
 }

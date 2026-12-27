@@ -60,8 +60,8 @@ fn identity(input: &ThreadListInput<'_>, accounts: &ListAccountsRes) -> UiNode {
         UiTone::Default,
         true,
     )];
-    if matches!(tone, UiTone::Danger | UiTone::Warning) {
-        labels.push(nodes::truncated_label(subtitle, TextSize::Xs, tone, false));
+    if !subtitle.trim().is_empty() {
+        labels.push(status_row(subtitle, tone));
     }
     UiNode::Clickable {
         id: "rail-settings".into(),
@@ -96,6 +96,30 @@ fn identity(input: &ThreadListInput<'_>, accounts: &ListAccountsRes) -> UiNode {
         ],
         context_menu: Vec::new(),
     }
+}
+
+fn status_row(subtitle: String, tone: UiTone) -> UiNode {
+    let sub_tone = if matches!(tone, UiTone::Danger | UiTone::Warning) {
+        tone
+    } else {
+        UiTone::Muted
+    };
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            align: Some(Align::Center),
+            gap: Some(6),
+            overflow: Some(OverflowMode::Hidden),
+            ..Default::default()
+        },
+        vec![
+            UiNode::StatusDot {
+                tone,
+                size: Some(5),
+            },
+            nodes::truncated_label(subtitle, TextSize::Xs, sub_tone, false),
+        ],
+    )
 }
 
 fn dock(
