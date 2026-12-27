@@ -27,6 +27,9 @@ impl Snapshot {
         for (id, state) in self.followups {
             push_followups(ctx, &id, state).await?;
         }
+        if self.seq > 64 && replay.project(ctx, root, None, false).await? == 0 {
+            replay.seed_gap(ctx, root, self.seq).await?;
+        }
         let (_, cursor) = replay.read_until(ctx, root, Some(self.seq)).await?;
         tracker.cursors.insert(root.clone(), cursor);
         let sessions: BTreeSet<_> = tracker

@@ -422,7 +422,28 @@ fn live_context_uses_checkpoint_window_until_harness_reports_one() {
     assert_eq!(resolve_context_label(None, (None, None)), "Enter to send");
 }
 
+#[derive(PartialEq)]
+enum InitialLoadState {
+    Ready,
+    Loading,
+    Failed,
+}
+
+fn initial_load(
+    sync: &nacho_contracts::session::SessionEventSync,
+    empty: bool,
+) -> InitialLoadState {
+    if !empty || sync.head_seq == 0 {
+        InitialLoadState::Ready
+    } else if sync.phase == nacho_contracts::session::SessionEventSyncPhase::Failed {
+        InitialLoadState::Failed
+    } else {
+        InitialLoadState::Loading
+    }
+}
+
 struct StageInputs {
+    initial: InitialLoadState,
     context: String,
     sessions: Vec<SessionMeta>,
     activity: Option<TitleActivity>,
@@ -489,6 +510,29 @@ pub(crate) async fn subagents_fingerprint<H: Host>(
     subagents::cache_fingerprint(&tasks, &expanded, subagents::now_ms())
 }
 
+async fn stage_status(
+    host: &impl Host,
+    sid: Option<&str>,
+    runtimes: &runtime::RuntimeView,
+) -> TurnStatus {
+    if runtimes.active.enabled && runtimes.active.readiness == RuntimeReadiness::Ready {
+        turn_status(host, sid).await
+    } else {
+        TurnStatus::default()
+    }
+}
+
+async fn stage_tasks(
+    host: &impl Host,
+    sid: Option<&str>,
+    preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
+) -> (Vec<TaskView>, BTreeSet<String>) {
+    match preloaded {
+        Some(pair) => pair,
+        None => join2(load_task_views(host, sid), subagents::load_expanded(host)).await,
+    }
+}
+
 async fn load_stage_inputs<H: Host>(
     host: &H,
     studio: &StudioState,
@@ -498,7 +542,7 @@ async fn load_stage_inputs<H: Host>(
     let pending = pending::load(host, sid).await;
     let (
         ((sessions, mut runtimes), (providers, (projects, slash))),
-        ((loaded_events, history_notice), (services, context)),
+        ((loaded_events, history_notice, sync), (services, context)),
     ) = join2(
         join2(
             join2(load_sessions(host, sid), runtime::view(host, sid)),
@@ -516,19 +560,20 @@ async fn load_stage_inputs<H: Host>(
     if sid.is_none() {
         runtime::reconcile_for_project(&mut runtimes, projects.active.as_ref());
     }
-    let status = if runtimes.active.enabled && runtimes.active.readiness == RuntimeReadiness::Ready
-    {
-        turn_status(host, sid).await
+    let context = resolve_context_label(loaded_events.latest_context(), context);
+    let (task_views, expanded_groups) = stage_tasks(host, sid, preloaded).await;
+    let pending = pending.filter(|draft| !loaded_events.has_user_after(draft.after_seq));
+    let initial = initial_load(
+        &sync,
+        history_notice.is_none() && !loaded_events.has_events() && sid.is_some(),
+    );
+    let status = if initial == InitialLoadState::Ready {
+        stage_status(host, sid, &runtimes).await
     } else {
         TurnStatus::default()
     };
-    let context = resolve_context_label(loaded_events.latest_context(), context);
-    let (task_views, expanded_groups) = match preloaded {
-        Some(pair) => pair,
-        None => join2(load_task_views(host, sid), subagents::load_expanded(host)).await,
-    };
-    let pending = pending.filter(|draft| !loaded_events.has_user_after(draft.after_seq));
     StageInputs {
+        initial,
         context,
         sessions,
         activity: load_activity(host, sid).await,
@@ -590,7 +635,8 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
             now_ms,
         ),
     };
-    let has_messages = inputs.history_notice.is_some()
+    let has_messages = inputs.initial != InitialLoadState::Ready
+        || inputs.history_notice.is_some()
         || inputs.loaded_events.has_events()
         || inputs.pending.is_some()
         || inputs.running;
@@ -623,6 +669,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
     Ok((node, frame, info))
 }
 
+#[derive(Default)]
 struct StageExtras {
     stream_draft: Option<String>,
     exec_draft: Option<ExecStreams>,
@@ -640,6 +687,9 @@ async fn load_stage_extras<H: Host>(
     has_messages: bool,
     client_context: Option<&UiClientContext>,
 ) -> Result<StageExtras, HostError> {
+    if inputs.initial != InitialLoadState::Ready {
+        return Ok(StageExtras::default());
+    }
     let load_drawer = has_messages
         && studio.selected_session_id.is_some()
         && (nodes::is_compact(client_context)
@@ -711,7 +761,9 @@ struct StageBuildContext {
 
 fn stage_header(ctx: &StageBuildContext) -> (UiNode, Option<UiNode>) {
     let sid = ctx.studio.selected_session_id.as_deref();
-    let fallback = if ctx.compact {
+    let fallback = if ctx.inputs.initial != InitialLoadState::Ready {
+        "Loading…"
+    } else if ctx.compact {
         "New thread"
     } else {
         "New Thread"
@@ -744,7 +796,47 @@ fn stage_header(ctx: &StageBuildContext) -> (UiNode, Option<UiNode>) {
     (top, banner)
 }
 
+fn initial_frame(ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
+    let (top, banner) = stage_header(&ctx);
+    let body = if ctx.inputs.initial == InitialLoadState::Failed {
+        history::notice(
+            ctx.studio
+                .selected_session_id
+                .as_deref()
+                .unwrap_or_default(),
+        )
+    } else {
+        nodes::boxed(
+            NodeStyle {
+                key: Some("conversation-loading".into()),
+                flex_grow: Some(1),
+                justify: Some(Justify::Center),
+                align: Some(Align::Center),
+                ..Default::default()
+            },
+            vec![UiNode::Spinner {
+                label: Some("Loading thread…".into()),
+                size: Some(18),
+            }],
+        )
+    };
+    build_non_message_frame(
+        ctx.studio.selected_session_id,
+        ctx.live,
+        top,
+        banner,
+        (body, ctx.drawer_nodes),
+    )
+}
+
 fn finalize_chat_stage(cache: &EventsCache, ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
+    if ctx.inputs.initial != InitialLoadState::Ready {
+        return initial_frame(ctx);
+    }
+    ready_stage(cache, ctx)
+}
+
+fn ready_stage(cache: &EventsCache, mut ctx: StageBuildContext) -> (UiNode, CachedChatFrame) {
     let sid = ctx.studio.selected_session_id.as_deref();
     let now_ms = subagents::now_ms();
     let subagents_fp =
@@ -763,16 +855,14 @@ fn finalize_chat_stage(cache: &EventsCache, ctx: StageBuildContext) -> (UiNode, 
     };
     let (top, banner) = stage_header(&ctx);
     if !ctx.has_messages {
-        let hero_node = hero(composer, &ctx.studio, ctx.composer_top, ctx.compact, ctx.form_factor);
-        let (root, mut frame) = build_hero_frame(
-            ctx.studio.selected_session_id,
-            ctx.live,
-            top,
-            banner,
-            (hero_node, ctx.drawer_nodes),
+        let body = hero(
+            composer,
+            &ctx.studio,
+            std::mem::take(&mut ctx.composer_top),
+            ctx.compact,
+            ctx.form_factor,
         );
-        frame.subagents_fp = subagents_fp;
-        return (root, frame);
+        return non_message(ctx, top, banner, body, subagents_fp);
     }
     let earliest_older_seq = ctx.inputs.loaded_events.earliest_older_seq();
     let mut history = ctx.inputs.loaded_events.into_history(&EventsRenderInputs {
@@ -805,7 +895,25 @@ fn finalize_chat_stage(cache: &EventsCache, ctx: StageBuildContext) -> (UiNode, 
     (root, frame)
 }
 
-fn build_hero_frame(
+fn non_message(
+    ctx: StageBuildContext,
+    top: UiNode,
+    banner: Option<UiNode>,
+    body: UiNode,
+    fp: u64,
+) -> (UiNode, CachedChatFrame) {
+    let (root, mut frame) = build_non_message_frame(
+        ctx.studio.selected_session_id,
+        ctx.live,
+        top,
+        banner,
+        (body, ctx.drawer_nodes),
+    );
+    frame.subagents_fp = fp;
+    (root, frame)
+}
+
+fn build_non_message_frame(
     session_id: Option<String>,
     live: LiveDraftState,
     top: UiNode,

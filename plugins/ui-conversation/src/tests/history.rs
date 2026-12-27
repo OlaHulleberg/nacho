@@ -300,3 +300,69 @@ fn compaction_dividers_stay_visible_between_segments_and_after_replay() {
         assert!(!tree.contains("do not render"));
     }
 }
+
+#[test]
+fn empty_remote_window_renders_spinner_then_retry_instead_of_composer() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    host.seed_studio(json!({"selected_session_id":"loading"}));
+    let seed = |head, phase| {
+        host.store.lock().unwrap().insert(
+            ("session_event_sync".into(), "loading".into()),
+            json!({"session_id":"loading","head_seq":head,"phase":phase}),
+        );
+    };
+    seed(51, "ready");
+    let loading = render(&host);
+    assert!(loading.contains("Loading thread…") && loading.contains("conversation-loading"));
+    assert!(!loading.contains("New Thread") && !loading.contains("send_prompt"));
+    seed(51, "failed");
+    let failed = render(&host);
+    assert!(failed.contains("retry_history") && !failed.contains("Loading thread…"));
+    seed(0, "ready");
+    let empty = render(&host);
+    assert!(empty.contains("send_prompt") && !empty.contains("conversation-loading"));
+}
+
+#[test]
+fn cold_floor_is_bounded_and_only_remote_boundary_hydrates() {
+    let _guard = super::RENDER_LOCK.lock().unwrap();
+    let host = FakeHost::default();
+    *host.tail_paging.lock().unwrap() = true;
+    host.seed_studio(json!({"selected_session_id":"cold-window"}));
+    for i in 1..=500 {
+        append(&host, "cold-window", i);
+    }
+    host.store.lock().unwrap().insert(
+        ("ui_conv_history_floor".into(), "cold-window".into()),
+        json!(1),
+    );
+    let tree = render(&host);
+    assert!(
+        tree.contains("history-cold-window-500-end") && !tree.contains("history-cold-window-1-end")
+    );
+    assert_eq!(host.page_requests.lock().unwrap().len(), 1);
+    let step = |before| {
+        action(
+            &host,
+            "load_older_history",
+            json!({"session_id":"cold-window","before_seq":before}),
+        )
+    };
+    let calls = || {
+        host.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.ends_with(".hydrate_before"))
+            .count()
+    };
+    assert!(step(373).ok);
+    assert_eq!(calls(), 0);
+    host.store.lock().unwrap().insert(
+        ("session_event_sync".into(), "cold-window".into()),
+        json!({"session_id":"cold-window","head_seq":500,"floor_seq":245}),
+    );
+    assert!(step(245).ok);
+    assert_eq!(calls(), 1);
+}

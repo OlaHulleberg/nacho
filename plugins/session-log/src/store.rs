@@ -62,6 +62,14 @@ pub trait Store {
         request: nacho_contracts::storage::LogCompareAppendReq,
     ) -> impl Future<Output = Result<u64, Fault>> + MaybeSend;
 
+    fn log_compare_put_batch(
+        &self,
+        _request: &nacho_contracts::storage::LogComparePutBatchReq,
+    ) -> impl Future<Output = Result<nacho_contracts::storage::LogComparePutBatchRes, Fault>> + MaybeSend
+    {
+        async { Err(Fault::new("unknown_method", "log_compare_put_batch")) }
+    }
+
     fn log_compare_append_batch(
         &self,
         _request: &nacho_contracts::storage::LogCompareAppendBatchReq,
@@ -250,6 +258,13 @@ impl Store for GuestStore {
         request: nacho_contracts::storage::LogCompareAppendReq,
     ) -> Result<u64, Fault> {
         self.call("log_compare_append", &request)
+    }
+
+    async fn log_compare_put_batch(
+        &self,
+        request: &nacho_contracts::storage::LogComparePutBatchReq,
+    ) -> Result<nacho_contracts::storage::LogComparePutBatchRes, Fault> {
+        self.call("log_compare_put_batch", request)
     }
 
     async fn log_compare_append_batch(

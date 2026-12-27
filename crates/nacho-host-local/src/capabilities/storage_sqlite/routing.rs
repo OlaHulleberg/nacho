@@ -83,7 +83,7 @@ impl SqliteStoragePlugin {
                     .parse_json::<nacho_contracts::storage::LogTailReq>()?
                     .stream,
             ),
-            LogAppend | LogCompareAppend | LogCompareAppendBatch => true,
+            LogAppend | LogCompareAppend | LogCompareAppendBatch | LogComparePutBatch => true,
             Meta | ScopeNamespace | UnscopeNamespace => false,
         })
     }

@@ -118,7 +118,12 @@ async fn remove(host: &impl Host, id: &str) -> Result<(), HostError> {
     {
         write(host, "sessions", id, &Value::Null).await?;
     }
-    for ns in ["runtime_threads", "thread_model", "project_sessions"] {
+    for ns in [
+        nacho_contracts::session::SESSION_EVENT_SYNC_NAMESPACE,
+        "runtime_threads",
+        "thread_model",
+        "project_sessions",
+    ] {
         write(host, ns, id, &Value::Null).await?;
     }
     crate::decisions::on_session_deleted(host, id).await;
@@ -196,6 +201,7 @@ pub(super) async fn apply(
     row["id"] = json!(id);
     let meta = decode::<SessionMeta>(row.clone())?;
     store::put(host, "sessions", &id, &meta).await?;
+    window::update(host, &id, Some(last), None, None).await?;
     store::put(host, "runtime_threads", &id, &RUNTIME_ID).await?;
     let model = parse(&row["model_json"])?;
     write(host, "thread_model", &id, &model).await?;
@@ -203,5 +209,24 @@ pub(super) async fn apply(
     write(host, "project_sessions", &id, &project).await?;
     state.track(&format!("projects:session:{id}"), &remote_project);
     state.hashes.insert(key, remote_hash);
+    Ok(())
+}
+
+#[cfg(all(test, feature = "native"))]
+#[tokio::test(flavor = "current_thread")]
+async fn remote_metadata_tracks_head_and_drops_sync_on_removal() -> Result<(), HostError> {
+    use nacho_contracts::session::{SessionEventSync, SESSION_EVENT_SYNC_NAMESPACE};
+    let host = crate::tests::FakeHost::default();
+    let mut state = Baseline::default();
+    let mut local = Rows::new();
+    let lookup = snapshot_with_lookup(&host, &state, &mut local).await?;
+    let mut row = deletion("remote");
+    row["deleted"] = json!(false);
+    row["last_seq"] = json!(456);
+    apply(&host, &mut state, row, &local, &lookup).await?;
+    let read = || store::get::<SessionEventSync, _>(&host, SESSION_EVENT_SYNC_NAMESPACE, "remote");
+    assert_eq!(read().await?.map(|s| s.head_seq), Some(456));
+    remove(&host, "remote").await?;
+    assert!(read().await?.is_none());
     Ok(())
 }

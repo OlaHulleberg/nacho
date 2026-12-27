@@ -1,4 +1,6 @@
-use std::sync::Mutex;
+mod selection;
+mod workers;
+use std::sync::{Arc, Mutex};
 
 use nacho_contracts::runtime::{ComputeSessionReq, RemoteGitDiffReq};
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
@@ -14,7 +16,8 @@ use crate::update;
 pub struct RuntimeCloudflareNativePlugin {
     ctx: Mutex<Option<Context>>,
     cache: RemoteCache,
-    sync_lock: tokio::sync::Mutex<()>,
+    sync_lock: Arc<tokio::sync::Mutex<()>>,
+    workers: Mutex<Option<workers::Workers>>,
 }
 
 impl RuntimeCloudflareNativePlugin {
@@ -22,8 +25,17 @@ impl RuntimeCloudflareNativePlugin {
         Self {
             ctx: Mutex::new(None),
             cache: RemoteCache::default(),
-            sync_lock: tokio::sync::Mutex::new(()),
+            sync_lock: Default::default(),
+            workers: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_workers(host: Arc<impl Host + Send + 'static>) -> Self {
+        let plugin = Self::new();
+        *plugin.workers.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(workers::Workers::start(host, plugin.sync_lock.clone()));
+        plugin
     }
 
     fn context(&self) -> Result<Context, KernelError> {
@@ -54,6 +66,9 @@ impl ContextHost {
 }
 
 impl Host for ContextHost {
+    fn independent_selection(&self) -> bool {
+        true
+    }
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -112,12 +127,24 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let _sync = self.sync_lock.lock().await;
-            api::mount(&host).await.map_err(kernel_error)
+            api::mount(&host).await.map_err(kernel_error)?;
+            *self.workers.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+                workers::Workers::start(Arc::new(host), self.sync_lock.clone()),
+            );
+            Ok(())
         })
     }
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            let workers = self
+                .workers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+            if let Some(mut workers) = workers {
+                workers.stop().await;
+            }
             let ctx = self
                 .ctx
                 .lock()
@@ -195,24 +222,12 @@ impl PluginInstance for RuntimeCloudflareNativePlugin {
         topic: &'a str,
         data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        let topic = topic.to_owned();
         Box::pin(async move {
-            let ctx = self.context()?;
-            let host = ContextHost { ctx };
-            if topic == crate::pool::updates::REFRESH {
-                return crate::pool::updates::refresh(&host, data.parse_json()?)
-                    .await
-                    .map_err(kernel_error);
+            let workers = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = workers.as_ref() {
+                w.route(topic, data)?;
             }
-            let data = request_json(&data)?;
-            let _sync = if crate::profile_sync::serialized(&topic, &data) {
-                Some(self.sync_lock.lock().await)
-            } else {
-                None
-            };
-            api::handle_event(&host, &topic, data)
-                .await
-                .map_err(kernel_error)
+            Ok(())
         })
     }
 }

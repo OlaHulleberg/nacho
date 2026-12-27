@@ -95,7 +95,13 @@ impl BoundaryHttpPlugin {
     fn rewrite_payload(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
         if !matches!(
             method,
-            "request" | "request_multipart" | "request_stream" | "replay_session" | "watch"
+            "request"
+                | "request_multipart"
+                | "request_stream"
+                | "replay_session"
+                | "replay_tail"
+                | "replay_before"
+                | "watch"
         ) {
             return Ok(input);
         }

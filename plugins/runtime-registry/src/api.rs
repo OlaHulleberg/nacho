@@ -54,7 +54,9 @@ async fn dispatch_compute<H: Host>(
         "run_turn" => run_turn(host, input).await,
         "resume" => resume(host, decode(input)?).await,
         "steer" => steer(host, input).await,
-        "followups_read" | "followups_apply" => followups(host, method, input).await,
+        "hydrate_before" | "followups_read" | "followups_apply" => {
+            followups(host, method, input).await
+        }
         "cancel_turn" => cancel_turn(host, decode(input)?).await,
         "turn_status" => turn_status(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,

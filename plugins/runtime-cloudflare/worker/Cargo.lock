@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.89"
+version = "0.1.90"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "js-sys",
  "nacho-contracts",
