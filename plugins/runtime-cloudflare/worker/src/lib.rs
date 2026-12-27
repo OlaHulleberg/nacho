@@ -71,3 +71,6 @@ mod workspace;
 mod workspace_commit;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod workspace_ops;
+
+#[cfg(any(test, target_arch = "wasm32"))]
+mod workspace_broker;

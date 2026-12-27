@@ -84,19 +84,23 @@ pub(crate) async fn install_if_needed<H: Host>(
     };
     if let Some(ref item) = helper {
         bundle.dirs.extend(item.dirs.iter().cloned());
-        bundle.files.extend(item.files.iter().map(|file| BootstrapFile {
-            path: file.path.clone(),
-            mode: file.mode,
-            content: file.content.clone(),
-        }));
+        bundle
+            .files
+            .extend(item.files.iter().map(|file| BootstrapFile {
+                path: file.path.clone(),
+                mode: file.mode,
+                content: file.content.clone(),
+            }));
     }
     if let Some(ref item) = gh {
         bundle.dirs.extend(item.dirs.iter().cloned());
-        bundle.files.extend(item.files.iter().map(|file| BootstrapFile {
-            path: file.path.clone(),
-            mode: file.mode,
-            content: file.content.clone(),
-        }));
+        bundle
+            .files
+            .extend(item.files.iter().map(|file| BootstrapFile {
+                path: file.path.clone(),
+                mode: file.mode,
+                content: file.content.clone(),
+            }));
     }
     let command = build_command(&bundle)?;
     let output = client::run_command(
@@ -115,4 +119,38 @@ pub(crate) async fn install_if_needed<H: Host>(
         session.gh_bridge_revision = item.revision;
     }
     Ok(())
+}
+
+const INSTALL_OWNER: &str = r#"set -eu
+bin=/home/user/.nacho/bin/nacho-workspaced
+if [ -n "${NACHO_WORKSPACED_BIN:-}" ]; then exec "$NACHO_WORKSPACED_BIN" --version; fi
+if [ ! -x "$bin" ]; then
+  mkdir -p /home/user/.nacho/bin
+  tmp=$(mktemp -d /home/user/.nacho/bin/install.XXXXXX)
+  trap 'rm -rf "$tmp"' EXIT
+  cd "$tmp"
+  asset=nacho-workspaced-linux-$(uname -m)
+  url=https://github.com/OlaHulleberg/nacho/releases/download/workspaced-latest
+  for f in SHA256SUMS "$asset"; do curl --proto '=https' --proto-redir '=https' -fsSL --max-time 8 "$url/$f" -o "$f"; done
+  awk -v f="$asset" '$2==f {print $1 "  " f}' SHA256SUMS | sha256sum --status -c -
+  chmod 755 "$asset"
+  mv "$asset" "$bin"
+fi
+"$bin" --version"#;
+
+pub(crate) async fn owner_version(host: &impl Host, cfg: &BoatConfig, vm: &str) -> Option<String> {
+    let out = client::run_command(
+        host,
+        cfg,
+        vm,
+        json!({"command":INSTALL_OWNER,"timeoutSeconds":20}),
+    )
+    .await
+    .ok()?;
+    let v: serde_json::Value = serde_json::from_str(&checked_output(out).ok()?).ok()?;
+    v["capabilities"]
+        .as_array()?
+        .iter()
+        .find(|x| **x == "workspace_v2")?;
+    Some(v["version"].as_str()?.to_owned())
 }

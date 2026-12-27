@@ -1,0 +1,89 @@
+name: Publish Nacho Workspace Helper Binary
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "plugins/sandbox-boat/helper/**"
+      - "crates/nacho-contracts/src/workspace.rs"
+      - "crates/nacho-workspace/**"
+      - ".github/workflows/workspaced-release.yml"
+  workflow_dispatch:
+permissions:
+  contents: write
+
+concurrency:
+  group: workspaced-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install musl toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+
+      - name: Build static nacho-workspaced (${{ matrix.arch }})
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            --manifest-path plugins/sandbox-boat/helper/Cargo.toml \
+            --target "$TARGET_TRIPLE"
+          OUT="nacho-workspaced-linux-${TARGET_ARCH}"
+          cp "plugins/sandbox-boat/helper/target/${TARGET_TRIPLE}/release/nacho-workspaced" "$OUT"
+          strip "$OUT" || true
+          chmod +x "$OUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: nacho-workspaced-linux-${{ matrix.arch }}
+          path: nacho-workspaced-linux-${{ matrix.arch }}
+
+  publish:
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: nacho-workspaced-linux-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum nacho-workspaced-linux-{aarch64,x86_64} > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: workspaced-latest
+          target_commitish: ${{ github.sha }}
+          make_latest: false
+          files: dist/*

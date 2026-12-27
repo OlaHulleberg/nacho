@@ -141,6 +141,9 @@ impl Fixture {
     }
 
     fn command(&self, code: &str, env: &BTreeMap<String, String>) -> Result<Value, HostError> {
+        if code.contains("nacho-workspaced") && !self.dir.path().join("owner").exists() {
+            return Ok(json!({"exitCode":127}));
+        }
         let root = self.dir.path().join("workspace");
         if code.contains("NACHO_PY") {
             let op = code
@@ -158,12 +161,16 @@ impl Fixture {
         }
         let dir = self.dir.path().to_str().unwrap();
         let script = code
+            .replace("/home/user/.nacho", &format!("{dir}/meta"))
             .replace(WORKSPACE_ROOT, root.to_str().unwrap())
             .replace("/tmp/nacho-", &format!("{dir}/nacho-"))
             .replace("Path(path)", &format!("(Path('{dir}') / Path(path).name)"));
         let mut command = Command::new("sh");
+        command.env_clear();
+        if self.dir.path().join("owner").exists() {
+            command.env("NACHO_WORKSPACED_BIN", self.dir.path().join("owner"));
+        }
         command
-            .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .envs(env.iter());
         if !code.contains("NACHO_PY") {
@@ -867,4 +874,51 @@ fn missing_baseline_keeps_existing_vm_edits() {
     host.edit("log", "vfs");
     assert_eq!(host.run("cat log").unwrap()["result"]["stdout"], "vm");
     host.check_baseline();
+}
+
+#[test]
+fn owner_boundary_adopts_disk_and_warm_commands_skip_python() {
+    let f = Fixture::new();
+    f.run("echo disk > log").unwrap();
+    assert!(!f.py_envs.lock().unwrap().is_empty());
+    let bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("helper/target/debug/nacho-workspaced");
+    if !bin.exists() {
+        assert!(
+            Command::new("cargo")
+                .args(["build", "--locked"])
+                .current_dir("helper")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::os::unix::fs::symlink(bin, f.dir.path().join("owner")).unwrap();
+    f.py_envs.lock().unwrap().clear();
+    f.edit("log", "stale");
+    let mut writer = Command::new("sh")
+        .current_dir(f.dir.path().join("workspace"))
+        .args([
+            "-c",
+            "for i in $(seq 100); do echo background >> log; sleep .01; done",
+        ])
+        .spawn()
+        .unwrap();
+    let mut seq = 0;
+    for _ in 0..5 {
+        let res = f.run("echo next >> log; head -1 log").unwrap();
+        assert_eq!(res["result"]["stdout"], "disk\n");
+        assert_eq!(res["result"]["workspace_epoch"], 1);
+        let head = res["result"]["workspace_head_seq"].as_u64().unwrap();
+        assert!(head > seq);
+        seq = head;
+        assert!(
+            res["result"]["file_changes"]["log"]
+                .as_str()
+                .unwrap()
+                .starts_with("disk")
+        );
+    }
+    writer.wait().unwrap();
+    assert!(f.py_envs.lock().unwrap().is_empty());
 }

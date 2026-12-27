@@ -187,13 +187,15 @@ impl NachoSessionDo {
         if self.role == Role::Session {
             orchestration = orchestration.with_peer_threads(peers.clone());
         }
-        let exec = self.exec.get_or_init(|| Arc::new(CfExecRouterPlugin::new(
-            self.env.clone(),
-            self.hub.clone(),
-            crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
-            self.state.storage().sql(),
-            peers,
-        )));
+        let exec = self.exec.get_or_init(|| {
+            Arc::new(CfExecRouterPlugin::new(
+                self.env.clone(),
+                self.hub.clone(),
+                crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
+                self.state.storage(),
+                peers,
+            ))
+        });
         vec![
             exec.clone(),
             Arc::new(CfStreamBridgePlugin::new(kernel.clone(), self.hub.clone())),
@@ -246,6 +248,7 @@ impl NachoSessionDo {
             Arc::new(storage),
             Arc::new(CfHttpPlugin::new(self.alarms.clone())),
             Arc::new(sandbox_cf::CfContainerBackendPlugin::new(
+                self.state.storage(),
                 self.env.clone(),
                 self.hub.clone(),
             )),

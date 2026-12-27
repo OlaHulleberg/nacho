@@ -1,5 +1,5 @@
 use crate::{
-    apply::{Apply, open},
+    apply::{Apply, kind, open_at},
     cas::Cas,
     manifest::*,
     policy::WorkspacePolicy,
@@ -10,9 +10,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::File,
     io::{self, Write},
-    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
 };
 
@@ -26,22 +25,14 @@ struct Stamp {
     kind: EntryKind,
 }
 impl Stamp {
-    fn new(m: &fs::Metadata) -> Option<Self> {
-        let kind = if m.is_file() {
-            EntryKind::File
-        } else if m.is_dir() {
-            EntryKind::Dir
-        } else if m.is_symlink() {
-            EntryKind::Symlink
-        } else {
-            return None;
-        };
+    fn new(m: &rustix::fs::Stat) -> Option<Self> {
+        let kind = kind(m)?;
         Some(Self {
-            inode: m.ino(),
-            size: m.len(),
-            mtime_ns: i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec()),
-            ctime_ns: i128::from(m.ctime()) * 1_000_000_000 + i128::from(m.ctime_nsec()),
-            mode: m.mode() & 0o777,
+            inode: m.st_ino,
+            size: m.st_size as u64,
+            mtime_ns: i128::from(m.st_mtime) * 1_000_000_000 + i128::from(m.st_mtime_nsec),
+            ctime_ns: i128::from(m.st_ctime) * 1_000_000_000 + i128::from(m.st_ctime_nsec),
+            mode: (m.st_mode & 0o777) as _,
             kind,
         })
     }
@@ -65,8 +56,12 @@ fn absent(e: &io::Error) -> bool {
     ) || e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error())
 }
 fn lookup(a: &Apply, path: &str) -> io::Result<Option<Stamp>> {
-    let (_dir, p) = a.resolve(path, false)?;
-    Ok(Stamp::new(&p.symlink_metadata()?))
+    let (dir, p) = a.resolve(path, false)?;
+    Ok(Stamp::new(&rustix::fs::statat(
+        &dir,
+        &p,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )?))
 }
 fn descendants(m: &Manifest, path: &str) -> impl Iterator<Item = String> {
     let prefix = format!("{path}/");
@@ -174,17 +169,19 @@ impl Index {
         {
             return Ok(Some(r.clone()));
         }
-        let (_dir, p) = a.resolve(path, false)?;
+        let (dir, p) = a.resolve(path, false)?;
         let entry = match stamp.kind {
             EntryKind::Dir => cas.ingest(io::empty(), stamp.kind, stamp.mode)?,
             EntryKind::Symlink => cas.ingest(
-                fs::read_link(p)?.as_os_str().as_bytes(),
+                rustix::fs::readlinkat(&dir, &p, Vec::new())?.as_bytes(),
                 stamp.kind,
                 stamp.mode,
             )?,
-            EntryKind::File => {
-                cas.ingest(open(&p, false)?.take(stamp.size), stamp.kind, stamp.mode)?
-            }
+            EntryKind::File => cas.ingest(
+                open_at(&dir, &p, false)?.take(stamp.size),
+                stamp.kind,
+                stamp.mode,
+            )?,
         };
         Ok(Some(Record { stamp, entry }))
     }

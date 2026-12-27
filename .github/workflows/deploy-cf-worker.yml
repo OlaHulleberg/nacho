@@ -10,6 +10,7 @@ on:
       - "plugins/runtime-cloudflare/sandboxd/**"
       - "plugins/github/sandbox/**"
       - "crates/nacho-contracts/**"
+      - "crates/nacho-workspace/**"
       - "crates/nacho-kernel/**"
       - "plugins/*/src/**"
       - "plugins/*/Cargo.toml"

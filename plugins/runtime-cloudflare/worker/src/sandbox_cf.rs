@@ -21,14 +21,16 @@ pub(crate) const SANDBOX_POOL_OBJECT: &str = "sandbox-pool";
 const MAX_FAILOVER_ATTEMPTS: usize = 4;
 
 pub struct CfContainerBackendPlugin {
+    broker: crate::workspace_broker::Store,
     env: Env,
     hub: StreamHub,
     ctx: std::sync::Mutex<Option<Context>>,
 }
 
 impl CfContainerBackendPlugin {
-    pub fn new(env: Env, hub: StreamHub) -> Self {
+    pub fn new(storage: worker::Storage, env: Env, hub: StreamHub) -> Self {
         Self {
+            broker: worker::send::SendWrapper::new(storage),
             env,
             hub,
             ctx: std::sync::Mutex::new(None),
@@ -63,6 +65,7 @@ impl CfContainerBackendPlugin {
             handle,
         });
         let exec_ctx = ExecContext {
+            broker: &self.broker,
             cwd: &req.cwd,
             env_vars: &req.env_vars,
             pending_deletes: &req.pending_deletes,
@@ -203,6 +206,7 @@ pub(crate) async fn exec_via_pool(
     ctx: &Context,
     env: &Env,
     req: &SandboxExecReq,
+    db: &crate::workspace_broker::Store,
 ) -> Result<SandboxExecRes, KernelError> {
     let mut excluded = Vec::new();
     let mut last_err = None;
@@ -219,7 +223,15 @@ pub(crate) async fn exec_via_pool(
             Ok(picked) => picked,
             Err(err) => return Err(last_err.unwrap_or(err)),
         };
-        let payload = Payload::json(req)?;
+        let payload = if picked.provider.id == "boat" {
+            let mut boat = req.clone();
+            crate::workspace_broker::prepare_boat(db, ctx, &mut boat.exec)
+                .await
+                .map_err(pool_error)?;
+            Payload::json(&boat)?
+        } else {
+            Payload::json(req)?
+        };
         match ctx
             .call_service(&picked.provider.service, "exec", payload)
             .await

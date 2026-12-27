@@ -26,6 +26,7 @@ const BACKEND_NAME: &str = "cf-container";
 
 #[derive(Debug, Deserialize)]
 pub struct ExecReq {
+    pub workspace_epoch: Option<u64>,
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -53,7 +54,7 @@ pub async fn exec_sync(
     State(state): State<AppState>,
     Json(req): Json<ExecReq>,
 ) -> Result<Json<ExecRes>, (StatusCode, String)> {
-    validate_request(&req)?;
+    validate_request(&state, &req).await?;
     let res = run_command(&state, &req, None).await;
     Ok(Json(res))
 }
@@ -62,7 +63,7 @@ pub async fn exec_stream(
     State(state): State<AppState>,
     Json(req): Json<ExecReq>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, (StatusCode, String)> {
-    validate_request(&req)?;
+    validate_request(&state, &req).await?;
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     tokio::spawn(async move {
         let res = tokio::select! {
@@ -79,7 +80,15 @@ pub async fn exec_stream(
     ))
 }
 
-fn validate_request(req: &ExecReq) -> Result<(), (StatusCode, String)> {
+async fn validate_request(state: &AppState, req: &ExecReq) -> Result<(), (StatusCode, String)> {
+    if let Some(epoch) = req.workspace_epoch
+        && (epoch == 0
+            || crate::workspace::info_for_health(state.clone())
+                .await
+                .is_none_or(|info| info.epoch != epoch))
+    {
+        return Err((StatusCode::CONFLICT, "stale_epoch".into()));
+    }
     git_env::validate_env(&req.env)
         .and_then(|_| git_env::validate_helper(req.helper.as_ref()))
         .and_then(|_| git_env::install_helper(req.helper.as_ref(), &req.env))
@@ -131,8 +140,13 @@ async fn run_command(
             &format!("command timed out after {}ms", timeout.as_millis()),
         );
     }
-    let (file_changes, deleted_files) = collect_delta(state).await;
-    state.refresh_baseline().await;
+    let (file_changes, deleted_files) = if req.workspace_epoch.is_some() {
+        Default::default()
+    } else {
+        let delta = collect_delta(state).await;
+        state.refresh_baseline().await;
+        delta
+    };
     ExecRes {
         boot_id: state.boot_id.clone(),
         stdout,

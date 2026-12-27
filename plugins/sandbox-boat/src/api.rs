@@ -14,6 +14,7 @@ use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
 
 mod cloud;
+mod owner;
 mod post_exec;
 #[cfg(test)]
 mod sync_tests;
@@ -98,7 +99,7 @@ pub(crate) async fn dispatch<H: Host>(
         "probe_usage" => probe_usage(host).await,
         "probe_connect" => encode(&cli::probe_connect(host).await),
         "ui_action" => ui_action(host, decode(input)?).await,
-        _ => dispatch_config(host, method, &input).await,
+        _ => extra_method(host, method, input).await,
     }
 }
 
@@ -406,7 +407,7 @@ async fn run_workspace_command<H: Host>(
         access,
         env: &env,
     };
-    sync::prepare(host, cfg, session, req, &inputs).await?;
+    owner::prepare(host, cfg, session, req, &inputs).await?;
     let cwd = resolve_cwd(&req.cwd);
     let timeout_secs = (req.exec.timeout_ms / 1000).clamp(1, 600);
     let command = helper_path_command(&req.exec.code, &env);
@@ -417,6 +418,10 @@ async fn run_workspace_command<H: Host>(
         "timeoutSeconds": timeout_secs,
     });
     let command = client::run_command(host, cfg, &sandbox_id, cmd_body).await?;
+    if session.workspace_v2_ready {
+        let delta = owner::commit(host, cfg, session, &req.exec.session_id).await?;
+        return Ok(CommandOutput { command, delta });
+    }
     let delta = match post_exec::post_exec_sync(host, cfg, session, req).await {
         Ok(delta) => delta.unwrap_or_default(),
         Err(error) => {
@@ -475,8 +480,8 @@ fn build_exec_response(
         file_changes: delta.file_changes,
         deleted_files: delta.deleted_files,
         workspace_committed: delta.workspace_committed,
-        workspace_epoch: None,
-        workspace_head_seq: None,
+        workspace_epoch: session.workspace_v2_ready.then_some(session.owner_epoch),
+        workspace_head_seq: session.workspace_v2_ready.then_some(session.owner_seq),
         backend_used: format!("boat-{machine}"),
         pending,
     };
@@ -1185,4 +1190,12 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+async fn extra_method(host: &impl Host, method: &str, input: Value) -> Result<Value, HostError> {
+    if method.starts_with("workspace_") {
+        owner::dispatch(host, method, input).await
+    } else {
+        dispatch_config(host, method, &input).await
+    }
 }
