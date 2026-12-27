@@ -233,3 +233,53 @@ fn removing_a_workspace_does_not_redirect_its_threads_to_another_folder() {
     let bindings = call(&host, "list_session_projects", Value::Null).unwrap();
     assert_eq!(bindings["assignments"], json!({"c":two["id"]}));
 }
+
+#[test]
+fn register_repository_without_a_checkout() {
+    let host = FakeHost::new();
+    for prefix in [
+        "",
+        "github.com/",
+        "www.github.com/",
+        "https://github.com/",
+        "git@github.com:",
+        "ssh://git@github.com/",
+    ] {
+        let url = format!(" {prefix}Org/a_b-1.x.git ");
+        let result = call(&host, "register", json!({"path":"","remote_url":url})).unwrap();
+        assert_eq!(result["root_path"], "");
+        assert_eq!(result["remote_url"], "https://github.com/Org/a_b-1.x");
+    }
+    assert_eq!(list(&host).projects.len(), 1);
+}
+
+#[test]
+fn reject_invalid_repository_inputs() {
+    let host = FakeHost::new();
+    for input in [
+        "",
+        " ",
+        "a/b c",
+        "a/b\0c",
+        "a/b/c",
+        "a/b/tree/main",
+        "a/.",
+        "../b",
+        "a/..",
+        "/b",
+        "a/",
+        "a/.git",
+        "a/b?q",
+        "a/b#ref",
+        "a/b%",
+        "gitlab.com/a/b",
+        "https://github.com.evil/a/b",
+        "https://user:pass@github.com/a/b",
+        "http://github.com/a/b",
+        &format!("a/{}", "x".repeat(101)),
+        &format!("{}/b", "x".repeat(101)),
+    ] {
+        let error = call(&host, "register", json!({"path":"","remote_url":input})).unwrap_err();
+        assert_eq!(error.code, "invalid_repo", "{input}");
+    }
+}

@@ -52,3 +52,67 @@ pub(crate) async fn status<H: Host>(host: &H, project_id: &str) -> GitStatusRes 
         .await
         .unwrap_or_default()
 }
+
+pub(crate) fn is_local(project: &ProjectInfo) -> bool {
+    !project.root_path.trim().is_empty()
+}
+
+fn remote_label(project: &ProjectInfo) -> Option<&str> {
+    let url = project.remote_url.as_deref()?.trim();
+    let path = url
+        .split_once("://")
+        .map_or(url, |(_, path)| path)
+        .trim_matches('/');
+    let label = path.strip_suffix(".git").unwrap_or(path);
+    (!label.is_empty()).then_some(label)
+}
+
+pub(crate) fn is_repo_only(project: &ProjectInfo) -> bool {
+    !is_local(project) && remote_label(project).is_some()
+}
+
+pub(crate) fn is_unavailable(project: &ProjectInfo) -> bool {
+    !is_local(project) && !is_repo_only(project)
+}
+
+pub(crate) fn workspace_detail(project: &ProjectInfo) -> String {
+    if is_local(project) {
+        return project.root_path.clone();
+    }
+    remote_label(project)
+        .unwrap_or("Only available on another device")
+        .into()
+}
+
+pub(crate) fn workspace_icon(project: &ProjectInfo) -> &'static str {
+    if is_local(project) {
+        "folder"
+    } else if is_repo_only(project) {
+        "git-branch"
+    } else {
+        "globe"
+    }
+}
+
+pub(crate) fn workspace_picker_subtitle(project: &ProjectInfo) -> String {
+    if !is_local(project) {
+        return workspace_detail(project);
+    }
+    let root_path = &project.root_path;
+    let trimmed = root_path.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("/home/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("/Users/")
+        && let Some((_, tail)) = rest.split_once('/')
+    {
+        return format!("~/{tail}");
+    }
+    if trimmed.is_empty() {
+        "/".into()
+    } else {
+        trimmed.into()
+    }
+}

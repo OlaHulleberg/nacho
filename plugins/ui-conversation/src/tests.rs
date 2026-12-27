@@ -90,6 +90,7 @@ impl FakeHost {
             (services::PROVIDERS, method) => self.handle_providers(method, input),
             (services::PROJECTS, "list_files") => Ok(self.project_files.lock().unwrap_or_else(|e| e.into_inner()).clone()),
             (services::PROJECTS, "list") => Ok(self.projects()),
+            (services::PROJECTS, "register") => Self::register_project(input),
             (services::PROJECTS, "git_status") => Ok(self.git_status()),
             (services::PROJECTS, "bind_session") => self.bind(input),
             (services::PROJECTS, _) => Ok(Value::Null),
@@ -540,6 +541,14 @@ impl FakeHost {
         })
     }
 
+    fn register_project(input: Value) -> Result<Value, HostError> {
+        assert_eq!(input["path"], "");
+        if input["remote_url"] != "org/demo" {
+            return Err(HostError::new("invalid_repo", "Invalid repository"));
+        }
+        Ok(json!({"id":"demo","name":"demo","root_path":"","remote_url":"host/org/demo"}))
+    }
+
     fn projects(&self) -> Value {
         self.projects
             .lock()
@@ -889,4 +898,74 @@ fn sends_images_to_vision_models_and_rejects_text_only_models() {
     let tree = render(&vision_host);
     assert!(tree.contains("\"type\":\"image_gallery\""));
     assert!(tree.contains("See [shot.png]"));
+}
+
+#[test]
+fn submit_repository_without_local_services_and_clear_errors() {
+    let host = FakeHost::default();
+    let submit = |payload| action(&host, "submit_workspace_repo", payload);
+    let result = submit(json!({"field_id":"workspace_repo-0","value":"bad"}));
+    assert_eq!(result.data["added"], false);
+    let studio = block_on(crate::state::load(&host)).unwrap();
+    assert_eq!(
+        studio.preferences["workspace_repo_error"],
+        "Invalid repository"
+    );
+    let payload = json!({"fields":{"workspace_repo-0":" org/demo "}});
+    assert_eq!(submit(payload.clone()).data["project_id"], "demo");
+    assert!(!submit(payload).ok);
+    let studio = block_on(crate::state::load(&host)).unwrap();
+    assert_eq!(studio.preferences["workspace_repo_revision"], 1);
+    assert!(!studio.preferences.contains_key("workspace_repo_error"));
+    assert!(
+        !host.calls.lock().unwrap().iter().any(|call| {
+            call.starts_with(services::ENV) || call.starts_with(services::FS_LOCAL)
+        })
+    );
+}
+
+fn repository_host() -> FakeHost {
+    let mut list = projects();
+    let project = &mut list["projects"][0];
+    project["root_path"] = json!("");
+    project["remote_url"] = json!("ssh://host/org/demo.git");
+    FakeHost {
+        projects: Mutex::new(list),
+        providers: Mutex::new(provider_state(true)),
+        runtimes: Mutex::new(runtimes(true)),
+        ..FakeHost::default()
+    }
+}
+
+#[test]
+fn repository_threads_pair_by_capability_without_changing_default() {
+    let host = repository_host();
+    host.runtimes.lock().unwrap().runtimes[1]
+        .capabilities
+        .push(nacho_contracts::runtime::CAPABILITY_REMOTE_WORKSPACE.into());
+    let mut view = block_on(crate::runtime::view(&host, None));
+    let projects = block_on(crate::projects::load(&host, None));
+    crate::runtime::reconcile_for_project(&mut view, projects.active.as_ref());
+    assert_eq!(view.active.id, "remote");
+    let result = action(&host, "send_prompt", json!({"text":"hello"}));
+    assert!(result.ok, "{:?}", result.message);
+    assert_eq!(host.runtime_sets.lock().unwrap()[0].runtime_id, "remote");
+    assert_eq!(host.bindings.lock().unwrap()[0]["project_id"], "nacho");
+    assert_eq!(host.runtimes().default_runtime_id, "local");
+}
+
+#[test]
+fn unavailable_workspace_or_missing_capability_prevents_session_creation() {
+    let host = repository_host();
+    host.runtimes.lock().unwrap().default_runtime_id = "remote".into();
+    assert!(!action(&host, "set_runtime", json!({"runtime_id":"local"})).ok);
+    assert_eq!(host.runtimes().default_runtime_id, "remote");
+    for message in ["Remote runtime required", "another device"] {
+        let result = action(&host, "send_prompt", json!({"text":"hello"}));
+        assert!(!result.ok);
+        assert!(result.message.unwrap().contains(message));
+        assert!(host.sessions.lock().unwrap().is_empty());
+        assert!(host.runtime_turns.lock().unwrap().is_empty());
+        host.projects.lock().unwrap()["projects"][0]["remote_url"] = Value::Null;
+    }
 }

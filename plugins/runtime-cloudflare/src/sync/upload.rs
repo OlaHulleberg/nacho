@@ -301,17 +301,8 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     let Some(project) = bound_project(host, session).await? else {
         return Ok(());
     };
-    let result = if project.root_path.trim().is_empty() {
-        if project
-            .remote_url
-            .as_deref()
-            .and_then(normalize_github_origin)
-            .is_none()
-        {
-            Ok(())
-        } else {
-            publish_remote_only(host, config, session, &project, local).await
-        }
+    if project.root_path.trim().is_empty() {
+        publish_remote_only(host, config, session, &project, local).await?;
     } else {
         let uploader = Uploader {
             host,
@@ -319,12 +310,11 @@ pub(crate) async fn sync_project_workspace<H: Host>(
             session,
             project: &project,
         };
-        uploader.sync(local).await
-    };
-    if result.is_ok() {
-        store::put(host, NAMESPACE, &initialized, &true).await?;
+        if uploader.sync(local).await.is_err() {
+            return Ok(());
+        }
     }
-    result
+    store::put(host, NAMESPACE, &initialized, &true).await
 }
 
 async fn publish_remote_only<H: Host>(
@@ -339,7 +329,10 @@ async fn publish_remote_only<H: Host>(
         .as_deref()
         .and_then(normalize_github_origin)
     else {
-        return Ok(());
+        return Err(HostError::new(
+            "workspace_unavailable",
+            "This workspace is only available on another device, or its remote is not a GitHub repository. Add a local folder or a GitHub repository workspace.",
+        ));
     };
     let head = head(host, config, session).await?;
     let remote = head.receipt;

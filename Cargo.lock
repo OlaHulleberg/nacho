@@ -2811,7 +2811,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-projects"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.79"
+version = "0.1.80"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3079,7 +3079,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.86"
+version = "0.1.87"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

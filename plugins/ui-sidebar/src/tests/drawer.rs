@@ -273,3 +273,26 @@ fn drawer_keeps_account_extensions_and_direct_settings_outside_scroll() {
     );
     assert!(items.iter().any(|i| i["payload"]["view"] == "extra"));
 }
+
+#[test]
+fn workspace_search_describes_portable_and_unavailable_projects() {
+    let host = FakeHost::default();
+    *host.projects.lock().unwrap() = serde_json::from_value(json!({
+        "projects":[
+            {"id":"repo","name":"Garden","root_path":"","remote_url":"ssh://host/org/demo.git"},
+            {"id":"missing","name":"Garden tools","root_path":" "}
+        ]
+    }))
+    .unwrap();
+    assert!(action(&host, "set_search", json!({"text":"gard"})).ok);
+    let root = viewport(&host, "compact");
+    let repo = find(&root, "result-workspace-repo").unwrap();
+    assert_eq!(repo["icon"], "git-branch");
+    assert_eq!(repo["subtitle"], "host/org/demo · New thread");
+    let missing = find(&root, "result-workspace-missing").unwrap();
+    assert_eq!(missing["icon"], "globe");
+    assert_eq!(
+        missing["subtitle"],
+        "Only available on another device · New thread"
+    );
+}

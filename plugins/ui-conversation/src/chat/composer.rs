@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action, Dropdown};
-use crate::projects::ProjectsView;
+use crate::projects::{self, ProjectsView};
 use crate::providers::{self, ProvidersView};
 use crate::runtime::{self, RuntimeView};
 
@@ -276,16 +276,17 @@ pub(super) fn context_strip(
     projects: Option<&ProjectsView>,
     context: &str,
 ) -> UiNode {
+    let project = projects.and_then(|view| view.active.as_ref());
     let mut left = vec![
         Dropdown::new("composer-runtime-dd", runtimes.active.label.as_str())
             .icon(runtime::icon(&runtimes.active))
             .placement(MenuPlacement::Top)
-            .items(runtime_items(runtimes))
+            .items(runtime_items(runtimes, project))
             .build(),
     ];
     if let Some(projects) = projects {
         let (ws_label, ws_icon) = match projects.active.as_ref() {
-            Some(project) => (project.name.as_str(), "folder"),
+            Some(project) => (project.name.as_str(), projects::workspace_icon(project)),
             None => ("No workspace", "globe"),
         };
         left.push(
@@ -295,6 +296,19 @@ pub(super) fn context_strip(
                 .items(project_items(projects))
                 .build(),
         );
+    }
+    if project.is_some_and(projects::is_repo_only)
+        && !runtimes
+            .list
+            .runtimes
+            .iter()
+            .any(|target| runtime::runtime_can_open(target, project))
+    {
+        left.push(nodes::text(
+            "Remote runtime required",
+            TextSize::Xs,
+            UiTone::Warning,
+        ));
     }
     let readout = match context {
         "Enter to send" | "" => "0% context",
@@ -368,48 +382,43 @@ fn context_strip_right(runtimes: &RuntimeView, context: &str) -> UiNode {
     nodes::text(context, TextSize::Xs, UiTone::Muted)
 }
 
-fn runtime_items(runtimes: &RuntimeView) -> Vec<DropdownItem> {
+fn runtime_items(
+    runtimes: &RuntimeView,
+    project: Option<&nacho_contracts::projects::ProjectInfo>,
+) -> Vec<DropdownItem> {
     runtimes
         .list
         .runtimes
         .iter()
-        .map(|target| DropdownItem {
-            id: format!("composer-runtime-{}", target.id),
-            label: target.label.clone(),
-            subtitle: Some(target.description.clone()),
-            icon: Some(runtime::icon(target).to_owned()),
-            badge: None,
-            group: None,
-            group_icon: None,
-            subgroup: None,
-            subgroup_icon: None,
-            detail: None,
-            divider: MenuDivider::None,
-            active: target.id == runtimes.active.id,
-            disabled: false,
-            tone: UiTone::Default,
-            service: SERVICE.to_owned(),
-            plugin_id: ID.to_owned(),
-            action_id: "set_runtime".to_owned(),
-            payload: json!({ "runtime_id": &target.id }),
-            pin: None,
+        .map(|target| {
+            let disabled = !runtime::runtime_can_open(target, project);
+            DropdownItem {
+                id: format!("composer-runtime-{}", target.id),
+                label: target.label.clone(),
+                subtitle: Some(if disabled {
+                    format!("{} · requires a local folder", target.description)
+                } else {
+                    target.description.clone()
+                }),
+                icon: Some(runtime::icon(target).to_owned()),
+                badge: None,
+                group: None,
+                group_icon: None,
+                subgroup: None,
+                subgroup_icon: None,
+                detail: None,
+                divider: MenuDivider::None,
+                active: target.id == runtimes.active.id,
+                disabled,
+                tone: UiTone::Default,
+                service: SERVICE.to_owned(),
+                plugin_id: ID.to_owned(),
+                action_id: "set_runtime".to_owned(),
+                payload: json!({ "runtime_id": &target.id }),
+                pin: None,
+            }
         })
         .collect()
-}
-
-fn compact_workspace_path(root_path: &str) -> String {
-    let trimmed = root_path.trim().trim_end_matches('/');
-    if let Some(rest) = trimmed.strip_prefix("/home/")
-        && let Some((_, tail)) = rest.split_once('/')
-    {
-        return format!("~/{tail}");
-    }
-    if let Some(rest) = trimmed.strip_prefix("/Users/")
-        && let Some((_, tail)) = rest.split_once('/')
-    {
-        return format!("~/{tail}");
-    }
-    trimmed.to_owned()
 }
 
 fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
@@ -418,9 +427,12 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
         items.push(DropdownItem {
             id: format!("composer-project-{}", project.id),
             label: project.name.clone(),
-            subtitle: Some(compact_workspace_path(&project.root_path)),
-            icon: Some("folder".to_owned()),
-            badge: project.git_branch.clone(),
+            subtitle: Some(projects::workspace_picker_subtitle(project)),
+            icon: Some(projects::workspace_icon(project).into()),
+            badge: project
+                .git_branch
+                .clone()
+                .or_else(|| projects::is_repo_only(project).then(|| "Cloud".to_owned())),
             group: None,
             group_icon: None,
             subgroup: None,
@@ -432,7 +444,7 @@ fn project_items(projects: &ProjectsView) -> Vec<DropdownItem> {
                 MenuDivider::None
             },
             active: Some(&project.id) == projects.active.as_ref().map(|item| &item.id),
-            disabled: false,
+            disabled: projects::is_unavailable(project),
             tone: UiTone::Default,
             service: SERVICE.to_owned(),
             plugin_id: ID.to_owned(),
@@ -847,6 +859,42 @@ fn native_reasoning_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_distinguishes_repositories_from_missing_folders() {
+        let repo = nacho_contracts::projects::ProjectInfo {
+            id: "repo".into(),
+            name: "Demo".into(),
+            root_path: String::new(),
+            remote_url: Some("ssh://host/team/demo.git".into()),
+            git_branch: None,
+            changed_count: 0,
+        };
+        let missing = nacho_contracts::projects::ProjectInfo {
+            id: "missing".into(),
+            remote_url: None,
+            ..repo.clone()
+        };
+        let projects = ProjectsView {
+            projects: vec![repo.clone(), missing],
+            active: Some(repo),
+        };
+        let items = project_items(&projects);
+        assert_eq!(items[1].icon.as_deref(), Some("git-branch"));
+        assert_eq!(items[1].subtitle.as_deref(), Some("host/team/demo"));
+        assert_eq!(items[1].badge.as_deref(), Some("Cloud"));
+        assert!(!items[1].disabled);
+        assert_eq!(items[2].icon.as_deref(), Some("globe"));
+        assert!(items[2].disabled);
+        assert!(items[2].subtitle.as_deref().is_some_and(|s| !s.is_empty()));
+        let view = RuntimeView {
+            active: runtime::default_target(),
+            list: runtime::fallback_list(),
+        };
+        assert!(runtime_items(&view, projects.active.as_ref())[0].disabled);
+        let strip = context_strip(&view, Some(&projects), "");
+        assert!(json!(strip).to_string().contains("Remote runtime required"));
+    }
 
     #[test]
     fn short_viewports_collapse_only_passive_context() {
