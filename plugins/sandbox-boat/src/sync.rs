@@ -62,6 +62,9 @@ pub(crate) async fn acquire(
                 continue;
             }
         }
+        if let Some(diverged) = state.diverged_baseline.take() {
+            adopt_head(&mut state, diverged.vm_revision);
+        }
         state.sync_epoch = state.sync_epoch.checked_add(1).ok_or_else(superseded)?;
         state.sync = Some(Phase::Preparing { since_ms: now });
         if store::compare_put(host, SESSIONS_NAMESPACE, id, Some(raw), &state).await? {
@@ -81,42 +84,44 @@ async fn reconcile(
     bound: &BoatSessionState,
     revision: &str,
 ) -> Result<(), HostError> {
-    if revision.len() != 64 || !revision.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(HostError::new("boat_workspace", "Invalid pending revision"));
-    }
-    let raw = hydrate::workspace_command(
-        host,
-        cfg,
-        &bound.sandbox_id,
-        &format!("reconcile{}", bound.staging_key(revision)),
-        &BTreeMap::new(),
-    )
-    .await?;
+    let operation = if revision.len() == 64 && revision.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("reconcile{}", bound.staging_key(revision))
+    } else {
+        "reconcile".to_owned()
+    };
+    let raw =
+        hydrate::workspace_command(host, cfg, &bound.sandbox_id, &operation, &BTreeMap::new())
+            .await?;
     let actual: Option<String> = serde_json::from_str(&raw)
         .map_err(|_| HostError::new("boat_workspace", "Incomplete baseline response"))?;
     settle(host, id, bound, actual.as_deref()).await
 }
 
-pub(crate) fn prefix(revision: Option<&str>) -> &str {
-    revision
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map_or("unknown", |s| &s[..12])
+fn adopt_head(state: &mut BoatSessionState, revision: Option<String>) {
+    state.hydrated = revision.is_some();
+    if !state.hydrated {
+        state.inputs.clear();
+        state.hydration_signature = None;
+    }
+    state.revision = revision;
+    state.diverged_baseline = None;
 }
 
-pub(crate) fn unrecognized_baseline_error(
-    state: &BoatSessionState,
-    diverged: &DivergedBaseline,
-) -> HostError {
-    HostError::new(
-        "boat_workspace",
-        format!(
-            "Unrecognized workspace baseline (generation {}, stored {}, pending {}, VM {}). Use inspect_workspace to inspect VM changes and reconcile_workspace to recover.",
-            state.generation,
-            prefix(state.revision.as_deref()),
-            prefix(diverged.pending_revision.as_deref()),
-            prefix(diverged.vm_revision.as_deref()),
-        ),
-    )
+pub(crate) async fn refresh_head(
+    host: &impl Host,
+    id: &str,
+    state: &mut BoatSessionState,
+    revision: Option<String>,
+) -> Result<(), HostError> {
+    *state = session::update(host, id, state, |current| {
+        if current.sync_epoch != state.sync_epoch || current.sync != state.sync {
+            return Err(superseded());
+        }
+        adopt_head(current, revision.clone());
+        Ok(())
+    })
+    .await?;
+    Ok(())
 }
 
 async fn settle(
@@ -144,14 +149,8 @@ async fn settle(
             state.inputs = inputs;
             state.hydration_signature = hydration_signature;
             state.diverged_baseline = None;
-        } else if actual == state.revision.as_deref() {
-            state.diverged_baseline = None;
         } else {
-            state.sync_epoch = state.sync_epoch.checked_add(1).ok_or_else(superseded)?;
-            state.diverged_baseline = Some(DivergedBaseline {
-                vm_revision: actual.map(str::to_owned),
-                pending_revision: Some(revision),
-            });
+            adopt_head(state, actual.map(str::to_owned));
         }
         Ok(())
     })
@@ -216,24 +215,64 @@ pub(crate) async fn apply(
 ) -> Result<(), HostError> {
     let (id, revision) = target;
     let operation = state.staging_key(revision);
-    if let Err(err) =
-        hydrate::workspace_command(host, cfg, &state.sandbox_id, &operation, env).await
-    {
-        let _ = session::update(host, id, state, |current| {
-            if current.sync_epoch == state.sync_epoch
-                && let Some(Phase::Applying { since_ms, .. }) = &mut current.sync
-            {
-                *since_ms = 0;
+    let result = hydrate::workspace_command(host, cfg, &state.sandbox_id, &operation, env).await;
+    let raw = match result {
+        Ok(raw) => raw,
+        Err(err) => {
+            if reconcile(host, cfg, id, state, revision).await.is_err() {
+                let _ = session::update(host, id, state, |current| {
+                    if current.sync_epoch == state.sync_epoch
+                        && let Some(Phase::Applying { since_ms, .. }) = &mut current.sync
+                    {
+                        *since_ms = 0;
+                    }
+                    Ok(())
+                })
+                .await;
             }
-            Ok(())
-        })
-        .await;
-        return Err(err);
+            return Err(err);
+        }
+    };
+    settle(host, id, state, Some(revision)).await?;
+    if let Ok(response) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(paths) = response["adopted"].as_array()
+        && !paths.is_empty()
+    {
+        let _ = host
+            .emit(
+                "workspace.sync",
+                serde_json::json!({
+                    "session_id": id, "adopted": paths
+                }),
+            )
+            .await;
     }
-    settle(host, id, state, Some(revision)).await
+    Ok(())
 }
 
 pub(crate) async fn prepare(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    state: &mut BoatSessionState,
+    req: &SandboxExecReq,
+    bootstrap: &BootstrapInputs<'_>,
+) -> Result<(), HostError> {
+    match prepare_once(host, cfg, state, req, bootstrap).await {
+        Err(error)
+            if error
+                .message
+                .contains("Missing or stale workspace baseline")
+                || error
+                    .message
+                    .contains("Workspace already exists without a matching baseline") =>
+        {
+            prepare_once(host, cfg, state, req, bootstrap).await
+        }
+        result => result,
+    }
+}
+
+async fn prepare_once(
     host: &impl Host,
     cfg: &BoatConfig,
     state: &mut BoatSessionState,
@@ -251,13 +290,10 @@ pub(crate) async fn prepare(
         .revision
         .as_ref()
         .filter(|_| state.revision != previous);
-    if target.is_none()
-        && let Some(diverged) = state.diverged_baseline.clone()
-    {
+    if let Err(error) = commit_phase(host, id, state, target).await {
         release_preparing(host, id, state).await;
-        return Err(unrecognized_baseline_error(state, &diverged));
+        return Err(error);
     }
-    commit_phase(host, id, state, target).await?;
     if let Some(revision) = target {
         apply(host, cfg, state, (id, revision), bootstrap.env).await?;
     }

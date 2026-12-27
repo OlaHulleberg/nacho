@@ -4,8 +4,9 @@ use nacho_kernel::{Caller, KernelError};
 use serde_json::json;
 
 use super::boat::{self, Connection};
-use super::schedule::{MAX_OPERATION, MINUTE, Ticket};
+use super::schedule::{Grant, MAX_OPERATION, MINUTE, Ticket, TicketGuard};
 use super::{Command, Owner, Reply, failure, now};
+use std::sync::Arc;
 
 pub(crate) struct Plan {
     vm: String,
@@ -71,7 +72,7 @@ impl Owner {
     }
 
     pub async fn run(
-        &self,
+        self: &Arc<Self>,
         plan: Option<Plan>,
         work: impl Future<Output = Result<HttpResponse, KernelError>>,
     ) -> Result<HttpResponse, KernelError> {
@@ -94,16 +95,13 @@ impl Owner {
             self.apply(Command::Invalidate { vm, scope }).await?;
             return work.await;
         }
-        let reply = self
-            .apply(Command::Acquire {
+        let (ticket, grant, guard) = self
+            .acquire_guarded(Command::Acquire {
                 vm,
                 scope,
                 deadline,
             })
             .await?;
-        let Reply::Acquired(ticket, grant) = reply else {
-            return Err(failure("Missing lease receipt"));
-        };
         let result = if matches!(action, Action::Renew) {
             Ok(HttpResponse {
                 status: 200,
@@ -113,20 +111,46 @@ impl Owner {
         } else {
             work.await
         };
-        self.release_ticket(ticket, &action, &result).await;
+        let (pending, completed) = result
+            .as_ref()
+            .map(|response| auth_result(&action, response))
+            .unwrap_or_default();
+        self.release_ticket(ticket, pending, completed).await;
+        guard.disarm();
         result
+    }
+
+    async fn acquire_guarded(
+        self: &Arc<Self>,
+        command: Command,
+    ) -> Result<(Ticket, Grant, TicketGuard<impl FnOnce(Ticket)>), KernelError> {
+        let (send, receive) = futures_channel::oneshot::channel();
+        let owner = Arc::clone(self);
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = owner.apply(command).await.and_then(|reply| {
+                let Reply::Acquired(ticket, grant) = reply else {
+                    return Err(failure("Missing lease receipt"));
+                };
+                let guard = TicketGuard::new(ticket.clone(), move |ticket| {
+                    wasm_bindgen_futures::spawn_local(async move {
+                        owner.release_ticket(ticket, None, None).await;
+                    });
+                });
+                Ok((ticket, grant, guard))
+            });
+            let _ = send.send(result);
+        });
+        receive
+            .await
+            .map_err(|_| failure("Lease admission cancelled"))?
     }
 
     async fn release_ticket(
         &self,
         ticket: Ticket,
-        action: &Action,
-        result: &Result<HttpResponse, KernelError>,
+        pending: Option<String>,
+        completed: Option<String>,
     ) {
-        let (pending, completed) = result
-            .as_ref()
-            .map(|response| auth_result(action, response))
-            .unwrap_or((None, None));
         let finish = Command::Finish {
             ticket,
             pending,

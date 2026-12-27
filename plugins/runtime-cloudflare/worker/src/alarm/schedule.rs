@@ -50,11 +50,42 @@ pub(crate) struct Grant {
 
 #[derive(Deserialize, Serialize)]
 struct Holder {
+    #[serde(default)]
+    created_at: u64,
     deadline: u64,
     attempt: Option<String>,
 }
 
+pub(super) struct TicketGuard<F: FnOnce(Ticket)> {
+    cleanup: Option<(Ticket, F)>,
+}
+
+impl<F: FnOnce(Ticket)> TicketGuard<F> {
+    pub fn new(ticket: Ticket, release: F) -> Self {
+        Self { cleanup: Some((ticket, release)) }
+    }
+
+    pub fn disarm(mut self) {
+        self.cleanup = None;
+    }
+}
+
+impl<F: FnOnce(Ticket)> Drop for TicketGuard<F> {
+    fn drop(&mut self) {
+        if let Some((ticket, release)) = self.cleanup.take() {
+            release(ticket);
+        }
+    }
+}
+
 impl Schedule {
+    pub fn blocks_stop(&mut self, vm: &str, scope: &str, now: u64) -> bool {
+        self.leases.get_mut(vm).is_some_and(|lease| {
+            lease.expire(now);
+            lease.scope != scope || !lease.holders.is_empty()
+        })
+    }
+
     pub fn next_epoch(&mut self) -> u64 {
         self.epoch += 1;
         self.epoch
@@ -92,6 +123,7 @@ impl Schedule {
         lease.holders.insert(
             operation_id,
             Holder {
+                created_at: now,
                 deadline,
                 attempt: None,
             },
@@ -159,10 +191,7 @@ impl Lease {
         self.idle_at.map_or(active, |idle| idle.min(self.renew_at))
     }
 
-    pub fn keep_alive(&mut self, deadline: u64, now: u64) {
-        for holder in self.holders.values_mut() {
-            holder.deadline = holder.deadline.max(deadline);
-        }
+    pub fn keep_alive(&mut self, now: u64) {
         self.idle_at = None;
         self.last_seen = self.last_seen.max(now);
     }
@@ -216,6 +245,21 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_releases_ticket_and_heartbeat_cannot_extend_orphan() {
+        let (mut schedule, ticket) = sample_schedule();
+        assert!(schedule.blocks_stop("vm-1", "scope", 2_000));
+        drop(TicketGuard::new(ticket, |ticket| {
+            assert!(schedule.finish(&ticket, None, None, 2_000));
+        }));
+        assert!(!schedule.blocks_stop("vm-1", "scope", 2_001));
+        let (mut schedule, _) = sample_schedule();
+        schedule.leases.get_mut("vm-1").unwrap().keep_alive(60_000);
+        assert!(schedule.blocks_stop("vm-1", "scope", 60_999));
+        assert!(!schedule.blocks_stop("vm-1", "scope", 61_000));
+        assert!(schedule.blocks_stop("vm-1", "other", 61_001));
+    }
+
+    #[test]
     fn orphaned_holder_clears_busy_after_ttl_despite_alarm_renewals() {
         let mut schedule = Schedule::default();
         let grant = Grant {
@@ -246,7 +290,7 @@ mod tests {
             121_000,
         );
         assert!(!lease.busy(121_000));
-        lease.keep_alive(121_000 + MAX_OPERATION, 121_000);
+        lease.keep_alive(121_000);
         assert!(lease.busy(121_000));
     }
 }

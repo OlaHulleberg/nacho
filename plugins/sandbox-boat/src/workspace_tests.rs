@@ -557,11 +557,12 @@ fn baseline_only_verifies_disk_preserves_mtime_and_prunes_only_changed_cache_ent
         "previous":digest_hex(&initial.to_string()),
         "baseline_hashes":{"a":digest_hex("wrong")},"deleted":["c"]
     });
-    let err = run_workspace(&root, &update, &[]).unwrap_err();
-    assert!(err.contains("Workspace conflict: a"));
+    let result = run_workspace(&root, &update, &[]).unwrap();
+    assert_eq!(result["adopted"], json!(["a", "c"]));
+    let pending = run_operation(&root, "sync_changes", &[]).unwrap();
+    assert_eq!(pending["files"], json!({"a":"after","c":"delete"}));
+    update["previous"] = json!(digest_hex(&update.to_string()));
     update["baseline_hashes"]["a"] = json!(digest_hex("after"));
-    let err = run_workspace(&root, &update, &[]).unwrap_err();
-    assert!(err.contains("Workspace conflict: c"));
     fs::remove_file(root.join("c")).unwrap();
     run_workspace(&root, &update, &[]).unwrap();
     assert_eq!(modified(), before);
