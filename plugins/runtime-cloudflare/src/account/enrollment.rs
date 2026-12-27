@@ -44,9 +44,17 @@ impl Challenge {
         })
     }
 
+    pub(super) fn proof_hash(&self) -> String {
+        hex_lower(Sha256::digest(self.nonce.as_bytes()))
+    }
+
+    pub(super) fn proof_body(&self) -> Value {
+        json!({"challenge_id": self.id, "nonce_sha256": self.proof_hash()})
+    }
+
     pub async fn upload(&self, host: &impl Host, c: &CloudflareConfig) -> Result<(), HostError> {
         let proof = json!({
-            "nonce_sha256": hex_lower(Sha256::digest(self.nonce.as_bytes())),
+            "nonce_sha256": self.proof_hash(),
             "expires_at_ms": self.expires_at_ms,
         })
         .to_string();

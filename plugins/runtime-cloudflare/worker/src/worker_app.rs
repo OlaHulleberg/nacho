@@ -519,7 +519,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
             "ok": true,
             "capabilities": [
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
-                "account_sync_v1", "account_watch_v1", "turn_watch_v1",
+                "account_sync_v1", "pairing_challenge_v1", "account_watch_v1", "turn_watch_v1",
                 "pause_resume_updates_v1","cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
                 "integration_settings_v1", "followups_push_v1"
             ],

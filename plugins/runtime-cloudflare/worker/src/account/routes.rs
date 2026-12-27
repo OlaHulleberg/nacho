@@ -1,6 +1,6 @@
 use super::{
     DENIED, Db, Failure, INVALID, Result, STORAGE, edge,
-    enrollment::{Challenge, Enroll},
+    enrollment::{CHALLENGE_TTL_MS, Challenge, Enroll, IssueChallenge},
     index::Update,
     sync::full_sync,
     watch,
@@ -44,6 +44,24 @@ async fn body<T: DeserializeOwned>(req: &mut Request, limit: usize) -> Result<T>
         data.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&data).map_err(|_| INVALID)
+}
+
+async fn issue_challenge(env: &Env, req: &mut Request) -> Result<Value> {
+    let input: IssueChallenge = body(req, 4096).await?;
+    let key = input.validate()?;
+    let bucket = env
+        .bucket("NACHO_STORAGE")
+        .map_err(|_| Failure(409, "no_r2"))?;
+    let expires_at_ms = edge::now() + CHALLENGE_TTL_MS;
+    let payload =
+        json!({"nonce_sha256": input.nonce_sha256, "expires_at_ms": expires_at_ms}).to_string();
+    bucket
+        .put(&key, payload)
+        .execute()
+        .await
+        .map_err(|_| STORAGE)?
+        .ok_or(STORAGE)?;
+    Ok(json!({"ok": true, "expires_at_ms": expires_at_ms}))
 }
 
 async fn challenge(env: &Env, key: String) -> Result<Challenge> {
@@ -309,6 +327,7 @@ impl Route<'_> {
         let db = self.db;
         let device = resolve_device(db, self.req)?;
         match (method, path) {
+            ("POST", "/sync/enroll/challenge") => issue_challenge(self.env, self.req).await,
             ("GET", "/sync/decision-roots") => {
                 let after = query(self.req, "after")?.unwrap_or_default();
                 let limit = query(self.req, "limit")?

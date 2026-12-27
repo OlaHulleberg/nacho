@@ -387,3 +387,37 @@ fn session_storage_reads_the_synced_document_from_the_account() {
     let read: KvGetRes = serde_json::from_value(response).unwrap();
     assert_eq!(read.value, Some(json!("# Shared")));
 }
+
+#[test]
+fn challenge_issuance_requires_safe_keys_and_lowercase_sha256() {
+    use enrollment::IssueChallenge;
+    let id = "aB0_-".repeat(4);
+    let digest = "a0".repeat(32);
+    let mut input = IssueChallenge {
+        challenge_id: id.clone(),
+        nonce_sha256: digest.clone(),
+    };
+    assert_eq!(input.validate(), Ok(format!("nacho/enroll/{id}")));
+    assert_eq!(enrollment::CHALLENGE_TTL_MS, 300_000);
+    for bad in [
+        digest.to_uppercase(),
+        "0".repeat(63),
+        "0".repeat(65),
+        "g".repeat(64),
+    ] {
+        input.nonce_sha256 = bad;
+        assert_eq!(input.validate(), Err(INVALID));
+    }
+    input.nonce_sha256 = digest.clone();
+    for bad in [
+        format!("{id}!"),
+        format!("../{id}"),
+        "a".repeat(15),
+        "a".repeat(129),
+    ] {
+        input.challenge_id = bad;
+        assert_eq!(input.validate(), Err(INVALID));
+    }
+    let extra = json!({"challenge_id":id,"nonce_sha256":digest,"expires_at_ms":1});
+    assert!(serde_json::from_value::<IssueChallenge>(extra).is_err());
+}

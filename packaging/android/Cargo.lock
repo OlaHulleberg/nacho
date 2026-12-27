@@ -4137,7 +4137,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-mobile-client"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
@@ -4298,7 +4298,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "base64 0.23.1",
  "flate2",
