@@ -1,3 +1,4 @@
+mod app_update_plugin;
 mod backend;
 mod controls;
 mod host;
@@ -92,7 +93,7 @@ impl Bootstrap {
             }
             None => app.error = Some("Private storage unavailable. Restart Nacho to pair.".into()),
         }
-        app.check_updates(false, cx);
+        app.check_updates(cx);
         app
     }
 
@@ -107,7 +108,12 @@ impl Bootstrap {
             return;
         };
         self.busy = Some("Opening Nacho…");
-        let job = self.runtime.spawn(host::start(root, credentials, fresh));
+        let job = self.runtime.spawn(host::start(
+            root,
+            credentials,
+            fresh,
+            self.updates.local.clone(),
+        ));
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await;
             let _ = view.update_in(cx, |this, window, cx| {
@@ -137,11 +143,8 @@ impl Bootstrap {
             notice,
         } = mounted;
         let sign_out = cx.listener(Self::request_logout);
-        let check = cx.listener(|this, _: &ClickEvent, _, cx| this.check_updates(true, cx));
-        let label = self.updates.label();
         let view = cx.new(|cx| {
             NachoApp::with_backend(self.runtime.clone(), Arc::new(backend), window, cx)
-                .with_session_action(label, "refresh-cw", check)
                 .with_session_action("Sign out of Nacho…", "log-out", sign_out)
         });
         if let Some(notice) = notice {

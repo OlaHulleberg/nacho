@@ -35,6 +35,9 @@ jni = "=0.22.5"
 rust-embed = { version = "8", features = ["debug-embed"] }
 log = "0.4"
 
+[dev-dependencies]
+nacho-kernel = { path = "../../crates/nacho-kernel" }
+
 [profile.dev]
 debug = 0
 

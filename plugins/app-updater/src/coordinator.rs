@@ -1,7 +1,6 @@
 mod components;
 mod plugins;
 mod queue;
-pub(crate) use queue::{drain, enqueue, run};
 use crate::{
     api,
     host::{Host, HostError, call_json, decode, encode},
@@ -11,6 +10,7 @@ use crate::{
 use nacho_contracts::app_update::CheckUpdateRes;
 use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::{services, topics};
+pub(crate) use queue::{drain, enqueue, run};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
@@ -114,6 +114,7 @@ async fn execute_scheduled<H: Host>(
     pass: &mut Pass,
 ) -> Result<Value, HostError> {
     if !matches!(pass.mode, Mode::Components(..) | Mode::Retry) && initial.auto_update {
+        host.live().view().reset_app_feedback();
         api::emit_updated(host).await;
         let _ = check_desktop(host, initial, &pass.mode).await;
         state::change(host, |st| st.last_checked = Some(state::now())).await?;
@@ -139,6 +140,7 @@ async fn execute_check<H: Host>(
     initial: &UpdaterState,
     pass: &mut Pass,
 ) -> Result<Value, HostError> {
+    host.live().view().reset_app_feedback();
     api::emit_updated(host).await;
     let include_desktop = state::fetch_env(host).await.is_some();
     let entries = managed::list(host, true, None).await;
@@ -165,7 +167,7 @@ async fn run_parallel_check<H: Host>(
         calls.push(ParallelCall {
             service: services::APP_UPDATE.to_owned(),
             method: "check_update".to_owned(),
-            input: encode(&api::desktop_check_req(initial))?,
+            input: encode(&api::desktop_check_req(initial, false))?,
         });
         Some(idx)
     } else {
@@ -185,7 +187,9 @@ async fn run_parallel_check<H: Host>(
     let results = match batch {
         Ok(results) => results,
         Err(error) => {
-            return Ok(fallback_check(host, initial, include_desktop, !groups.is_empty(), &error).await);
+            return Ok(
+                fallback_check(host, initial, include_desktop, !groups.is_empty(), &error).await,
+            );
         }
     };
     let desktop = match desktop_idx {
@@ -209,7 +213,7 @@ async fn fallback_check<H: Host>(
     error: &HostError,
 ) -> Result<(), HostError> {
     let desktop = if include_desktop {
-        api::check_desktop(host, initial).await
+        api::check_desktop(host, initial, false).await
     } else {
         Ok(())
     };
@@ -225,7 +229,9 @@ async fn fallback_check<H: Host>(
     desktop
 }
 
-fn decode_desktop_result(slot: Option<&Result<Value, String>>) -> Result<CheckUpdateRes, HostError> {
+fn decode_desktop_result(
+    slot: Option<&Result<Value, String>>,
+) -> Result<CheckUpdateRes, HostError> {
     match slot {
         Some(Ok(value)) => decode(value.clone()),
         Some(Err(message)) => Err(HostError::new("check_update", message.clone())),
@@ -244,7 +250,12 @@ async fn check_desktop<H: Host>(
     {
         return Ok(());
     }
-    api::check_desktop(host, initial).await
+    api::check_desktop(
+        host,
+        initial,
+        matches!(mode, Mode::Startup | Mode::Automatic | Mode::Retry),
+    )
+    .await
 }
 
 async fn notify<H: Host>(host: &H, message: &str, running: bool) {

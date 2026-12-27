@@ -1,4 +1,4 @@
-use nacho_contracts::app_update::{AppEnvironment, AvailableUpdate};
+use nacho_contracts::app_update::{AppEnvironment, AvailableUpdate, InstallKind};
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use serde::{Deserialize, Serialize};
@@ -116,13 +116,27 @@ impl UpdaterState {
         }
     }
 
+    pub(crate) fn is_android(&self) -> bool {
+        self.last_env
+            .as_ref()
+            .is_some_and(|e| e.install_kind == InstallKind::AndroidApk)
+    }
+
+    pub(crate) fn app_label(&self) -> &'static str {
+        if self.is_android() {
+            "Android app"
+        } else {
+            "Desktop app"
+        }
+    }
+
     pub(crate) fn installable_update(&self) -> Option<&AvailableUpdate> {
         let env = self.last_env.as_ref()?;
         let update = self.available.as_ref()?;
         (env.self_update_supported
             && update.current_version == env.current_version
             && update.version != env.current_version
-            && !self.effective_pubkey().is_empty())
+            && (self.is_android() || !self.effective_pubkey().is_empty()))
         .then_some(update)
     }
 

@@ -19,6 +19,7 @@ struct MockHost {
     kv: Mutex<HashMap<(String, String), Value>>,
     env: Mutex<AppEnvironment>,
     next_update: Mutex<Option<AvailableUpdate>>,
+    install_error: Mutex<Option<HostError>>,
     calls: Mutex<Vec<(String, String, Value)>>,
     emitted: Mutex<Vec<(String, Value)>>,
 }
@@ -30,6 +31,7 @@ impl MockHost {
             kv: Mutex::new(HashMap::new()),
             env: Mutex::new(env),
             next_update: Mutex::new(None),
+            install_error: Mutex::new(None),
             calls: Mutex::new(Vec::new()),
             emitted: Mutex::new(Vec::new()),
         }
@@ -40,6 +42,25 @@ impl MockHost {
             .lock()
             .unwrap()
             .insert((service.into(), method.into()), value);
+    }
+
+    fn response(&self, service: &str, method: &str) -> Result<Value, HostError> {
+        if method == "install_update"
+            && let Some(error) = self.install_error.lock().unwrap().take()
+        {
+            return Err(error);
+        }
+        self.kv
+            .lock()
+            .unwrap()
+            .get(&(service.into(), method.into()))
+            .cloned()
+            .ok_or_else(|| {
+                HostError::new(
+                    "unknown_method",
+                    format!("unexpected call {service}.{method}"),
+                )
+            })
     }
 
     fn set_update(&self, update: Option<AvailableUpdate>) {
@@ -95,18 +116,7 @@ impl Host for MockHost {
             ("service.ui.shell", "register_settings_section" | "register_slot_provider") => {
                 Ok(Value::Null)
             }
-            _ => self
-                .kv
-                .lock()
-                .unwrap()
-                .get(&(service.into(), method.into()))
-                .cloned()
-                .ok_or_else(|| {
-                    HostError::new(
-                        "unknown_method",
-                        format!("unexpected call {service}.{method}"),
-                    )
-                }),
+            _ => self.response(service, method),
         };
         Box::pin(async move {
             if method == "check_update" {
@@ -163,6 +173,7 @@ async fn ui_action(host: &MockHost, action_id: &str, payload: Value) -> UiAction
     serde_json::from_value(val).unwrap()
 }
 
+mod android;
 mod coordinator;
 mod queue;
 

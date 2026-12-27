@@ -112,6 +112,12 @@ pub(crate) async fn handle_event<H: Host>(
     payload: Value,
 ) -> Result<(), HostError> {
     if topic == topics::UPDATES_CHANGED {
+        if let Some(message) = payload["app_update_progress"].as_str() {
+            let mut view = host.live().view();
+            if view.desktop_updating {
+                view.progress = Some(message.into());
+            }
+        }
         inventory::manual(host, &payload).await?;
         if payload["pool_changed"] == true {
             schedule::wake_retry(host, 350).await;
@@ -186,7 +192,7 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     }
     let catalog = inventory::catalog(host, false).await.unwrap_or_default();
     let components = managed::list(host, true, None).await;
-    let guard = if st.installable_update().is_some() {
+    let guard = if !st.is_android() && st.installable_update().is_some() {
         restart_guard(host).await
     } else {
         None
@@ -221,9 +227,16 @@ fn sidebar(
     }
     state.visible_banner_update().map(|update| {
         if live.desktop_queued(&update.version) {
-            ui::strip::progress("Desktop update queued", compact)
+            ui::strip::progress(
+                if state.is_android() {
+                    "Android update queued"
+                } else {
+                    "Desktop update queued"
+                },
+                compact,
+            )
         } else {
-            ui::strip::app(update, compact)
+            ui::strip::app(update, compact, state.is_android())
         }
     })
 }
@@ -254,26 +267,35 @@ async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostErr
 }
 
 async fn update_action<H: Host>(host: &H, mode: Mode) -> UiActionRes {
+    let checking = mode == Mode::Check;
     match coordinator::run(host, mode).await {
+        Err(err) if err.code == "inline_install" => UiActionRes {
+            ok: false,
+            message: None,
+            data: Value::Null,
+        },
+        Err(_) if checking && host.live().view().desktop_error.is_some() => ok_res(None),
         Ok(Value::String(message)) => ok_res(Some(message)),
         Ok(_) => ok_res(None),
         Err(err) => failed(err.message),
     }
 }
 
-pub(crate) fn desktop_check_req(initial: &UpdaterState) -> CheckUpdateReq {
+pub(crate) fn desktop_check_req(initial: &UpdaterState, background: bool) -> CheckUpdateReq {
     CheckUpdateReq {
         endpoints: vec![initial.effective_feed_url()],
         pubkey: initial.effective_pubkey(),
         timeout_secs: Some(20),
+        background,
     }
 }
 
 pub(crate) async fn check_desktop<H: Host>(
     host: &H,
     initial: &UpdaterState,
+    background: bool,
 ) -> Result<(), HostError> {
-    let req = desktop_check_req(initial);
+    let req = desktop_check_req(initial, background);
     let result =
         call_json::<_, _, CheckUpdateRes>(host, services::APP_UPDATE, "check_update", &req).await;
     apply_desktop_check(host, initial, result).await
@@ -292,14 +314,28 @@ pub(crate) async fn apply_desktop_check<H: Host>(
             "Update settings changed. Check again.",
         ));
     }
+    host.live().view().desktop_notice = None;
     host.live().view().desktop_error = result
         .as_ref()
         .err()
-        .map(|_| "Check failed. Try again.".into());
+        .map(|err| safe_message(err, "Check failed. Try again."));
     let res = result?;
     st.last_env = Some(res.env);
     st.available = res.update;
     state::save(host, &st).await
+}
+
+fn safe_message(err: &HostError, fallback: &str) -> String {
+    let text = err.message.trim();
+    if text.is_empty()
+        || text.len() > 300
+        || text.contains("://")
+        || text.contains(char::is_control)
+    {
+        fallback.into()
+    } else {
+        text.into()
+    }
 }
 
 async fn restart_guard<H: Host>(host: &H) -> Option<String> {
@@ -331,17 +367,20 @@ pub(crate) async fn install<H: Host>(host: &H, version: &str) -> Result<Value, H
     }
     {
         let mut view = host.live().view();
-        view.progress = Some("Updating desktop app…".into());
+        view.reset_app_feedback();
+        view.progress = Some(format!("Updating {}…", st.app_label()));
         view.desktop_updating = true;
     }
     emit_updated(host).await;
-    if let Some(message) = restart_guard(host).await {
+    if !st.is_android()
+        && let Some(message) = restart_guard(host).await
+    {
         return Err(HostError::new("restart_blocked", message));
     }
     let req = InstallUpdateReq {
         endpoints: vec![st.effective_feed_url()],
         pubkey: st.effective_pubkey(),
-        restart: true,
+        restart: !st.is_android(),
     };
     let result =
         call_json::<_, _, InstallUpdateRes>(host, services::APP_UPDATE, "install_update", &req)
@@ -351,14 +390,19 @@ pub(crate) async fn install<H: Host>(host: &H, version: &str) -> Result<Value, H
             host.live().view().desktop_error = None;
             state::change(host, |st| {
                 st.available = None;
-                st.record("Desktop app".into(), res.installed_version, false);
+                st.record(st.app_label().into(), res.installed_version, false);
             })
             .await?;
             Ok(Value::String(res.message))
         }
         Err(err) => {
-            host.live().view().desktop_error = Some("Update failed. Try again.".into());
-            Err(err)
+            let mut view = host.live().view();
+            if err.code == "permission_required" {
+                view.desktop_notice = Some(err.message);
+            } else {
+                view.desktop_error = Some(safe_message(&err, "Update failed. Try again."));
+            }
+            Err(HostError::new("inline_install", ""))
         }
     }
 }

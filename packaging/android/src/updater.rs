@@ -3,10 +3,12 @@ use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Write, path::PathBuf, time::Duration};
 
+#[cfg(any(test, target_os = "android"))]
+pub(crate) static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const PACKAGE: &str = "app.getnacho.android";
 const MANIFEST: &str =
     "https://github.com/OlaHulleberg/nacho/releases/download/android-latest/latest.json";
-const APK: &str =
+pub const APK: &str =
     "https://github.com/OlaHulleberg/nacho/releases/download/android-latest/Nacho-arm64.apk";
 const LIMIT: u64 = 256 * 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -182,3 +184,6 @@ pub async fn download(local: &Installed, release: Latest, progress: impl Fn(u64)
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(any(test, target_os = "android"))]
+pub(crate) mod settings;
