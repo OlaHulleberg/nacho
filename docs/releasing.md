@@ -10,8 +10,8 @@ To keep independent artifacts from colliding inside one repository, Nacho uses p
 | :--- | :--- | :--- | :--- |
 | Desktop App | `desktop-vX.Y.Z` | `desktop-latest` (`latest.json`) | `.AppImage`, `.deb`, `.flatpak`, `.dmg`, `.app.tar.gz`, NSIS `-setup.exe` |
 | Desktop Beta | `desktop-vX.Y.Z-beta.N` | `desktop-beta` (`latest.json`) | Prerelease testing channel |
-| ACP Proxy | `acp-proxy-latest` | `acp-proxy-latest` | Static Linux musl binaries for remote hosts |
-| WASM Plugins | `plugins-vX.Y.Z` | — | Signed WASM plugin repository artifacts |
+| ACP Proxy | `acp-proxy-<sha>-<run>-<attempt>` | `acp-proxy-latest` | Static Linux musl binaries for remote hosts |
+| WASM Plugins | `plugins-vX.Y.Z` | `plugins-latest` | Signed WASM plugin repository artifacts |
 
 Clients fetch the static updater manifest directly from GitHub's release CDN (no API rate limits):
 
@@ -45,7 +45,7 @@ git push origin desktop-v0.1.0
 ```
 
 GitHub Actions will:
-1. Build precompiled binaries for Linux (`x86_64`, `aarch64`), macOS (`aarch64`, `x86_64`), Windows (`x86_64`), and a Linux Flatpak bundle (`x86_64`).
+1. Build precompiled binaries for Linux (`x86_64`, `aarch64`), macOS (`aarch64`), Windows (`x86_64`), and a Linux Flatpak bundle (`x86_64`).
 2. Package native installers (`.AppImage`, `.deb`, `.dmg`, `.app.tar.gz`, `-setup.exe`) and sign updater payloads.
 3. Publish all artifacts to `desktop-v0.1.0`.
 4. Update `desktop-latest/latest.json` (or `desktop-beta/latest.json` for prerelease tags) so installed Nacho clients pick up the update automatically.

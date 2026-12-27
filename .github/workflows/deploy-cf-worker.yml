@@ -1,91 +1,68 @@
-name: Deploy Cloudflare Runtime Worker
-
+name: Deploy Cloudflare Worker
 on:
   push:
-    branches:
-      - main
-    paths:
-      - "plugins/runtime-cloudflare/worker/**"
-      - "plugins/runtime-cloudflare/isolate/**"
-      - "plugins/runtime-cloudflare/sandboxd/**"
-      - "plugins/github/sandbox/**"
-      - "crates/nacho-contracts/**"
-      - "crates/nacho-kernel/**"
-      - "plugins/*/src/**"
-      - "plugins/*/Cargo.toml"
-      - ".github/workflows/deploy-cf-worker.yml"
+    branches: [main]
+    paths: ['plugins/runtime-cloudflare/worker/**', 'plugins/runtime-cloudflare/isolate/**', 'plugins/runtime-cloudflare/sandboxd/**',
+      'plugins/github/sandbox/**', 'crates/nacho-contracts/**', 'crates/nacho-kernel/**',
+      'crates/nacho-workspace/**', 'plugins/accounts/**', 'plugins/acp-harness-agy/**',
+      'plugins/acp-harness-claude/**', 'plugins/acp-harness-codex/**', 'plugins/acp-harness-opencode/**',
+      'plugins/acp-harness-vibe/**', 'plugins/acp-host-boat/**', 'plugins/acp-remote/**',
+      'plugins/agents-md/**', 'plugins/automations/**', 'plugins/boat-client/**',
+      'plugins/catalog-models-dev/**', 'plugins/codemode/**', 'plugins/commands/**',
+      'plugins/decisions/**', 'plugins/durable-loop/**', 'plugins/github/**',
+      'plugins/llm/**', 'plugins/orchestration/**', 'plugins/projects/**',
+      'plugins/provider-alibaba-token-plan/**', 'plugins/provider-anthropic/**', 'plugins/provider-deepseek/**',
+      'plugins/provider-gemini/**', 'plugins/provider-openai/**', 'plugins/provider-opencode-go/**',
+      'plugins/provider-openrouter/**', 'plugins/providers/**', 'plugins/sandbox-boat/**',
+      'plugins/sandbox-cloudflare/**', 'plugins/sandbox-registry/**', 'plugins/session-log/**',
+      'plugins/swarm/**', 'plugins/thread-titles/**', 'plugins/tools-core/**',
+      'plugins/ui-compute/**', 'plugins/ui-conversation/**', 'plugins/ui-registry/**',
+      'plugins/ui-shell/**', 'plugins/ui-sidebar/**', 'plugins/ui-theme-obsidian/**',
+      'plugins/ui-workbench/**', 'plugins/usage/**', 'plugins/web-search/**',
+      'plugins/web-search-exa/**', 'plugins/web-search-tavily/**', '.github/workflows/deploy-cf-worker.yml']
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "GitHub Release tag for prebuilt Cloudflare Worker bundle"
-        required: true
-        default: "cf-worker-latest"
-
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
-
-concurrency:
-  group: deploy-cf-worker
-  cancel-in-progress: false
-
+permissions: {contents: write, id-token: write, attestations: write}
+concurrency: {group: deploy-cf-worker, cancel-in-progress: false}
 jobs:
   deploy:
     runs-on: ubuntu-latest
     environment: production
+    env:
+      TAG: cf-worker-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
+        with: {persist-credentials: false}
       - uses: actions/setup-node@v7
-        with:
-          node-version: "26.15.1"
-
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.100.1"
-          targets: wasm32-unknown-unknown
-
+        with: {node-version: '26.15.1'}
+      - uses: actions/cache@v4
+        with: {path: '~/.cargo/bin/worker-build', key: worker-build-0.10.0}
       - uses: Swatinem/rust-cache@v2
+        with: {workspaces: 'plugins/runtime-cloudflare/worker -> target', shared-key: cf-worker-v1}
+      - uses: docker/setup-buildx-action@v3
+      - run: echo "NACHO_IMAGE_TAG=cloudflare-build/${GITHUB_SHA:0:12}/nacho-host-cf-sandboxcontainer:${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@v7
         with:
-          workspaces: plugins/runtime-cloudflare/worker
-          shared-key: cf-worker-v1
-
-      - name: Build, verify and dry-run Worker release assets
-        env:
-          NACHO_CF_RELEASE_TAG: ${{ inputs.tag || 'cf-worker-latest' }}
-        run: plugins/runtime-cloudflare/worker/prebuilt/build.sh dist/cf-worker
-
-      - name: Sign the release checksums
-        id: checksums
-        uses: actions/attest@v4
-        with:
-          subject-path: dist/cf-worker/SHA256SUMS
-          create-storage-record: false
-
-      - name: Publish prebuilt worker bundle to GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ inputs.tag || 'cf-worker-latest' }}
-          TARGET_SHA: ${{ github.sha }}
-          BUNDLE: ${{ steps.checksums.outputs.bundle-path }}
+          context: .
+          file: plugins/runtime-cloudflare/sandboxd/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.NACHO_IMAGE_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - run: plugins/runtime-cloudflare/worker/prebuilt/build.sh dist
+      - uses: actions/attest@v4
+        id: sums
+        with: {subject-path: dist/SHA256SUMS, create-storage-record: false}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BUNDLE: ${{ steps.sums.outputs.bundle-path }}
         run: |
-          set -euo pipefail
-          git check-ref-format "refs/tags/$TAG"
-          [[ "$TAG" != -* ]]
-          cp "$BUNDLE" dist/cf-worker/SHA256SUMS.sigstore.json
-          gh attestation verify dist/cf-worker/SHA256SUMS --bundle "$BUNDLE" \
-            --repo "$GH_REPO" --source-digest "$TARGET_SHA" \
-            --signer-workflow "$GH_REPO/.github/workflows/deploy-cf-worker.yml"
-          (cd dist/cf-worker && sha256sum -c SHA256SUMS)
+          cp "$BUNDLE" dist/SHA256SUMS.sigstore.json
+          gh attestation verify dist/SHA256SUMS --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+            --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/deploy-cf-worker.yml"
+          (cd dist && sha256sum -c SHA256SUMS)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/cf-worker/* --clobber
+            gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/cf-worker/* \
-              --target "$TARGET_SHA" \
-              --title "Nacho Cloudflare Worker ($TAG)" \
-              --notes "Account-neutral cf Build Output, sandbox image, legacy Worker modules and signed SHA-256 checksums."
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --notes "Worker, sandbox image and signed checksums"
           fi

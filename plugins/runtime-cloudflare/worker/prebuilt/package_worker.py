@@ -10,7 +10,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from verify import OUTPUT, PINS, WORKER, check_neutral, check_output, js_inputs, require, sha256
+from verify import CONTAINER_CONFIG, OUTPUT, PINS, WORKER, check_neutral, check_output, js_inputs, require, sha256
 
 HERE = Path(__file__).resolve().parent
 IMAGE = "cf-sandbox-image.tar.gz"
@@ -94,6 +94,13 @@ def restore(archive, hashes, dest):
 
 def build_variant(project, cf, env, variant, dist):
     subprocess.run([cf, "build"], cwd=project, env={**env, "NACHO_BUILD_VARIANT": variant}, check=True)
+    if variant == "container" and (reference := env.get("NACHO_IMAGE_TAG")):
+        # cf accepts an existing reference as input. Prebuilt deploys load it locally.
+        config = project / CONTAINER_CONFIG
+        data = json.loads(config.read_bytes())
+        require(data["image"] == {"reference": reference}, "Unexpected prebuilt image")
+        data["image"] = {"localReference": reference}
+        write_json(config, data)
     hashes, tag = check_output(project, variant)
     archive = dist / f"cf-build-output-{variant}.tar.gz"
     with tarfile.open(archive, "w:gz", compresslevel=6) as tar:
@@ -134,6 +141,8 @@ def package(dist, desktop_only):
         release = json.loads((project / "release.json").read_bytes())
         if not desktop_only:
             stage_container(project)
+            if tag := os.getenv("NACHO_IMAGE_TAG"):
+                env["NACHO_IMAGE_TAG"] = tag
             variants["container"] = build_variant(project, cf, env, "container", dist)
     write_json(dist / "cf-build-output.json", {
         "worker_api": release["worker_api"], "release": release, "tools": PINS, "root": str(OUTPUT), "variants": variants,

@@ -1,244 +1,155 @@
 name: Desktop Release
-
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "Packager.toml"
-      - "crates/nacho-gpui/Cargo.toml"
-    tags:
-      - "desktop-v*"
+  push: {tags: ['desktop-v*']}
   workflow_dispatch:
     inputs:
-      version:
-        description: "SemVer version to release (leave empty to auto-bump next patch)"
-        required: false
-        default: ""
-      channel:
-        description: "Rolling manifest release tag (desktop-latest or desktop-beta)"
-        required: true
-        default: "desktop-latest"
-      prerelease:
-        description: "Mark release as prerelease"
-        required: true
-        type: boolean
-        default: false
-
+      version: {description: Version or blank for next patch}
+      channel: {description: Updater channel, type: choice, options: [desktop-latest, desktop-beta]}
+      prerelease: {description: Prerelease, type: boolean, default: false}
+permissions: {contents: read}
 concurrency:
   group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
-
-permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: 0
-
+defaults: {run: {shell: bash}}
 jobs:
   prepare:
     runs-on: ubuntu-latest
     outputs:
-      should_release: ${{ steps.meta.outputs.should_release }}
       version: ${{ steps.meta.outputs.version }}
-      tag: ${{ steps.meta.outputs.tag }}
       channel: ${{ steps.meta.outputs.channel }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Resolve release metadata
-        id: meta
-        shell: bash
+        with: {fetch-depth: 0}
+      - id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: bash scripts/resolve-desktop-release.sh
-
-  build-linux-x86_64:
-    needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
-    uses: ./.github/workflows/_desktop-build.yml
-    with:
-      platform: linux-x86_64
-      os: ubuntu-22.04
-      target: x86_64-unknown-linux-gnu
-      formats: appimage,deb
-      updater_format: appimage
-      version: ${{ needs.prepare.outputs.version }}
-      upload_raw_binary: true
-    secrets: inherit
-
   build:
     needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: linux-aarch64
-            os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            formats: appimage,deb
-            updater_format: appimage
-          - platform: macos-aarch64
-            os: macos-latest
-            target: aarch64-apple-darwin
-            formats: app,dmg
-            updater_format: app
-          - platform: macos-x86_64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            formats: app,dmg
-            updater_format: app
-          - platform: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-            formats: nsis
-            updater_format: nsis
-    uses: ./.github/workflows/_desktop-build.yml
-    with:
-      platform: ${{ matrix.platform }}
-      os: ${{ matrix.os }}
-      target: ${{ matrix.target }}
-      formats: ${{ matrix.formats }}
-      updater_format: ${{ matrix.updater_format }}
-      version: ${{ needs.prepare.outputs.version }}
-      upload_raw_binary: false
-    secrets: inherit
-
+          - {platform: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, formats: 'appimage,deb', updater_format: appimage}
+          - {platform: linux-aarch64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, formats: 'appimage,deb', updater_format: appimage}
+          - {platform: macos-aarch64, os: macos-latest, target: aarch64-apple-darwin, formats: 'app,dmg', updater_format: app}
+          - {platform: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc, formats: nsis, updater_format: nsis}
+    runs-on: ${{ matrix.os }}
+    environment: production
+    env:
+      TARGET: ${{ matrix.target }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libasound2-dev libfontconfig1-dev libvulkan-dev libwayland-dev \
+            libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libfuse2 file desktop-file-utils
+      - uses: Swatinem/rust-cache@v2
+        with: {workspaces: 'crates/nacho-gpui -> target', shared-key: 'desktop-${{ matrix.platform }}'}
+      - uses: taiki-e/install-action@v2
+        with: {tool: cargo-packager}
+      - env:
+          GGML_NATIVE: 'OFF'
+          NACHO_APP_VERSION: ${{ env.VERSION }}
+          NACHO_UPDATER_PUBKEY: ${{ secrets.NACHO_UPDATER_PUBKEY }}
+        run: cargo build --manifest-path crates/nacho-gpui/Cargo.toml --locked --release --target "$TARGET"
+      - name: Package and sign
+        env:
+          FORMAT: ${{ matrix.updater_format }}
+          FORMATS: ${{ matrix.formats }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY: ${{ secrets.NACHO_UPDATER_SIGNING_KEY }}
+          CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.NACHO_UPDATER_SIGNING_PASSWORD }}
+        run: |
+          if [[ -z $CARGO_PACKAGER_SIGN_PRIVATE_KEY ]]; then unset CARGO_PACKAGER_SIGN_PRIVATE_KEY CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD; fi
+          sed -i.bak -e "s/^version = .*/version = \"$VERSION\"/" \
+            -e "s|^binaries-dir = .*|binaries-dir = \"./crates/nacho-gpui/target/$TARGET/release\"|" Packager.toml
+          mkdir -p dist upload
+          if [[ $FORMAT == appimage ]]; then
+            file=AppRun-${TARGET%%-*}
+            cache="$HOME/.cache/.cargo-packager/AppImage"
+            mkdir -p "$cache"
+            curl -fsSL "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/$file" -o "$cache/$file"
+            chmod +x "$cache/$file"
+          fi
+          cargo packager --config Packager.toml --formats "$FORMATS" --target "$TARGET" --out-dir dist
+          case "$FORMAT" in
+            app)
+              file="dist/Nacho_${VERSION}_${PLATFORM}.app.tar.gz"
+              tar -czf "$file" -C dist Nacho.app
+              if [[ -n ${CARGO_PACKAGER_SIGN_PRIVATE_KEY:-} ]]; then cargo packager signer sign "$file"; fi ;;
+            appimage) set -- dist/*.AppImage; file=$1 ;;
+            nsis) set -- dist/*-setup.exe; file=$1 ;;
+          esac
+          test -s "$file"
+          if [[ -n ${CARGO_PACKAGER_SIGN_PRIVATE_KEY:-} ]]; then test -s "$file.sig"; fi
+          shopt -s nullglob
+          cp "$file" dist/*.sig dist/*.deb dist/*.dmg dist/*.msi upload/
+          jq -n --arg platform "$PLATFORM" --arg asset_name "${file##*/}" --arg format "$FORMAT" \
+            --arg signature "$(cat "$file.sig" 2>/dev/null || true)" \
+            '{platform:$platform,asset_name:$asset_name,format:$format,signature:$signature}' > "upload/meta-$PLATFORM.json"
+      - uses: actions/upload-artifact@v7
+        with: {name: 'desktop-${{ matrix.platform }}', path: 'upload/*'}
+      - if: matrix.platform == 'linux-x86_64'
+        uses: actions/upload-artifact@v7
+        with: {name: raw-linux, path: 'crates/nacho-gpui/target/${{ matrix.target }}/release/nacho-gpui'}
   build-flatpak:
-    needs: [prepare, build-linux-x86_64]
-    if: needs.prepare.outputs.should_release == 'true' && needs.build-linux-x86_64.result == 'success'
+    needs: [prepare, build]
     runs-on: ubuntu-24.04
     continue-on-error: true
     steps:
       - uses: actions/checkout@v7
-
       - uses: actions/download-artifact@v8
-        with:
-          name: raw-bin-linux-x86_64
-          path: packaging/flatpak
-
-      - name: Install Flatpak tooling
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends flatpak flatpak-builder elfutils appstream
-
-      - name: Build Flatpak bundle
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
+        with: {name: raw-linux, path: packaging/flatpak}
+      - run: |
+          sudo apt-get update && sudo apt-get install -y flatpak flatpak-builder elfutils appstream
           chmod +x packaging/flatpak/nacho-gpui
-          flatpak-builder --version
           flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          flatpak-builder --user --force-clean --install-deps-from=flathub \
-            --repo=flatpak-repo flatpak-build packaging/flatpak/dev.nachoapp.nacho.yml
-          mkdir -p flatpak-out
-          flatpak build-bundle flatpak-repo \
-            "flatpak-out/Nacho_${VERSION}_x86_64.flatpak" \
-            dev.nachoapp.nacho
-
+          flatpak-builder --user --force-clean --install-deps-from=flathub --repo=repo build packaging/flatpak/dev.nachoapp.nacho.yml
+          flatpak build-bundle repo "Nacho_${{ needs.prepare.outputs.version }}_x86_64.flatpak" dev.nachoapp.nacho
       - uses: actions/upload-artifact@v7
-        with:
-          name: desktop-flatpak-x86_64
-          path: flatpak-out/*.flatpak
-
+        with: {name: desktop-flatpak, path: '*.flatpak'}
   publish:
-    needs: [prepare, build-linux-x86_64, build, build-flatpak]
-    if: needs.prepare.outputs.should_release == 'true' && needs.build-linux-x86_64.result == 'success' && needs.build.result == 'success' && !cancelled()
+    needs: [prepare, build, build-flatpak]
+    if: needs.build.result == 'success' && !cancelled()
     environment: production
+    permissions: {contents: write}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
-        with:
-          pattern: desktop-*
-          merge-multiple: true
-          path: dist
-
-      - name: Assemble latest.json updater manifest
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-          TAG: ${{ needs.prepare.outputs.tag }}
-          REPO: ${{ github.repository }}
-        run: |
-          python3 -c '
-          import datetime, glob, json, os, pathlib
-          version = os.environ["VERSION"]
-          tag = os.environ["TAG"]
-          repo = os.environ["REPO"]
-          platforms = {}
-          for path in sorted(glob.glob("dist/platform-meta-*.json")):
-              meta = json.loads(pathlib.Path(path).read_text())
-              asset_name = meta.get("asset_name")
-              if not asset_name:
-                  continue
-              platforms[meta["platform"]] = {
-                  "url": f"https://github.com/{repo}/releases/download/{tag}/{asset_name}",
-                  "signature": meta.get("signature", ""),
-                  "format": meta["format"],
-              }
-          manifest = {
-              "version": version,
-              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-              "notes": f"Nacho v{version} desktop release.",
-              "platforms": platforms,
-          }
-          pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-          for path in glob.glob("dist/platform-meta-*.json"):
-              os.remove(path)
-          '
-          cat latest.json
-
-      - name: Publish immutable versioned release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with: {pattern: 'desktop-*', merge-multiple: true, path: dist}
+      - env:
+          GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          COMMIT_SHA: ${{ github.sha }}
-          TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
-        run: |
-          PRE_FLAG=""
-          if [ "$PRERELEASE" = "true" ]; then
-            PRE_FLAG="--prerelease"
-          fi
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* latest.json --clobber
-          else
-            gh release create "$TAG" dist/* latest.json \
-              --target "$COMMIT_SHA" \
-              --title "Nacho Desktop v${VERSION}" \
-              --generate-notes \
-              $PRE_FLAG
-          fi
-
-      - name: Update rolling channel pointer release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          COMMIT_SHA: ${{ github.sha }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
-          VERSION: ${{ needs.prepare.outputs.version }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
-          PRE_FLAG=""
-          if [ "$PRERELEASE" = "true" ]; then
-            PRE_FLAG="--prerelease"
+          TAG="desktop-v$VERSION"
+          flags=(--target "$GITHUB_SHA" --prerelease="$PRERELEASE")
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            [[ $(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha) == "$GITHUB_SHA" ]]
+            gh release download "$TAG" -p latest.json
+            jq -e --arg version "$VERSION" '.version == $version and (.platforms | length == 4)' latest.json
+          else
+            jq -se --arg version "$VERSION" --arg base "https://github.com/$GH_REPO/releases/download/$TAG/" '
+              {version:$version, pub_date:(now|todateiso8601), notes:("Nacho v"+$version+" desktop release."),
+               platforms:(map({key:.platform,value:{url:($base+.asset_name),signature,format}})|from_entries)}
+              | select(.platforms|length==4)' dist/meta-*.json > latest.json
+            rm dist/meta-*.json
+            gh release create "$TAG" dist/* latest.json "${flags[@]}" --title "Nacho Desktop v$VERSION" --generate-notes
           fi
           if gh release view "$CHANNEL" >/dev/null 2>&1; then
             gh release upload "$CHANNEL" latest.json --clobber
           else
-            gh release create "$CHANNEL" latest.json \
-              --target "$COMMIT_SHA" \
-              --title "Nacho Desktop Updater Channel (${CHANNEL})" \
-              --notes "Rolling updater manifest pointing to the latest Nacho desktop release (v${VERSION})." \
-              $PRE_FLAG
+            gh release create "$CHANNEL" latest.json "${flags[@]}" --latest=false --notes "Desktop updater manifest"
           fi

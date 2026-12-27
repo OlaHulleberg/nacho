@@ -1,6 +1,13 @@
 # Nacho Core Rules (Strict)
 
-These rules are mandatory for all humans and coding agents working in this repository. They are mechanically enforced by `crates/nacho-kernel/tests/core_architecture_guardrails.rs` (run on every `cargo test --workspace`), `clippy.toml`, and `.github/workflows/ci.yml`.
+These rules are mandatory for all humans and coding agents working in this repository. See `clippy.toml` and `.github/workflows/ci.yml` for automated checks.
+
+## CI & Test Discipline
+
+- Never touch `.github/workflows/*` or CI/release scripts unless the task is explicitly about CI or releases.
+- Never create CI/release helper scripts or unit tests, and never add guardrail or meta-test suites.
+- PR CI is compile-only (`ci.yml`, 10-minute hard cap). Run targeted tests locally. Do not add test suites or jobs to GitHub Actions.
+- The same branch is not a new test. Do not add redundant input variations or new test files unless adding genuinely new branching behavior or reproducing a real bug.
 
 ## 1. Core (`crates/`) Is Primitives Only
 
