@@ -220,6 +220,7 @@ fn approval_button(record: &DecisionRecord, action: &DecisionAction) -> UiNode {
         ),
     };
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: format!("decision-{}-{}", record.id, action.id),
         label: Some(action.label.clone()),
         icon: action.icon.clone(),

@@ -3,7 +3,7 @@ use nacho_contracts::runtime::RuntimeReadiness;
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, ComposerBinding, DropdownAction, DropdownItem, DropdownPin,
     DropdownSegmentOption, DropdownSegmentPicker, DropdownSidePanel, Justify, MenuDivider, MenuPlacement, NodeStyle, SubmitPreview, SuggestGroup,
-    OverflowMode, TextSize, UiActionTarget, UiFormFactor, UiMediaRule, UiNode, UiTone,
+    OverflowMode, TextSize, UiActionTarget, UiFormFactor, UiInput, UiMediaRule, UiNode, UiTone,
 };
 use serde_json::json;
 
@@ -110,6 +110,8 @@ pub(super) fn pending_slot(data: ComposerData<'_>) -> UiNode {
 
 #[derive(Clone, Copy)]
 pub(super) struct ComposerData<'a> {
+    pub(super) form_factor: UiFormFactor,
+    pub(super) input: UiInput,
     pub(super) context: &'a str,
     pub(super) runtimes: &'a RuntimeView,
     pub(super) providers: &'a ProvidersView,
@@ -117,6 +119,10 @@ pub(super) struct ComposerData<'a> {
     pub(super) suggest: &'a [SuggestGroup],
     pub(super) running: bool,
     pub(super) attachment_scope: Option<&'a str>,
+}
+
+fn touch_controls(form_factor: UiFormFactor, input: UiInput) -> bool {
+    form_factor == UiFormFactor::Mobile || input == UiInput::Touch
 }
 
 pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
@@ -129,7 +135,8 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         (false, true) => "Attach images only (PNG, JPEG, WebP or GIF up to 10 MB)",
         (false, false) => "Choose a vision model to attach images",
     };
-    let placeholder = super::suggest::placeholder(data.running, data.suggest);
+    let touch = touch_controls(data.form_factor, data.input);
+    let placeholder = super::suggest::placeholder(data.running, touch, data.suggest);
     let voice = &data.providers.voice;
     let native = state.ready && state.active_supports_audio == Some(true)
         && voice.mode == nacho_contracts::voice::VoiceMode::Auto;
@@ -145,7 +152,7 @@ pub(super) fn composer_surface(data: ComposerData<'_>) -> UiNode {
         attachment_scope,
         attachment_hint: Some(attachment_hint.into()),
         bottom_left: composer_left(data.providers),
-        bottom_right: composer_right(data.running, data.providers),
+        bottom_right: composer_right(data.running, touch, data.providers),
         suggest: data.suggest.to_vec(),
         submit_bindings: running_bindings(data.running, data.providers.session_id.as_deref()),
     };
@@ -228,7 +235,7 @@ fn composer_left(providers: &ProvidersView) -> Vec<UiNode> {
     vec![model]
 }
 
-fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
+fn composer_right(running: bool, touch: bool, providers: &ProvidersView) -> Vec<UiNode> {
     let mut controls = Vec::new();
     if providers.state.ready {
         let mode = providers.state.active_permission_mode;
@@ -249,9 +256,10 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
                 .variant(ButtonVariant::CircleStop)
                 .build(),
         );
-        return controls;
-    }
-    if !providers.state.ready {
+        if !providers.state.ready {
+            return controls;
+        }
+    } else if !providers.state.ready {
         controls.push(
             Action::new("composer-connect-model", "service.ui.shell", "set_view")
                 .label("Connect a model")
@@ -261,14 +269,54 @@ fn composer_right(running: bool, providers: &ProvidersView) -> Vec<UiNode> {
         );
         return controls;
     }
-    let send = Action::new("conv-send", SERVICE, "send_prompt")
+    let tooltip = match (touch, running) {
+        (true, _) => "Send message",
+        (_, true) => "Steer (Enter) · Hold for options",
+        _ => "Send message (Enter)",
+    };
+    let mut send = Action::new("conv-send", SERVICE, "send_prompt")
         .icon("arrow-up")
-        .tooltip("Send message (Enter)")
+        .tooltip(tooltip)
         .variant(ButtonVariant::CircleSend)
-        .fields(&["prompt"])
-        .build();
-    controls.push(send);
+        .fields(&["prompt"]);
+    if running {
+        let session_id = providers.session_id.as_deref();
+        send = send.payload(json!({ "session_id": session_id, "followup_mode": "steer" }))
+            .hold_menu(send_hold_items(session_id));
+    }
+    controls.push(send.build());
     controls
+}
+
+fn send_hold_items(session_id: Option<&str>) -> Vec<DropdownItem> {
+    [
+        ("steer", "Steer", "compass", "Add to the current turn", UiTone::Accent),
+        ("queue", "Queue", "clock", "Send when this turn ends", UiTone::Default),
+        ("hold", "Hold", "pause", "Keep until you change it", UiTone::Default),
+        ("interrupt", "Interrupt", "zap", "Stop this turn and send now", UiTone::Warning),
+    ].into_iter().map(|(mode, label, icon, subtitle, tone)| {
+        DropdownItem {
+            id: format!("conv-send-{mode}"),
+            label: label.into(),
+            subtitle: Some(subtitle.into()),
+            icon: Some(icon.into()),
+            tone,
+            active: mode == "steer",
+            divider: if mode == "interrupt" { MenuDivider::Before } else { MenuDivider::default() },
+            service: SERVICE.into(),
+            plugin_id: ID.into(),
+            action_id: "send_prompt".into(),
+            payload: json!({ "session_id": session_id, "followup_mode": mode }),
+            disabled: false,
+            badge: None,
+            group: None,
+            group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
+            detail: None,
+            pin: None,
+        }
+    }).collect()
 }
 
 pub(super) fn context_strip(
@@ -878,5 +926,62 @@ mod tests {
         other.id = "another".into();
         runtimes.list.runtimes.push(other);
         assert!(!collapsed(&runtimes, None, "0% context"));
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn running_hints_follow_input_and_form_factor() {
+        for (form, input, touch) in [
+            (UiFormFactor::Desktop, UiInput::Touch, true),
+            (UiFormFactor::Mobile, UiInput::Pointer, true),
+            (UiFormFactor::Desktop, UiInput::Pointer, false),
+        ] {
+            let hint = super::super::suggest::placeholder(true, touch_controls(form, input), &[]);
+            assert_eq!(hint.contains("Enter"), !touch);
+            assert_eq!(hint.contains("Tab"), !touch);
+            assert_eq!(hint.contains("hold send"), touch);
+        }
+    }
+
+    #[test]
+    fn running_actions_preserve_stop_and_bind_each_alternative() {
+        let mut state = providers::fallback();
+        state.ready = true;
+        let providers = ProvidersView {
+            state,
+            voice: Default::default(),
+            session_id: Some("thread".into()),
+            pinned: Vec::new(),
+            engine: None,
+        };
+        for touch in [true, false] {
+            let controls = composer_right(true, touch, &providers);
+            assert!(matches!(&controls[1], UiNode::ActionButton {
+                id, variant: ButtonVariant::CircleStop, ..
+            } if id == "conv-stop"));
+            let Some(UiNode::ActionButton { id, payload, field_ids, hold_menu, tooltip, .. }) = controls.last() else {
+                unreachable!()
+            };
+            assert_eq!(id, "conv-send");
+            assert_eq!(field_ids, &["prompt"]);
+            assert_eq!(payload["followup_mode"], "steer");
+            assert_eq!(tooltip.as_deref().is_some_and(|s| s.contains("Enter")), !touch);
+            check_items(hold_menu);
+        }
+    }
+
+    fn check_items(hold_menu: &[DropdownItem]) {
+        assert_eq!(hold_menu.len(), 4);
+        for (item, mode) in hold_menu.iter().zip(["steer", "queue", "hold", "interrupt"]) {
+            assert_eq!(item.payload, json!({"session_id":"thread","followup_mode":mode}));
+            assert_eq!(item.active, mode == "steer");
+            assert_eq!(item.action_id, "send_prompt");
+            assert_eq!(item.service, SERVICE);
+            assert_eq!(item.plugin_id, ID);
+        }
     }
 }

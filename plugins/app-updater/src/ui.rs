@@ -372,6 +372,7 @@ fn card(children: Vec<UiNode>) -> UiNode {
 
 fn btn(id: &str, label: &str, icon: &str, variant: ButtonVariant, action_id: &str) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: id.to_owned(),
         label: Some(label.to_owned()),
         icon: Some(icon.to_owned()),
@@ -395,6 +396,7 @@ fn btn_fields(
     field_ids: Vec<String>,
 ) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: id.to_owned(),
         label: Some(label.to_owned()),
         icon: Some(icon.to_owned()),

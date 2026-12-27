@@ -180,6 +180,7 @@ impl Action {
 
     pub(crate) fn build(self) -> UiNode {
         UiNode::ActionButton {
+            hold_menu: Vec::new(),
             id: self.id,
             label: self.label,
             icon: self.icon,

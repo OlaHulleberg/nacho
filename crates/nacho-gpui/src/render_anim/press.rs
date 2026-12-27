@@ -40,7 +40,11 @@ pub(crate) struct ButtonPress {
 
 impl ButtonPress {
     pub fn new(id: SharedString, window: &mut Window, cx: &mut App) -> Self {
-        let now = Instant::now();
+        Self::with_hold(id, false, window, cx)
+    }
+
+    pub fn with_hold(id: SharedString, hold: bool, window: &mut Window, cx: &mut App) -> Self {
+        let now = cx.background_executor().now();
         let state =
             window.use_keyed_state(SharedString::from(format!("press-{id}")), cx, |_, cx| {
                 PressState {
@@ -62,7 +66,7 @@ impl ButtonPress {
         if !focused {
             data.keyboard.set(false);
         }
-        let held = data.mouse.get() || data.keyboard.get();
+        let held = hold || data.mouse.get() || data.keyboard.get();
         let mut motion = data.motion.get();
         let scale = press_scale(&mut motion, held, cx.reduce_motion(), now);
         if motion.painted != f32::from(motion.open) {

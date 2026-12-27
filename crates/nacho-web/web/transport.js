@@ -220,7 +220,7 @@ export class DirectTransport {
   /** @returns {Record<string, string>} */
   #headers() {
     /** @type {Record<string, string>} */
-    const headers = { accept: "application/json" };
+    const headers = { accept: "application/json", "x-nacho-ui-client": clientHeader() };
     if (this.#token) headers.authorization = `Bearer ${this.#token}`;
     return headers;
   }
@@ -521,4 +521,17 @@ export class DirectTransport {
     this.#closeSocket();
     this.#onEvent?.();
   }
+}
+
+export function clientHeader(win = globalThis.window) {
+  const width = win?.innerWidth ?? 1024;
+  const touch = win?.matchMedia?.("(pointer: coarse)").matches ?? false;
+  const ua = win?.navigator?.userAgent ?? "";
+  const os = /Android/.test(ua) ? "android" : /iPhone|iPad/.test(ua) ? "ios"
+    : /Windows/.test(ua) ? "windows" : /Mac/.test(ua) ? "macos" : /Linux/.test(ua) ? "linux" : "web";
+  return JSON.stringify({
+    os, form_factor: touch || /Mobile/.test(ua) ? "mobile" : "desktop",
+    input: touch ? "touch" : "pointer",
+    viewport: width < 600 ? "compact" : width < 960 ? "medium" : "wide",
+  });
 }

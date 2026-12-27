@@ -377,6 +377,7 @@ fn footer(
 
 fn decline_button(record: &DecisionRecord) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: format!("decision-decline-{}", record.id),
         label: Some("Decline".to_owned()),
         icon: None,
@@ -472,6 +473,7 @@ fn button(
         Vec::new()
     };
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: format!(
             "decision-{}-{}",
             if next { "next" } else { "back" },

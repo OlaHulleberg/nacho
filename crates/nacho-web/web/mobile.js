@@ -166,3 +166,74 @@ export function swipeHandlers(direction, onSwipe) {
     },
   };
 }
+
+/** @typedef {{ move: (e: PointerEvent) => void, release: (e: PointerEvent) => void, close: () => void }} HoldPopup */
+/** @type {WeakSet<EventTarget>} */
+const consumed = new WeakSet();
+
+/** @param {MouseEvent} event */
+export function consumedHold(event) {
+  return event.detail !== 0 && event.currentTarget && consumed.has(event.currentTarget);
+}
+
+/**
+ * @param {(button: HTMLElement) => HoldPopup} open
+ * @param {() => boolean} enabled
+ */
+export function holdMenuHandlers(open, enabled) {
+  /** @param {PointerEvent} start */
+  function pointerdown(start) {
+    const button = /** @type {HTMLElement} */ (start.currentTarget);
+    if (!start.isPrimary || start.button !== 0) return;
+    if (button.getAttribute("aria-expanded") === "true") {
+      consumed.add(button);
+      return;
+    }
+    consumed.delete(button);
+    if (!enabled()) return;
+    button.setPointerCapture(start.pointerId);
+    button.setAttribute("data-charging", "");
+    const controller = new AbortController();
+    const opts = { signal: controller.signal };
+    /** @type {HoldPopup | undefined} */
+    let menu;
+    const timer = setTimeout(() => {
+      if (!button.isConnected || !enabled()) return cancel();
+      consumed.add(button);
+      button.removeAttribute("data-charging");
+      menu = open(button);
+    }, 335);
+    function finish() {
+      clearTimeout(timer);
+      controller.abort();
+      button.removeAttribute("data-charging");
+    }
+    function cancel() {
+      consumed.add(button);
+      finish();
+      menu?.close();
+    }
+    button.addEventListener("pointermove", (e) => {
+      if (e.pointerId !== start.pointerId) return;
+      if (menu) menu.move(e);
+      else if (Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) > 10) cancel();
+    }, opts);
+    button.addEventListener("pointerup", (e) => {
+      if (e.pointerId !== start.pointerId) return;
+      if (!menu && Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY) > 10) return cancel();
+      finish();
+      menu?.release(e);
+    }, opts);
+    for (const type of ["pointercancel", "lostpointercapture"]) button.addEventListener(type, cancel, opts);
+    window.addEventListener("blur", cancel, opts);
+    window.addEventListener("keydown", (e) => { if (e.key === "Escape" && !menu) cancel(); }, opts);
+  }
+  /** @param {MouseEvent} e */
+  function contextmenu(e) {
+    e.preventDefault();
+    if (e.button === 2 && enabled() && /** @type {PointerEvent} */ (e).pointerType !== "touch") {
+      open(/** @type {HTMLElement} */ (e.currentTarget));
+    }
+  }
+  return { pointerdown, contextmenu };
+}

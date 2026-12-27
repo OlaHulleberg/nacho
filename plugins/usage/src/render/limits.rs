@@ -50,6 +50,7 @@ fn limits_heading(data: &UsageRenderData<'_>) -> UiNode {
     }
     if !data.snapshots.is_empty() {
         right.push(UiNode::ActionButton {
+            hold_menu: Vec::new(),
             id: "usage-refresh".to_owned(),
             label: None,
             icon: Some("refresh-cw".to_owned()),
@@ -130,6 +131,7 @@ fn empty_limits_state(data: &UsageRenderData<'_>) -> UiNode {
             8,
             Justify::Start,
             vec![UiNode::ActionButton {
+                hold_menu: Vec::new(),
                 id: "usage-empty-refresh".to_owned(),
                 label: Some("Refresh limits".to_owned()),
                 icon: Some("refresh-cw".to_owned()),

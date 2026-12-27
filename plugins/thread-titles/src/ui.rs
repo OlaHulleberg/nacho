@@ -115,6 +115,7 @@ fn instructions(value: &str) -> UiNode {
         submit_action: Some("save_instructions".into()),
     };
     let save = UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "save-title-instructions".into(),
         label: Some("Save".into()),
         icon: None,
