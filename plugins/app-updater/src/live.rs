@@ -24,6 +24,8 @@ pub(crate) struct View {
     pub queue_error: Option<String>,
     pub deferred: BTreeSet<String>,
     pub failed: BTreeSet<String>,
+    #[serde(default)]
+    pub desktop_notice: Option<String>,
     pub desktop_error: Option<String>,
     #[serde(default)]
     pub desktop_updating: bool,
@@ -31,6 +33,11 @@ pub(crate) struct View {
 }
 
 impl View {
+    pub fn reset_app_feedback(&mut self) {
+        self.desktop_notice = None;
+        self.desktop_error = None;
+    }
+
     pub fn queued(&self, key: &str) -> bool {
         self.pending.iter().any(|mode| match mode {
             Mode::Plugin(id) => key.strip_prefix("plugin:") == Some(id.as_str()),

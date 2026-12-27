@@ -99,15 +99,14 @@ impl Render for Bootstrap {
             .text_color(rgb(FG))
             .text_size(px(16.))
             .track_focus(&self.focus);
-        let mut insets = ime::insets();
+        let insets = ime::insets();
         root = root
             .pt(insets.top)
             .pb(insets.bottom)
             .pl(insets.left)
             .pr(insets.right);
-        if let Some((bar, height)) = self.update_bar(cx) {
+        if let Some(bar) = self.update_bar(cx) {
             root = root.gap_0().child(bar);
-            insets.top += px(height);
         }
         let content = match &self.session {
             Some(session) if self.confirm_logout => {

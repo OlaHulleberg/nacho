@@ -54,3 +54,54 @@ async fn verify_size_and_digest_retry_only_once() {
         assert_eq!(attempts, calls);
     }
 }
+
+#[test]
+fn android_release_and_debug_environment() {
+    let mut local: Installed = from_value(json!({
+        "package":PACKAGE, "version_code":41, "version_name":"0.1.41", "cache":"/cache"
+    }))
+    .unwrap();
+    let response = settings::checked(&local, Some(&latest()));
+    assert!(response.env.self_update_supported);
+    assert_eq!(response.env.install_kind.label(), "Android APK");
+    let update = response.update.unwrap();
+    assert_eq!(update.current_version, "0.1.41");
+    assert_eq!(update.version, "0.1.42");
+    assert_eq!(update.format, "apk");
+    assert_eq!(update.download_url, APK);
+    local.package.push_str(".debug");
+    let debug = settings::checked(&local, Some(&latest()));
+    assert!(!debug.env.self_update_supported && debug.update.is_none());
+    assert_eq!(
+        debug.env.managed_hint.as_deref(),
+        Some("Debug build — install updates manually.")
+    );
+}
+
+#[test]
+fn only_background_checks_reuse_recent_results() {
+    assert!(settings::use_cache(true, Duration::from_secs(899)));
+    assert!(!settings::use_cache(true, Duration::from_secs(900)));
+    assert!(!settings::use_cache(false, Duration::ZERO));
+}
+
+#[test]
+fn update_bar_only_for_actionable_welcome_states() {
+    use settings::Status;
+    assert!(!Status::Idle.show_bar(true));
+    for status in [
+        Status::Ready(latest()),
+        Status::Permission(latest()),
+        Status::Installing("Downloading".into()),
+    ] {
+        assert!(status.show_bar(true));
+        assert!(!status.show_bar(false));
+        match status {
+            Status::Ready(release) | Status::Permission(release) => {
+                assert_eq!(release.version_code, 42)
+            }
+            Status::Installing(text) => assert_eq!(text, "Downloading"),
+            Status::Idle => unreachable!(),
+        }
+    }
+}

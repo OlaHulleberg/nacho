@@ -1,20 +1,11 @@
 use super::{controls::*, *};
 use crate::updater::{self, Installed, Latest};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-#[derive(Default)]
-enum Status {
-    #[default]
-    Idle,
-    Checking,
-    Notice(String),
-    Ready(Latest),
-    Permission(Latest),
-    Installing(String),
-}
+use crate::updater::settings::{Status, use_cache};
 
 pub(super) struct Updates {
-    local: Option<Arc<Installed>>,
+    pub(super) local: Option<Arc<Installed>>,
     last: Option<Instant>,
     dismissed: Option<u64>,
     status: Status,
@@ -29,7 +20,11 @@ impl Updates {
             while active.changed().await.is_ok() {
                 if *active.borrow_and_update()
                     && view
-                        .update(cx, |this, cx| this.check_updates(false, cx))
+                        .update(cx, |this, cx| {
+                            if this.session.is_none() {
+                                this.check_updates(cx);
+                            }
+                        })
                         .is_err()
                 {
                     break;
@@ -53,13 +48,6 @@ impl Updates {
         }
     }
 
-    pub(super) fn label(&self) -> String {
-        self.local.as_ref().map_or_else(
-            || "Check for updates".into(),
-            |local| format!("Check for updates (v{})", local.version_name),
-        )
-    }
-
     fn dismiss(&mut self) {
         if let Status::Ready(release) | Status::Permission(release) = &self.status {
             self.dismissed = Some(release.version_code);
@@ -75,12 +63,16 @@ impl Updates {
 }
 
 impl Bootstrap {
-    pub(super) fn check_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if !manual
-            && self
+    fn welcome_updates(&self) -> bool {
+        self.session.is_none() && self.busy.is_none() && matches!(self.pairing, Pairing::Welcome)
+    }
+
+    pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if !self.welcome_updates()
+            || self
                 .updates
                 .last
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(900))
+                .is_some_and(|t| use_cache(true, t.elapsed()))
         {
             return;
         }
@@ -91,13 +83,8 @@ impl Bootstrap {
         let Some(local) = self.updates.local.clone() else {
             return;
         };
-        if !manual && !local.automatic() {
+        if !local.automatic() {
             return;
-        }
-        if manual {
-            self.updates.dismissed = None;
-            self.updates.status = Status::Checking;
-            cx.notify();
         }
         let task = self
             .runtime
@@ -113,8 +100,6 @@ impl Bootstrap {
                     Ok(Some(release)) if updates.dismissed != Some(release.version_code) => {
                         Status::Ready(release)
                     }
-                    Ok(None) if manual => Status::Notice("Android app up to date.".into()),
-                    Err(error) if manual => Status::Notice(error.into()),
                     Err(_) => return,
                     _ => Status::Idle,
                 };
@@ -134,7 +119,10 @@ impl Bootstrap {
         self.updates.check = None;
         self.updates.status = match installer::allowed() {
             Ok(false) => Status::Permission(release),
-            Err(_) => Status::Notice("Could not open install settings.".into()),
+            Err(_) => {
+                self.error = Some("Could not open install settings.".into());
+                Status::Ready(release)
+            }
             Ok(true) => {
                 self.download(local, release, cx);
                 Status::Installing("Downloading 0%".into())
@@ -146,6 +134,9 @@ impl Bootstrap {
     fn download(&self, local: Arc<Installed>, release: Latest, cx: &mut Context<Self>) {
         let (send, mut progress) = tokio::sync::watch::channel(0);
         let task = self.runtime.spawn(async move {
+            let _guard = updater::INSTALL
+                .try_lock()
+                .map_err(|_| "Installation already in progress.")?;
             updater::download(&local, release, |percent| {
                 send.send_replace(percent);
             })
@@ -167,20 +158,21 @@ impl Bootstrap {
             }
             let result = task.await.unwrap_or_else(|_| Err("Update failed.".into()));
             let _ = view.update(cx, |this, cx| {
-                this.updates.status =
-                    Status::Notice(result.err().unwrap_or_else(|| "Update installed.".into()));
+                this.updates.status = Status::Idle;
+                if this.session.is_none() {
+                    this.error = result.err();
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    pub(super) fn update_bar(&self, cx: &mut Context<Self>) -> Option<(Div, f32)> {
+    pub(super) fn update_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
         let status = &self.updates.status;
-        if matches!(status, Status::Idle) {
+        if !status.show_bar(self.welcome_updates()) {
             return None;
         }
-        let height = 52.;
         let content = col().flex_1().gap_0().child(self.app_status(cx));
         let bar = div()
             .flex()
@@ -189,17 +181,14 @@ impl Bootstrap {
             .flex_none()
             .bg(rgb(CARD))
             .px_2()
-            .h(px(height))
+            .h(px(52.))
             .child(content)
-            .when(
-                !matches!(status, Status::Installing(_) | Status::Checking),
-                |bar| {
-                    bar.child(button("×", false, cx, |this, _, _| {
-                        this.updates.dismiss();
-                    }))
-                },
-            );
-        Some((bar, height))
+            .when(!matches!(status, Status::Installing(_)), |bar| {
+                bar.child(button("×", false, cx, |this, _, _| {
+                    this.updates.dismiss();
+                }))
+            });
+        Some(bar)
     }
 
     fn app_status(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -214,10 +203,9 @@ impl Bootstrap {
                     .child(button("Install", true, cx, |this, _, cx| this.install(cx)))
                     .into_any_element();
             }
-            Status::Installing(text) | Status::Notice(text) => {
+            Status::Installing(text) => {
                 return note(text.clone()).line_clamp(2).into_any_element();
             }
-            Status::Checking => return note("Checking for updates…").into_any_element(),
             Status::Idle => return div().into_any_element(),
         };
         div()

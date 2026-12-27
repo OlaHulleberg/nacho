@@ -8,6 +8,9 @@ mod platform;
 mod qr;
 #[cfg(any(test, target_os = "android"))]
 mod scan;
+#[cfg(all(test, not(target_os = "android")))]
+#[path = "app/test_host.rs"]
+mod test_host;
 pub mod updater;
 
 #[cfg(target_os = "android")]
