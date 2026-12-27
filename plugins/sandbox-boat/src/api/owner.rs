@@ -8,9 +8,31 @@ async fn workspace_rpc_v2(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    let command = format!(
-        "\"${{NACHO_WORKSPACED_BIN:-/home/user/.nacho/bin/nacho-workspaced}}\" --workspace {WORKSPACE_ROOT} --meta /home/user/.nacho rpc {method} <<'WS_RPC'\n{input}\nWS_RPC"
+    let rpc = format!(
+        "\"${{NACHO_WORKSPACED_BIN:-/home/user/.nacho/bin/nacho-workspaced}}\" --workspace {WORKSPACE_ROOT} --meta /home/user/.nacho rpc {method}"
     );
+    let data = input.to_string();
+    let command = if data.len() < 96 * 1024 {
+        format!("{rpc} <<'WS_RPC'\n{data}\nWS_RPC")
+    } else {
+        let tmp = client::run_command(
+            host,
+            cfg,
+            vm,
+            json!({"command":"mktemp /tmp/nacho-ws.XXXXXXXXXX","timeoutSeconds":10}),
+        )
+        .await?;
+        let tmp = hydrate::checked_output(tmp)?;
+        let path = tmp.trim();
+        if !path
+            .strip_prefix("/tmp/nacho-ws.")
+            .is_some_and(|s| s.len() == 10 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        {
+            return Err(HostError::new("workspace_rpc", "Invalid staging path"));
+        }
+        client::write_file(host, cfg, vm, path, &data).await?;
+        format!("trap 'rm -f {path}' EXIT; {rpc} < {path}")
+    };
     let out = client::run_command(
         host,
         cfg,
@@ -156,6 +178,7 @@ pub(super) async fn dispatch(
         "workspace_info" => "info",
         "workspace_attach" => "attach",
         "workspace_changes" => "changes",
+        "workspace_fs_apply_batch" => "fs/apply_batch",
         "workspace_fs_read" => "fs/read",
         "workspace_fs_write" => "fs/write",
         "workspace_fs_edit" => "fs/edit",
@@ -176,6 +199,9 @@ pub(super) async fn dispatch(
         })
         .ok_or_else(|| HostError::new("workspace_unavailable", "Owner not attached"))?;
     let (session, mut result) = run_live_rpc(host, &mut cfg, &id, rpc, input).await?;
+    if let Some(seq) = result["journal"]["head_seq"].as_u64() {
+        advance_owner(host, &id, &session, seq).await?;
+    }
     if rpc == "info" {
         result["instance_id"] = json!(session.sandbox_id);
     }
@@ -288,13 +314,21 @@ pub(super) async fn commit(
             }
         }
     }
-    *s = session::update(host, id, s, |cur| {
+    *s = advance_owner(host, id, s, res.head_seq).await?;
+    Ok(delta)
+}
+async fn advance_owner(
+    host: &impl Host,
+    id: &str,
+    s: &BoatSessionState,
+    seq: u64,
+) -> Result<BoatSessionState, HostError> {
+    session::update(host, id, s, |cur| {
         if cur.owner_epoch != s.owner_epoch {
             return Err(HostError::new("stale_epoch", "Owner replaced"));
         }
-        cur.owner_seq = cur.owner_seq.max(res.head_seq);
+        cur.owner_seq = cur.owner_seq.max(seq);
         Ok(())
     })
-    .await?;
-    Ok(delta)
+    .await
 }

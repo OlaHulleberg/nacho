@@ -89,75 +89,12 @@ async fn query_changes(
 ) -> Reply<WorkspaceChangesRes> {
     changes(s, Json(q)).await
 }
-async fn read(
+async fn file(
     State(s): State<AppState>,
-    Json(q): Json<WorkspaceFsRead>,
-) -> Reply<WorkspaceFsReadRes> {
-    run(s, move |e| {
-        let bytes = e.fs.fs_read(&q.path)?;
-        Ok(Json(WorkspaceFsReadRes {
-            content: String::from_utf8(bytes.clone()).ok(),
-            bytes,
-        }))
-    })
-    .await
-}
-fn mutation(ok: bool) -> Json<WorkspaceFsMutationRes> {
-    Json(WorkspaceFsMutationRes {
-        ok,
-        error_code: (!ok).then(|| "old_text_not_found".to_owned()),
-    })
-}
-async fn write(
-    State(s): State<AppState>,
-    Json(q): Json<WorkspaceFsWrite>,
-) -> Reply<WorkspaceFsMutationRes> {
-    run(s, move |e| {
-        let data = match q.data {
-            WorkspaceData::Content(text) => text.into_bytes(),
-            WorkspaceData::Bytes(bytes) => bytes,
-        };
-        e.fs.fs_write(&q.path, &data, q.mode)?;
-        Ok(mutation(true))
-    })
-    .await
-}
-async fn edit(
-    State(s): State<AppState>,
-    Json(q): Json<WorkspaceFsEdit>,
-) -> Reply<WorkspaceFsMutationRes> {
-    run(s, move |e| {
-        e.fs.fs_edit(&q.path, &q.old_text, &q.new_text)
-            .map(mutation)
-    })
-    .await
-}
-async fn delete(
-    State(s): State<AppState>,
-    Json(q): Json<WorkspaceFsDelete>,
-) -> Reply<WorkspaceFsMutationRes> {
-    run(s, move |e| {
-        e.fs.fs_delete(&q.path)?;
-        Ok(mutation(true))
-    })
-    .await
-}
-async fn stat(
-    State(s): State<AppState>,
-    Json(q): Json<WorkspaceFsStat>,
-) -> Reply<WorkspaceFsStatRes> {
-    run(s, move |e| e.fs.fs_stat(&q.path).map(Json)).await
-}
-async fn list(
-    State(s): State<AppState>,
-    Json(q): Json<WorkspaceFsList>,
-) -> Reply<WorkspaceFsListRes> {
-    run(s, move |e| {
-        Ok(Json(WorkspaceFsListRes {
-            paths: e.fs.fs_list(&q.path)?,
-        }))
-    })
-    .await
+    Path(method): Path<String>,
+    Json(q): Json<serde_json::Value>,
+) -> Reply<serde_json::Value> {
+    run(s, move |e| e.fs_rpc(&format!("fs/{method}"), q).map(Json)).await
 }
 async fn blob(State(s): State<AppState>, Path(key): Path<String>) -> Result<Vec<u8>, Error> {
     run(s, move |e| e.cas.get(&key)).await
@@ -170,19 +107,45 @@ pub fn routes() -> Router<AppState> {
     Router::new().nest(
         "/ws/v2",
         Router::new()
+            .route("/checkpoint", post(checkpoint))
+            .route("/restore", post(restore))
             .route("/info", get(info).post(info))
             .route("/attach", post(attach))
             .route("/commit", post(commit))
             .route("/changes", get(query_changes).post(changes))
-            .route("/fs/read", post(read))
-            .route("/fs/write", post(write))
-            .route("/fs/edit", post(edit))
-            .route("/fs/delete", post(delete))
-            .route("/fs/stat", post(stat))
-            .route("/fs/list", post(list))
+            .route("/fs/{method}", post(file))
             .route(
                 "/blob/{hash}",
                 get(blob).put(put).layer(DefaultBodyLimit::disable()),
             ),
     )
+}
+
+#[derive(serde::Deserialize)]
+struct Cursor {
+    epoch: u64,
+    seq: u64,
+}
+async fn checkpoint(
+    State(s): State<AppState>,
+    Json(cursor): Json<Cursor>,
+) -> Reply<serde_json::Value> {
+    run(s, move |e| {
+        let info = e.info();
+        let reset = cursor.epoch != info.epoch;
+        let base = reset.then(|| e.journal_base());
+        let changes = e.changes_since(if reset { 0 } else { cursor.seq });
+        Ok(Json(
+            serde_json::json!({"info":info,"base":base,"commits":changes.commits}),
+        ))
+    })
+    .await
+}
+#[derive(serde::Deserialize)]
+struct Restore {
+    base: Manifest,
+    commits: Vec<WorkspaceCommit>,
+}
+async fn restore(State(s): State<AppState>, Json(q): Json<Restore>) -> Reply<WorkspaceInfo> {
+    run(s, move |e| e.restore_journal(q.base, q.commits).map(Json)).await
 }

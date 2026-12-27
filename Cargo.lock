@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.84"
+version = "0.1.85"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -3312,7 +3312,7 @@ version = "0.1.0"
 
 [[package]]
 name = "nacho-workspace"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "blake3",
  "ignore",

@@ -35,6 +35,7 @@ fn scope_dir(state: &AppState, scope: &str) -> Option<PathBuf> {
 
 fn scope_excludes(scope: &str) -> &'static [&'static str] {
     match scope {
+        "persist" => &["ws"],
         "tmp" => &["nacho-gh", "nacho-git"],
         "cargo" => &["src"],
         _ => &[],

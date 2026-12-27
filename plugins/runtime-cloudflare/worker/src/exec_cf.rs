@@ -281,7 +281,7 @@ impl CfExecRouterPlugin {
         self.owner_gate.lock().await
     }
 
-    fn mounted_ctx(&self) -> Option<Context> {
+    pub(crate) fn mounted_ctx(&self) -> Option<Context> {
         self.ctx
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -381,7 +381,11 @@ impl CfExecRouterPlugin {
 
     async fn materialize_workspace(&self, req: &mut ExecRequest) -> Result<(), KernelError> {
         if req.workspace_deferred {
-            req.workspace_files = self.workspace_files(&req.session_id).await?;
+            let status = crate::workspace_broker::status(&self.broker, &req.session_id)
+                .map_err(|e| plugin_err("workspace_owner", e))?;
+            if status.owner_kind == "isolate" {
+                req.workspace_files = self.workspace_files(&req.session_id).await?;
+            }
             req.workspace_deferred = false;
         }
         Ok(())
@@ -670,7 +674,13 @@ impl CfExecRouterPlugin {
         req: ExecRequest,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
-        if req.backend == ExecBackendHint::Container {
+        if req.backend == ExecBackendHint::Container
+            || (req.backend == ExecBackendHint::Auto
+                && crate::workspace_broker::status(&self.broker, &req.session_id)
+                    .map_err(|e| plugin_err("workspace_owner", e))?
+                    .owner_kind
+                    != "isolate")
+        {
             return self.run_container(req, event_session_id).await;
         }
         if req.backend == ExecBackendHint::Auto
@@ -753,6 +763,16 @@ async fn read_container_file(
     mut req: nacho_contracts::workspace::ReadFileReq,
 ) -> Result<Payload, KernelError> {
     req.session_id = plugin.workspace_session_id(&req.session_id).await;
+    let _guard = plugin.lock_owner().await;
+    workspace_ops::validate_workspace_path(&req.path)?;
+    let state = crate::workspace_broker::status(&plugin.broker, &req.session_id)
+        .map_err(|e| plugin_err("workspace_owner", e))?;
+    if state.owner_kind != "isolate" {
+        let ctx = plugin
+            .mounted_ctx()
+            .ok_or_else(|| plugin_err("unavailable", "No workspace"))?;
+        return crate::workspace_broker::owner_bytes(&plugin.env, &ctx, &req, state).await;
+    }
     if let Some(service) = sandbox_service(plugin, &req.session_id).await? {
         let ctx = plugin.mounted_ctx().ok_or_else(|| plugin_err("unavailable", "No workspace"))?;
         return ctx.call_service(&service, "read_bytes", Payload::json(&req)?).await;

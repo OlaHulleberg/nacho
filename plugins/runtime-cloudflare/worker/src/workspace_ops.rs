@@ -27,8 +27,10 @@ pub(crate) fn dynamic_worker_id(prefix: &str, parts: &[&[u8]]) -> String {
 pub(crate) fn is_valid_workspace_path(path: &str) -> bool {
     !(path.is_empty()
         || path.starts_with('/')
-        || path.starts_with('\\')
-        || path.split(['/', '\\']).any(|segment| segment == ".."))
+        || path.contains(['\\', '\0'])
+        || path
+            .split(['/', '\\'])
+            .any(|segment| matches!(segment, "" | "." | "..")))
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]

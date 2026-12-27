@@ -8,8 +8,8 @@ use crate::host::{call_json, encode, join2};
 use crate::workspace::{
     Ack, Batch, Commit, Files, Receipt, Stamp, normalize_github_origin, stamps, valid_path,
 };
-use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo};
 use nacho_contracts::http::{HttpRequest, HttpResponse};
+use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo};
 use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
 use nacho_contracts::storage::KvListRes;
@@ -75,6 +75,7 @@ pub(crate) async fn migrate_initialized_markers<H: Host>(host: &H) -> Result<(),
 }
 
 struct RemoteHead {
+    owner: bool,
     receipt: Option<Receipt>,
     pending: Option<Ack>,
     origin: Option<String>,
@@ -106,6 +107,10 @@ async fn head<H: Host>(
         .filter(|value| !value.is_null())
         .and_then(|value| serde_json::from_value(value).ok());
     Ok(RemoteHead {
+        owner: matches!(
+            head["owner"]["owner_kind"].as_str(),
+            Some("boat" | "container")
+        ),
         receipt,
         pending,
         origin,
@@ -148,6 +153,33 @@ fn missing_local_workspace(error: &HostError) -> bool {
         || msg.contains("cannot find the path specified")
 }
 
+pub(super) fn baseline_key(config: &CloudflareConfig, session: &str) -> String {
+    format!("baseline:{}", key(config, session))
+}
+
+pub(super) async fn baseline(
+    host: &impl Host,
+    config: &CloudflareConfig,
+    session: &str,
+) -> Result<Option<Receipt>, HostError> {
+    if let Some(state) = store::get(host, NAMESPACE, &baseline_key(config, session)).await? {
+        return Ok(Some(state));
+    }
+    store::get(host, NAMESPACE, &key(config, session)).await
+}
+
+fn rebase(metadata: &mut BTreeMap<String, Stamp>, local: Option<&Receipt>, remote: &Receipt) {
+    for (path, stamp) in &remote.files {
+        if metadata.get(path) == local.and_then(|base| base.files.get(path)) {
+            metadata.insert(path.clone(), stamp.clone());
+        }
+    }
+    metadata.retain(|path, stamp| {
+        remote.files.contains_key(path)
+            || local.and_then(|base| base.files.get(path)) != Some(stamp)
+    });
+}
+
 struct SnapshotUpload {
     files: Files,
     metadata: BTreeMap<String, Stamp>,
@@ -175,8 +207,9 @@ impl<'a, H: Host> Uploader<'a, H> {
             Err(err) if missing_local_workspace(&err) => return Ok(()),
             Err(err) => return Err(err),
         };
-        let head = head_res?;
-        let metadata = snapshot_stamps(
+        let mut head = head_res?;
+        self.upload_base(&mut head, local.as_ref())?;
+        let mut metadata = snapshot_stamps(
             &files,
             skipped,
             head.receipt
@@ -185,24 +218,26 @@ impl<'a, H: Host> Uploader<'a, H> {
         );
         let hydration = collect_git_hydration(self.host, self.project).await;
         let origin = expected_origin(self.project, hydration.as_ref());
-        if let Some(current) = &head.receipt
-            && current.project == self.project.id
-            && current.files == metadata
-            && !current.revision.is_empty()
-            && metadata_matches(&head, origin.as_deref(), hydration.as_ref())
-        {
-            let key = key(self.config, self.session);
-            return store::put(self.host, NAMESPACE, &key, current).await;
+        let baseline = Receipt {
+            project: self.project.id.clone(),
+            files: metadata.clone(),
+            ..Default::default()
+        };
+        if let Some(remote) = &head.receipt {
+            if remote.project != self.project.id {
+                return Err(failure("Workspace project changed"));
+            }
+            if !head.owner {
+                rebase(&mut metadata, local.as_ref(), remote);
+            }
+            if remote.files == metadata
+                && !remote.revision.is_empty()
+                && metadata_matches(&head, origin.as_deref(), hydration.as_ref())
+            {
+                return self.save_baseline(&baseline).await;
+            }
         }
-        if local != head.receipt
-            || local
-                .as_ref()
-                .is_some_and(|receipt| receipt.project != self.project.id)
-        {
-            return Err(failure(
-                "Workspace revision changed on another device. Reconcile changes before uploading.",
-            ));
-        }
+        let previous = head.receipt.clone();
         let upload = SnapshotUpload {
             files,
             metadata,
@@ -210,7 +245,33 @@ impl<'a, H: Host> Uploader<'a, H> {
             hydration,
             origin,
         };
-        self.publish_snapshot(local, upload).await
+        self.publish_snapshot(previous, upload).await?;
+        self.save_baseline(&baseline).await
+    }
+    fn upload_base(&self, head: &mut RemoteHead, local: Option<&Receipt>) -> Result<(), HostError> {
+        if head.owner {
+            let mut base = local.cloned().unwrap_or_default();
+            if !base.project.is_empty() && base.project != self.project.id {
+                return Err(failure("Workspace project changed"));
+            }
+            base.project = self.project.id.clone();
+            base.revision = head
+                .receipt
+                .as_ref()
+                .map(|r| r.revision.clone())
+                .unwrap_or_default();
+            head.receipt = Some(base);
+        }
+        Ok(())
+    }
+    async fn save_baseline(&self, baseline: &Receipt) -> Result<(), HostError> {
+        store::put(
+            self.host,
+            NAMESPACE,
+            &baseline_key(self.config, self.session),
+            baseline,
+        )
+        .await
     }
 
     async fn publish_snapshot(
@@ -242,6 +303,14 @@ impl<'a, H: Host> Uploader<'a, H> {
             ..Receipt::default()
         };
         let mut commit = Commit {
+            upload_paths: head.owner.then(|| {
+                manifest
+                    .files
+                    .iter()
+                    .filter(|(p, v)| old.files.get(*p) != Some(*v))
+                    .map(|(p, _)| p.clone())
+                    .collect()
+            }),
             manifest,
             hydration,
             origin,
@@ -289,19 +358,18 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     config: &CloudflareConfig,
     session: &str,
 ) -> Result<(), HostError> {
-    let key = key(config, session);
     let initialized = initialized_key(config, session);
-    let local: Option<Receipt> = store::get(host, NAMESPACE, &key).await?;
-    if store::get::<bool, _>(host, NAMESPACE, &initialized)
+    let local = baseline(host, config, session).await?;
+    let initialized_before = store::get::<bool, _>(host, NAMESPACE, &initialized)
         .await?
-        .unwrap_or(false)
-    {
-        return Ok(());
-    }
+        .unwrap_or(false);
     let Some(project) = bound_project(host, session).await? else {
         return Ok(());
     };
     if project.root_path.trim().is_empty() {
+        if initialized_before {
+            return Ok(());
+        }
         publish_remote_only(host, config, session, &project, local).await?;
     } else {
         let uploader = Uploader {
@@ -370,6 +438,7 @@ async fn publish_remote_only<H: Host>(
         ..Receipt::default()
     };
     let mut commit = Commit {
+        upload_paths: None,
         manifest,
         hydration,
         origin: Some(origin),

@@ -156,12 +156,17 @@ mod wasm {
         let stub = container_stub(env, id)?;
         let mut response =
             stub_fetch(&stub, build_request(id, Method::Get, "/health", None)?).await?;
-        let health: Value =
-            serde_json::from_str(&response_text(&mut response).await?).unwrap_or_default();
+        let health: Value = serde_json::from_str(&response_text(&mut response).await?)
+            .map_err(|e| e.to_string())?;
+        if response.status_code() >= 400 {
+            return Err("container health unavailable".into());
+        }
         if !health["capabilities"]
             .as_array()
             .is_some_and(|caps| caps.iter().any(|v| v == "workspace_v2"))
         {
+            crate::workspace_broker::can_reclaim_isolate(db, id)?;
+            crate::workspace_broker::reclaim_isolate(db, id)?;
             return Ok(None);
         }
         crate::workspace_broker::attach_container(db, env, id, health["hydrated"] == true)

@@ -29,11 +29,11 @@ const GIT_TIMEOUT_MS: u64 = 25_000;
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct RemoteChangesPayload {
     #[serde(default)]
-    revision: Option<String>,
+    cursor: Option<(u64, u64)>,
     #[serde(default)]
-    conflicts: Vec<String>,
+    full: bool,
     #[serde(default)]
-    bases: BTreeMap<String, Option<crate::workspace::Stamp>>,
+    skipped: Vec<String>,
     #[serde(default)]
     pub files: BTreeMap<String, String>,
     #[serde(default)]
@@ -100,7 +100,14 @@ pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Optio
 }
 
 pub(crate) fn is_syncable_path(path: &str) -> bool {
-    let skip_dirs = ["target/", ".git/", "node_modules/", "build/", "dist/"];
+    let skip_dirs = [
+        ".nacho/",
+        "target/",
+        ".git/",
+        "node_modules/",
+        "build/",
+        "dist/",
+    ];
     if skip_dirs
         .iter()
         .any(|dir| path.starts_with(dir) || path.contains(&format!("/{dir}")))
@@ -185,7 +192,12 @@ pub(crate) async fn fetch_remote_changes<H: Host>(
     config: &CloudflareConfig,
     session_id: &str,
 ) -> Result<RemoteChangesPayload, HostError> {
-    let url = worker_endpoint(config, session_id, "changes");
+    let key = format!("pull:{}", upload::key(config, session_id));
+    let cursor: Option<(u64, u64)> = store::get(host, NAMESPACE, &key).await?;
+    let mut url = worker_endpoint(config, session_id, "changes?view=journal");
+    if let Some((epoch, seq)) = cursor {
+        url.push_str(&format!("&epoch={epoch}&seq={seq}"));
+    }
     get_json_with_timeout::<_, RemoteChangesPayload>(host, config, &url, Some(CHANGES_TIMEOUT_MS))
         .await
 }

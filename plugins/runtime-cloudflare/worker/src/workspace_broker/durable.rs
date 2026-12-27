@@ -32,18 +32,6 @@ impl Database for Store {
         js_sys::Date::now() as u64
     }
 }
-struct SqlRef<'a>(&'a worker::SqlStorage);
-impl Database for SqlRef<'_> {
-    fn query(&self, sql: &str, args: &[&str]) -> Result<Vec<String>> {
-        query_sql(self.0, sql, args)
-    }
-    fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        f()
-    }
-    fn now(&self) -> u64 {
-        js_sys::Date::now() as u64
-    }
-}
 pub(crate) fn status(db: &Store, id: &str) -> Result<Status> {
     Broker { db, id }.ensure_state()
 }
@@ -148,7 +136,7 @@ impl Broker<'_, Store> {
         remote: &Remote<'_>,
         epoch: u64,
         res: &WorkspaceCommitRes,
-        out: &mut ExecResult,
+        mut out: Option<&mut ExecResult>,
     ) -> Result<()> {
         let s = self.status()?;
         if s.epoch != epoch {
@@ -185,7 +173,9 @@ impl Broker<'_, Store> {
                         }
                     }
                 }
-                summarize(out, change, &blobs);
+                if let Some(out) = out.as_deref_mut() {
+                    summarize(out, change, &blobs);
+                }
             }
             self.apply_commit(&c, &blobs)?;
         }
@@ -215,7 +205,7 @@ pub(crate) async fn attach_container(db: &Store, env: &Env, id: &str, adopt: boo
         instance: id,
         info: &info,
     };
-    let Some(m) = b.attach_owner(owner)? else {
+    let Some(m) = b.reserve(owner)? else {
         return Ok(info.epoch);
     };
     let epoch = m.epoch;
@@ -246,13 +236,14 @@ pub(crate) async fn attach_container(db: &Store, env: &Env, id: &str, adopt: boo
     if attached.epoch != epoch || b.status()?.epoch != epoch {
         return Err("owner fenced".into());
     }
-    if migration {
-        b.adopt(Owner {
+    b.activate(
+        Owner {
             kind: "container",
             instance: id,
             info: &attached,
-        })?;
-    }
+        },
+        migration,
+    )?;
     Ok(epoch)
 }
 pub(crate) async fn commit_container(
@@ -279,7 +270,10 @@ pub(crate) async fn commit_container(
     out.workspace_epoch = Some(epoch);
     out.workspace_head_seq = Some(res.head_seq);
     out.workspace_committed = true;
-    if let Err(e) = b.replay(&Remote::Container(env), epoch, &res, out).await {
+    if let Err(e) = b
+        .replay(&Remote::Container(env), epoch, &res, Some(out))
+        .await
+    {
         if is_fencing_error(&e) {
             out.workspace_committed = false;
         }
@@ -355,7 +349,7 @@ async fn seed_boat(
         instance,
         info,
     };
-    let Some(m) = b.attach_owner(owner).map_err(broker_err)? else {
+    let Some(m) = b.reserve(owner).map_err(broker_err)? else {
         return Ok(info.epoch);
     };
     let epoch = m.epoch;
@@ -388,14 +382,15 @@ async fn seed_boat(
     if attached.epoch != epoch || b.status().map_err(broker_err)?.epoch != epoch {
         return Err(broker_err("owner fenced"));
     }
-    if migration {
-        b.adopt(Owner {
+    b.activate(
+        Owner {
             kind: "boat",
             instance,
             info: &attached,
-        })
-        .map_err(broker_err)?;
-    }
+        },
+        migration,
+    )
+    .map_err(broker_err)?;
     Ok(epoch)
 }
 
@@ -439,7 +434,7 @@ pub(crate) async fn record_boat(
     b.db.query("UPDATE workspace_state SET head_seq=max(head_seq,CAST(? AS INTEGER)),boot_id=?,updated_at_ms=? WHERE session_id=? AND epoch=?",
     &[&info.head_seq.to_string(),&info.boot_id,&db.now().to_string(),id,&info.epoch.to_string()])?;
     out.workspace_committed = true;
-    if let Err(e) = b.replay(&remote, info.epoch, &res, out).await {
+    if let Err(e) = b.replay(&remote, info.epoch, &res, Some(out)).await {
         if is_fencing_error(&e) {
             out.workspace_committed = false;
         }
@@ -470,10 +465,79 @@ pub(crate) fn reclaim_isolate(db: &Store, id: &str) -> Result<()> {
     Broker { db, id }.reclaim_isolate()
 }
 
-pub(crate) fn reclaim_isolate_sql(sql: &worker::SqlStorage, id: &str) -> Result<()> {
-    Broker {
-        db: &SqlRef(sql),
-        id,
+pub(crate) async fn owner_file(
+    db: &Store,
+    target: (&Env, &Context),
+    id: &str,
+    q: &nacho_contracts::exec::ExecWorkspaceReq,
+    device: Option<&str>,
+) -> std::result::Result<nacho_contracts::exec::ExecWorkspaceRes, nacho_kernel::KernelError> {
+    let b = Broker { db, id };
+    let s = b.status().map_err(broker_err)?;
+    let remote = match s.owner_kind.as_str() {
+        "boat" => Remote::Boat(target.1),
+        "container" => Remote::Container(target.0),
+        _ => return Err(broker_err("owner fenced")),
+    };
+    let (method, mut body) = files::request(q, s.epoch)?;
+    if let Some(device) = device {
+        body["device"] = json!(device);
     }
-    .reclaim_isolate_in_tx()
+    let previous = if method == "fs/write" {
+        let ns = format!("vfs:{id}");
+        let path = q.path.as_deref().unwrap_or_default();
+        b.db.query(
+            "SELECT value AS data FROM kv WHERE namespace=? AND key=?",
+            &[&ns, path],
+        )
+        .map_err(broker_err)?
+        .first()
+        .map(|s| parse::<String>(s))
+        .transpose()
+        .map_err(broker_err)?
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let mut v: Value = remote.call(id, method, body).await.map_err(broker_err)?;
+    if matches!(
+        method,
+        "fs/write" | "fs/edit" | "fs/delete" | "fs/apply_batch"
+    ) && v["error_code"].is_null()
+    {
+        let res: WorkspaceCommitRes =
+            serde_json::from_value(v["journal"].take()).map_err(|e| broker_err(err(e)))?;
+        b.replay(&remote, s.epoch, &res, None)
+            .await
+            .map_err(broker_err)?;
+    }
+    files::response(q, v, &previous)
+}
+
+pub(crate) fn pull(db: &Store, id: &str, cursor: Option<(u64, u64)>) -> Result<Option<Value>> {
+    Broker { db, id }.delta(cursor)
+}
+
+pub(crate) async fn owner_bytes(
+    env: &Env,
+    ctx: &Context,
+    req: &ReadFileReq,
+    s: Status,
+) -> std::result::Result<Payload, nacho_kernel::KernelError> {
+    let remote = match s.owner_kind.as_str() {
+        "boat" => Remote::Boat(ctx),
+        "container" => Remote::Container(env),
+        _ => return Err(broker_err("owner fenced")),
+    };
+    let data: WorkspaceFsReadRes = remote
+        .call(
+            &req.session_id,
+            "fs/read",
+            json!({"epoch":s.epoch,"path":req.path,"bounded":true}),
+        )
+        .await
+        .map_err(broker_err)?;
+    Payload::json(
+        &json!({"size_bytes":data.bytes.len(),"bytes_base64":STANDARD.encode(data.bytes)}),
+    )
 }

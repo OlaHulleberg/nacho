@@ -41,7 +41,11 @@ impl WorkspacePolicy {
         Self(builder.build().unwrap_or_else(|_| Gitignore::empty()))
     }
     pub fn tracks(&self, path: &str, dir: bool, tracked: bool) -> bool {
-        if tracked {
+        if tracked
+            || path == ".nacho"
+            || path == ".nacho/conflicts"
+            || path.starts_with(".nacho/conflicts/")
+        {
             return true;
         }
         let mut components = path.split('/').peekable();
