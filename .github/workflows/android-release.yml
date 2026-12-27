@@ -1,12 +1,49 @@
 name: Android Release
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/android-release.yml"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - "assets/**"
+      - "packaging/android/**"
+      - "crates/nacho-contracts/**"
+      - "crates/nacho-gpui/**"
+      - "crates/nacho-host-local/**"
+      - "crates/nacho-kernel/**"
+      - "crates/nacho-sdk/**"
+      - "crates/nacho-web/**"
+      - "crates/nacho-wit/**"
+      - "plugins/**"
+      - "!plugins/**/*.md"
+      - "!plugins/acp-harness-*/**"
+      - "!plugins/acp-host-boat/**"
+      - "!plugins/acp-remote/proxy/**"
+      - "!plugins/boat-client/**"
+      - "!plugins/github/sandbox/**"
+      - "!plugins/plugin-devtools/**"
+      - "!plugins/plugin-repos/publisher/**"
+      - "!plugins/plugin-repos/worker/**"
+      - "!plugins/runtime-cloudflare/isolate/**"
+      - "!plugins/runtime-cloudflare/mobile-pair/**"
+      - "!plugins/runtime-cloudflare/sandboxd/**"
+      - "!plugins/runtime-cloudflare/worker/**"
+      - "!plugins/runtime-local/**"
+      - "!plugins/sandbox-boat/**"
+      - "!plugins/sandbox-cloudflare/**"
+      - "plugins/sandbox-cloudflare/icon.svg"
+      - "!plugins/sandbox-registry/**"
+      - "!plugins/voice-local/**"
+      - "!plugins/voice-superwhisper/**"
   workflow_dispatch:
     inputs:
       publish:
-        description: Also publish to the public android-latest GitHub Release and website
+        description: Also publish to the public android-latest GitHub Release
         type: boolean
-        default: false
+        default: true
 
 permissions: {}
 
@@ -21,7 +58,7 @@ env:
 jobs:
   build:
     if: >-
-      github.event_name == 'workflow_dispatch' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.repository == 'OlaHulleberg/nacho' && github.event.repository.private == false &&
       github.ref == 'refs/heads/main' && github.ref_protected &&
       github.actor == github.repository_owner &&
@@ -165,7 +202,7 @@ jobs:
   publish:
     needs: sign
     if: >-
-      inputs.publish == true &&
+      (github.event_name == 'push' || inputs.publish == true) &&
       github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     permissions:
