@@ -877,6 +877,7 @@ fn missing_baseline_keeps_existing_vm_edits() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn owner_boundary_adopts_disk_and_warm_commands_skip_python() {
     let f = Fixture::new();
     f.run("echo disk > log").unwrap();
@@ -886,7 +887,7 @@ fn owner_boundary_adopts_disk_and_warm_commands_skip_python() {
     if !bin.exists() {
         assert!(
             Command::new("cargo")
-                .args(["build", "--locked"])
+                .args(["build", "--locked", "--target-dir", "target"])
                 .current_dir("helper")
                 .status()
                 .unwrap()
@@ -921,4 +922,15 @@ fn owner_boundary_adopts_disk_and_warm_commands_skip_python() {
     }
     writer.wait().unwrap();
     assert!(f.py_envs.lock().unwrap().is_empty());
+}
+
+#[test]
+fn missing_owner_preserves_legacy_sync() {
+    let host = Fixture::new();
+    host.edit("legacy", "before");
+    let result = host.run("cat legacy; echo after > legacy").unwrap();
+    assert_eq!(result["result"]["stdout"], "before");
+    assert!(result["result"].get("workspace_epoch").is_none());
+    assert!(!host.py_envs.lock().unwrap().is_empty());
+    assert_eq!(host.files.lock().unwrap()["legacy"], "after\n");
 }

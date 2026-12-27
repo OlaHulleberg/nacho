@@ -478,6 +478,15 @@ impl CfExecRouterPlugin {
             )
         })?;
         let session = self.workspace_session_id(&request.session_id).await;
+        if matches!(
+            request.op.as_str(),
+            "write_file" | "edit_file" | "delete_file"
+        ) || request.op == "commit"
+            && (!request.files.is_empty() || !request.deleted_files.is_empty())
+        {
+            crate::workspace_broker::reclaim_isolate(&self.broker, &session)
+                .map_err(|e| plugin_err("workspace_owner", e))?;
+        }
         match request.op.as_str() {
             "read_file" => workspace_read_file(&ctx, &session, &request).await,
             "write_file" => workspace_write_file(&ctx, &session, &request).await,

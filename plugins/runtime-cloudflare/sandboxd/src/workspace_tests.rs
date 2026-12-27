@@ -113,3 +113,23 @@ async fn binary_writes_and_missing_edits() {
     let result = post(&app, "fs/edit", json!({"path":"f","old_text":"missing","new_text":"x"})).await;
     assert_eq!(result["error_code"], "old_text_not_found");
 }
+
+#[tokio::test]
+async fn stale_owner_cannot_exec_or_commit() {
+    let (dir, app) = new_test_app();
+    post(&app, "attach", json!({"epoch":3})).await;
+    let denied = json!({"workspace_epoch":2,"command":"touch stale"});
+    let (status, _) = call_json(&app, Method::POST, "/exec", Some(denied)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!dir.path().join("workspace/stale").exists());
+    let allowed = json!({"workspace_epoch":3,"command":"echo yes > log"});
+    let (status, result) = call_json(&app, Method::POST, "/exec", Some(allowed)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(result["file_changes"], json!({}));
+    let body = json!({"epoch":2,"actor":"test","reason":"exec"});
+    let (status, _) = call_json(&app, Method::POST, "/ws/v2/commit", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let body = json!({"epoch":3,"actor":"test","reason":"exec"});
+    let result = post(&app, "commit", body).await;
+    assert_eq!(result["commit"]["changes"][0]["path"], "log");
+}

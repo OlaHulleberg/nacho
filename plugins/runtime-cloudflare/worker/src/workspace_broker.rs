@@ -101,6 +101,14 @@ impl<D: Database> Broker<'_, D> {
         }
         Ok(())
     }
+    fn reclaim_isolate(&self) -> Result<()> {
+        let state = self.ensure_state()?;
+        if state.owner_kind != "isolate" {
+            let sql = "UPDATE workspace_state SET owner_kind='isolate',owner_instance_id=NULL,boot_id=NULL,epoch=epoch+1,head_seq=0,mirror_seq=0,snapshot_seq=0,updated_at_ms=? WHERE session_id=?";
+            self.db.query(sql, &[&self.db.now().to_string(), self.id])?;
+        }
+        Ok(())
+    }
     fn freeze(&self) -> Result<()> {
         self.db.query(
             "DELETE FROM workspace_entries WHERE session_id=?",
@@ -232,7 +240,9 @@ impl<D: Database> Broker<'_, D> {
             .query(next, &[self.id, &epoch, &(mirror + 1).to_string()])?
             .first()
         {
-            if mirror==0 && !self.db.query("SELECT session_id AS data FROM workspace_adoptions WHERE session_id=? AND epoch=?",&[self.id,&epoch])?.is_empty(){
+            let pending =
+                "SELECT session_id AS data FROM workspace_adoptions WHERE session_id=? AND epoch=?";
+            if mirror == 0 && !self.db.query(pending, &[self.id, &epoch])?.is_empty() {
                 self.reset_mirror()?;
             }
             for change in parse::<Vec<WorkspaceChange>>(row)? {
@@ -269,15 +279,35 @@ impl<D: Database> Broker<'_, D> {
     }
     fn adopt(&self, owner: Owner<'_>) -> Result<()> {
         let info = owner.info;
-        self.db.atomic(||{
-            let state=self.status()?;
-            if info.epoch<state.epoch{return Err("stale adoption".into())}
-            let sql="UPDATE workspace_state SET epoch=?,owner_kind=?,owner_instance_id=?,boot_id=?,head_seq=?,mirror_seq=0,snapshot_seq=0,updated_at_ms=? WHERE session_id=?";
-            self.db.query(sql,&[&info.epoch.to_string(),owner.kind,owner.instance,&info.boot_id,&info.head_seq.to_string(),&self.db.now().to_string(),self.id])?;
-            if info.head_seq==0 {self.reset_mirror()?;}
-            else{self.db.query("INSERT OR REPLACE INTO workspace_adoptions VALUES(?,?)",&[self.id,&info.epoch.to_string()])?;}
-            Ok(())
-        })
+        self.db.atomic(|| self.begin_adoption(owner, info))
+    }
+    fn begin_adoption(&self, owner: Owner<'_>, info: &WorkspaceInfo) -> Result<()> {
+        let state = self.status()?;
+        if info.epoch < state.epoch {
+            return Err("stale adoption".into());
+        }
+        let sql = "UPDATE workspace_state SET epoch=?,owner_kind=?,owner_instance_id=?,boot_id=?,head_seq=?,mirror_seq=0,snapshot_seq=0,updated_at_ms=? WHERE session_id=?";
+        self.db.query(
+            sql,
+            &[
+                &info.epoch.to_string(),
+                owner.kind,
+                owner.instance,
+                &info.boot_id,
+                &info.head_seq.to_string(),
+                &self.db.now().to_string(),
+                self.id,
+            ],
+        )?;
+        if info.head_seq == 0 {
+            self.reset_mirror()?;
+        } else {
+            self.db.query(
+                "INSERT OR REPLACE INTO workspace_adoptions VALUES(?,?)",
+                &[self.id, &info.epoch.to_string()],
+            )?;
+        }
+        Ok(())
     }
     fn mirror(&self, c: WorkspaceChange) -> Result<()> {
         let ns = format!("vfs:{}", self.id);

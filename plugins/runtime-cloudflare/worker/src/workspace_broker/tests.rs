@@ -135,3 +135,20 @@ fn disk_adoption_does_not_clear_vfs_until_replay_succeeds() -> Result<()> {
     assert!(db.query("SELECT value FROM kv", &[])?.is_empty());
     Ok(())
 }
+
+#[test]
+fn subsequent_isolate_edits_fence_the_former_owner() -> Result<()> {
+    let db = setup()?;
+    let b = Broker { db: &db, id: "s" };
+    b.attach_owner(owner(&remote(0, 0)))?;
+    b.reclaim_isolate()?;
+    db.query(
+        "UPDATE kv SET value=? WHERE key='log'",
+        &[&encode(&"edited")?],
+    )?;
+    assert!(b.apply_commit(&commit(1, None), &Blobs::new()).is_err());
+    let seed = b.attach_owner(owner(&remote(2, 0)))?.ok_or("missing")?;
+    assert_eq!(seed.epoch, 4);
+    assert_eq!(b.blob(&seed.entries["log"].hash)?, b"edited");
+    Ok(())
+}

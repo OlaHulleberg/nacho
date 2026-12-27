@@ -364,3 +364,7 @@ pub(crate) fn legacy_files(db: &Store, id: &str) -> Result<BTreeMap<String, Stri
     }
     Ok(files)
 }
+
+pub(crate) fn reclaim_isolate(db: &Store, id: &str) -> Result<()> {
+    Broker { db, id }.reclaim_isolate()
+}
