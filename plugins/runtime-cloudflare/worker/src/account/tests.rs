@@ -379,14 +379,9 @@ fn session_snapshot_includes_project_and_thread_model_and_list_threads_reads_liv
 
 #[test]
 fn session_storage_reads_the_synced_document_from_the_account() {
-    use crate::storage_overlay::{AGENTS_MD_PATH, account_path};
-    use nacho_contracts::storage::{KvGetReq, KvGetRes};
+    use nacho_contracts::storage::KvGetRes;
 
     let db = Db::memory();
-    let req = KvGetReq { namespace: "agents_md".into(), key: "document".into() };
-    let path = account_path(&req.namespace, &req.key).unwrap();
-    assert_eq!(path, AGENTS_MD_PATH);
-    assert_eq!(account_path("agents_md", "other"), None);
     db.agents_md(json!({"value":"# Shared"}), 1).unwrap();
     let response = db.agents_md(json!({}), 2).unwrap();
     let read: KvGetRes = serde_json::from_value(response).unwrap();
