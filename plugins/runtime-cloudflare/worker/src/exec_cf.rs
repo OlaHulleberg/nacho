@@ -123,7 +123,7 @@ pub struct CfExecRouterPlugin {
     tickets: crate::output_ticket::Tickets,
     env: Env,
     hub: StreamHub,
-    broker: crate::workspace_broker::Store,
+    pub(crate) broker: crate::workspace_broker::Store,
     owner_gate: futures_util::lock::Mutex<()>,
     sql: worker::SqlStorage,
     ctx: Mutex<Option<Context>>,
@@ -485,7 +485,6 @@ impl CfExecRouterPlugin {
         req: ExecRequest,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
-        let _owner = self.owner_gate.lock().await;
         let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
         let state = ContainerState {
             cwd,
@@ -501,6 +500,7 @@ impl CfExecRouterPlugin {
                 Err(message) => return Ok(error_exec_result(message, "sandbox-pool")),
             }
         }
+        let _owner = self.lock_owner().await;
         if !is_available(&self.env, &req.session_id).await {
             return Ok(error_exec_result(
                 "No Linux sandbox/container provider is ready. Configure Boat.dev in Settings -> Sandboxes or deploy Cloudflare Containers, or use Tier 1 POSIX/JS isolate tools.".to_owned(),
@@ -559,26 +559,8 @@ impl CfExecRouterPlugin {
             now_ms: Some(js_sys::Date::now() as u64),
             git_handle: req.git_handle.clone(),
         };
-        match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req, &self.broker).await {
-            Ok(mut res) => {
-                if res.provider_id == "boat"
-                    && res.result.workspace_epoch.is_some()
-                    && let Err(e) = crate::workspace_broker::record_boat(
-                        &self.broker,
-                        &self.env,
-                        ctx,
-                        &req.session_id,
-                        &mut res.result,
-                    )
-                    .await
-                {
-                    if !res.result.workspace_committed
-                        || crate::workspace_broker::is_fencing_error(&e)
-                    {
-                        return Err(e);
-                    }
-                    worker::console_warn!("workspace catch-up pending: {}", e);
-                }
+        match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req, self).await {
+            Ok(res) => {
                 self.record_container_sync(
                     &req.session_id,
                     &req.workspace_files,

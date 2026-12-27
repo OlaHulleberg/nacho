@@ -214,7 +214,22 @@ pub(super) async fn prepare(
     inputs: &crate::bootstrap::BootstrapInputs<'_>,
 ) -> Result<(), HostError> {
     let id = &req.exec.session_id;
+    if req.exec.workspace_head_seq.is_some() && req.exec.workspace_epoch.is_none() {
+        if s.workspace_v2_ready {
+            return Err(HostError::new(
+                "stale_epoch",
+                "Owner changed after legacy negotiation",
+            ));
+        }
+        return sync::prepare(host, cfg, s, req, inputs).await;
+    }
     if !s.workspace_v2_ready {
+        if req.exec.workspace_head_seq.is_some() {
+            return Err(HostError::new(
+                "stale_epoch",
+                "Owner unavailable after attach",
+            ));
+        }
         let Some(version) = crate::bootstrap::owner_version(host, cfg, &s.sandbox_id).await else {
             return sync::prepare(host, cfg, s, req, inputs).await;
         };
@@ -240,6 +255,7 @@ pub(super) async fn prepare(
     *s = save(host, id, s, info).await?;
     Ok(())
 }
+
 pub(super) async fn commit(
     host: &impl Host,
     cfg: &BoatConfig,

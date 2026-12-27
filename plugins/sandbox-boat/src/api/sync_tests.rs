@@ -960,3 +960,25 @@ fn missing_owner_preserves_legacy_sync() {
     assert!(!host.py_envs.lock().unwrap().is_empty());
     assert_eq!(host.files.lock().unwrap()["legacy"], "after\n");
 }
+
+#[test]
+#[cfg(target_os = "linux")]
+fn broker_legacy_negotiation_pins_sync_even_if_helper_appears() {
+    let host = Fixture::new();
+    host.run("echo before > log").unwrap();
+    std::os::unix::fs::symlink(workspaced_bin(), host.dir.path().join("owner")).unwrap();
+    let code = "echo after > log";
+    let req = decode(json!({
+        "exec": {"session_id":"shared","code":code,"workspace_deferred":true,"workspace_head_seq":0},
+        "git_handle":code
+    })).unwrap();
+    let result = block_on(execute(
+        &host,
+        req,
+        decode(json!({})).unwrap(),
+        &mut String::new(),
+    ))
+    .unwrap();
+    assert!(result["result"].get("workspace_epoch").is_none());
+    assert_eq!(host.files.lock().unwrap()["log"], "after\n");
+}
