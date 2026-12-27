@@ -111,7 +111,17 @@ async fn load_task_views<H: Host>(
             tasks.push(view_from_delegated(task));
         }
     }
+    tasks.sort_by(|left, right| creation_key(left).cmp(&creation_key(right)));
     tasks
+}
+
+fn creation_key(task: &TaskView) -> (bool, u64, u64, &str) {
+    (
+        task.created_seq == 0,
+        task.created_seq,
+        task.started_at_ms.unwrap_or(u64::MAX),
+        task.task_id.as_str(),
+    )
 }
 
 fn view_from_delegated(task: &DelegatedTask) -> TaskView {
@@ -128,6 +138,7 @@ fn view_from_delegated(task: &DelegatedTask) -> TaskView {
         error: task.error.clone(),
         started_at_ms: task.started_at_ms,
         finished_at_ms: task.finished_at_ms,
+        created_seq: task.created_seq,
         revision: task.updated_seq,
     }
 }
@@ -285,7 +296,13 @@ async fn trim_previous_entries(
     if selected.is_none() && !state::load_prev_agents_expanded(host).await {
         previous.clear();
     } else if !state::load_prev_agents_all(host).await {
-        previous.truncate(INITIAL_PREVIOUS_LIMIT.max(selected.map_or(0, |n| n + 1)));
+        let start = previous.len().saturating_sub(INITIAL_PREVIOUS_LIMIT);
+        if let Some(index) = selected.filter(|&index| index < start) {
+            previous.drain(index + 1..start);
+            previous.drain(..index);
+        } else {
+            previous.drain(..start);
+        }
     }
 }
 
@@ -356,10 +373,13 @@ fn children_of(root_id: &str, sessions: &[SessionMeta]) -> Vec<SessionMeta> {
     let mut out = Vec::new();
     queue.push_back(root_id.to_owned());
     while let Some(parent_id) = queue.pop_front() {
-        for session in sessions {
-            if session.parent_session_id.as_deref() == Some(parent_id.as_str())
-                && seen.insert(session.id.clone())
-            {
+        let mut children: Vec<_> = sessions
+            .iter()
+            .filter(|session| session.parent_session_id.as_deref() == Some(parent_id.as_str()))
+            .collect();
+        children.sort_by_key(|session| (session.created_at_ms, session.id.as_str()));
+        for session in children {
+            if seen.insert(session.id.clone()) {
                 queue.push_back(session.id.clone());
                 out.push(session.clone());
             }

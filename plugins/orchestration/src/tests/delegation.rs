@@ -530,3 +530,41 @@ fn latest_summary_requests_bounded_tail_and_local_turn_hook_is_used() {
     assert_eq!(last["limit"], 64);
     assert_eq!(last["before_seq"], i64::MAX as u64);
 }
+
+#[test]
+fn task_lists_follow_creation_even_when_start_and_status_change() {
+    let host = FakeHost::with_executor();
+    let mut first: nacho_contracts::orchestration::DelegatedTask = serde_json::from_value(json!({
+        "task_id":"z","child_session_id":"one","parent_session_id":"root","role":"general",
+        "task":"Review","title":"Review","depth":1,"work_state":"working","created_seq":1,"updated_seq":1
+    })).unwrap();
+    let mut second = first.clone();
+    second.task_id = "a".into();
+    second.child_session_id = "two".into();
+    second.created_seq = 2;
+    second.updated_seq = 2;
+    second.started_at_ms = Some(20);
+    run(store::save_task(&host, &second)).unwrap();
+    for start in [None, Some(30)] {
+        first.started_at_ms = start;
+        if start.is_some() {
+            first.work_state = WorkState::ResultAvailable;
+            first.updated_seq = 3;
+        }
+        run(store::save_task(&host, &first)).unwrap();
+        let stored = run(store::list_tasks(&host)).unwrap();
+        let views = run(tasks::list_task_views(&host, Default::default())).unwrap();
+        assert_eq!(
+            stored
+                .iter()
+                .map(|t| t.task_id.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a"]
+        );
+        assert_eq!(
+            views.tasks,
+            [tasks::task_view(&first), tasks::task_view(&second)]
+        );
+        assert_eq!(views.tasks[0].created_seq, 1);
+    }
+}
