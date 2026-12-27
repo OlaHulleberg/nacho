@@ -4,6 +4,17 @@ pub(super) const THREAD: &str = "viewport-thread";
 pub(super) const DRAFT: &str = "Retain this draft across layouts";
 
 pub(super) async fn seed(kernel: nacho_kernel::Kernel) -> UiTransport {
+    let cancel = nacho_contracts::timer::CancelOwnerTimersReq {
+        owner_plugin_id: "nacho.app-updater".into(),
+    };
+    kernel
+        .call_service(
+            services::TIMER,
+            "cancel_owner",
+            Payload::json(&cancel).unwrap(),
+        )
+        .await
+        .unwrap();
     let create = json!({ "id": THREAD, "title": "Viewport" });
     kernel
         .call_service(
