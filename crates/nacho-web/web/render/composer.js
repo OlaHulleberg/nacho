@@ -256,6 +256,7 @@ export function renderComposer(node, ctx) {
   };
   const lightboxEntries = pending.map((item) => ({ src: item.url, name: item.attachment.name, sizeBytes: item.attachment.size_bytes }));
   const right = renderChildren(node.bottom_right, ctx);
+  const options = node.bottom_right?.some(item => item.type === "action_button" && item.hold_menu?.length);
   const control = voiceControl(node, ctx, fieldId);
   if (control) right.splice(Math.max(0, right.length - 1), 0, control);
   return h(
@@ -402,7 +403,7 @@ export function renderComposer(node, ctx) {
         },
         hooks: { create: sync, update: sync },
       }),
-      h("div", { key: "footer", class: "n-composer-footer" }, [
+      h("div", { key: "footer", class: options ? "n-composer-footer has-options" : "n-composer-footer" }, [
         h("div", { class: "n-composer-left" }, [
           h("input", {
             type: "file",

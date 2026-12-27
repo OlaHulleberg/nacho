@@ -469,7 +469,7 @@ mod tests {
             };
             div().w_full().px(px(16.)).child(render_composer_footer(
                 vec![button(), selector()],
-                vec![selector(), button(), button()],
+                vec![selector(), button(), button(), button()],
                 viewport,
             ))
         }
@@ -501,7 +501,7 @@ mod tests {
                         assert!(bounds.bottom().as_f32() <= 40. * scale);
                     }
                 }
-                assert_eq!(controls, 5);
+                assert_eq!(controls, 6);
             });
         }
     }

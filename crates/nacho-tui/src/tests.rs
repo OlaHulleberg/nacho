@@ -79,6 +79,7 @@ fn composer_typing_and_enter_dispatches_fields_and_clears() {
             attachment_hint: None,
             bottom_left: Vec::new(),
             bottom_right: vec![UiNode::ActionButton {
+                hold_menu: Vec::new(),
                 id: "send-btn".to_owned(),
                 label: Some("Send".to_owned()),
                 icon: Some("arrow-up".to_owned()),
@@ -194,6 +195,7 @@ fn local_form_enter_advances_text_and_submits_custom_choice() {
 fn virtualized_scroll_pins_tail_scrolls_and_translates_hits() {
     let children: Vec<UiNode> = (0..30)
         .map(|idx| UiNode::ActionButton {
+            hold_menu: Vec::new(),
             id: format!("row-{idx}"),
             label: Some(format!("Row {idx}")),
             icon: None,

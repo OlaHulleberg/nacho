@@ -280,6 +280,7 @@ fn render_widget(ctx: PluginCtx) -> Result<Payload, PluginError> {
         children: vec![
             UiNode::Text { value: format!("__SLUG__: {count}"), tone: UiTone::Default, bold: true },
             UiNode::ActionButton {
+                hold_menu: Vec::new(),
                 id: format!("{ID}-inc"),
                 label: Some("+1".to_owned()),
                 icon: Some("plus".to_owned()),

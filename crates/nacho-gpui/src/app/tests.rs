@@ -30,6 +30,7 @@ struct TestBackend {
     stalled_drops: AtomicUsize,
     imports: AtomicUsize,
     actions: AtomicUsize,
+    accepted: Option<Mutex<Vec<UiActionReq>>>,
 }
 
 struct StalledRead<'a>(&'a AtomicUsize);
@@ -46,6 +47,9 @@ impl UiBackend for TestBackend {
         Box::pin(async {
             if self.snapshots.fetch_add(1, SeqCst) < self.fail_first {
                 return Err("temporary failure".into());
+            }
+            if self.accepted.is_some() {
+                return serde_json::from_value(json!({"version":1,"root":hold::root()})).map_err(|e|e.to_string());
             }
             serde_json::from_value(json!({
                 "version": 1,
@@ -82,12 +86,16 @@ impl UiBackend for TestBackend {
 
     fn dispatch_ui_action(
         &self,
-        _req: UiActionReq,
+        req: UiActionReq,
         client: UiClientContext,
     ) -> UiFuture<'_, UiActionRes> {
         self.contexts.lock().unwrap().push(client);
         Box::pin(async {
             self.actions.fetch_add(1, SeqCst);
+            if let Some(log) = &self.accepted {
+                log.lock().unwrap().push(req);
+                return Ok(UiActionRes {ok:true,message:None,data:json!(null)});
+            }
             Err("offline".to_owned())
         })
     }
@@ -460,3 +468,4 @@ fn restored_drafts_merge_before_current_text_and_submit_both_media_types(cx: &mu
         });
     });
 }
+mod hold;

@@ -264,6 +264,8 @@ pub enum UiNode {
         tone: UiTone,
     },
     ActionButton {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hold_menu: Vec<DropdownItem>,
         id: String,
         #[serde(default)]
         label: Option<String>,

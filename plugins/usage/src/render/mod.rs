@@ -89,6 +89,7 @@ fn render_header(data: &UsageRenderData<'_>) -> UiNode {
 
 fn page_title() -> UiNode {
     let back = UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "usage-back".to_owned(),
         label: None,
         icon: Some("arrow-left".to_owned()),

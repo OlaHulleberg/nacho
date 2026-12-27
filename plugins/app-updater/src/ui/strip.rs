@@ -49,6 +49,7 @@ fn dock_with_exit(
 pub(crate) fn install(update: &AvailableUpdate, id: &str, compact: bool) -> UiNode {
     let label = "Update & Restart".to_owned();
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: id.into(),
         tooltip: Some(format!(
             "{label} · v{} → v{}",
@@ -79,6 +80,7 @@ pub(crate) fn app(update: &AvailableUpdate, compact: bool) -> UiNode {
         );
     }
     let dismiss = UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "app-updater-sidebar-dismiss".into(),
         label: None,
         icon: Some("x".into()),
