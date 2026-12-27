@@ -166,14 +166,12 @@ async fn reconcile_installs(
             "repo_id": record["repo_id"],
             "skip_reconcile": true
         });
-        if host
-            .call(services::PLUGIN_REPOS, "install_plugin", req)
-            .await
-            .is_err()
-        {
-            state.pending.insert(id, record);
-        } else {
-            changed += 1;
+        match host.call(services::PLUGIN_REPOS, "install_plugin", req).await {
+            Ok(_) => changed += 1,
+            Err(error) if error.code == "superseded_by_bundled" => {}
+            Err(_) => {
+                state.pending.insert(id, record);
+            }
         }
     }
     changed

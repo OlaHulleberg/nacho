@@ -5062,7 +5062,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-gpui"
-version = "0.1.54"
+version = "0.1.55"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5162,6 +5162,7 @@ dependencies = [
  "rustix",
  "rustls",
  "rustls-native-certs",
+ "semver",
  "serde",
  "serde_json",
  "session-log",
@@ -5212,7 +5213,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -5351,7 +5352,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.82"
+version = "0.1.83"
 dependencies = [
  "base64 0.23.1",
  "flate2",

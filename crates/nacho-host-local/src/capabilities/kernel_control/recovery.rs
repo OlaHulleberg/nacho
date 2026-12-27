@@ -2,6 +2,7 @@ use super::*;
 
 impl KernelControlPlugin {
     pub(crate) async fn apply_persisted_wasm(&self) {
+        self.bundled_versions();
         let records = load_persisted_records(&self.kernel, self.storage.as_deref()).await;
         if records.is_empty() {
             set_persisted_cache(&self.persisted_cache, BTreeMap::new());
@@ -27,7 +28,14 @@ impl KernelControlPlugin {
         let mut instances = Vec::new();
         while let Some(result) = tasks.join_next().await {
             match result {
-                Ok((_, Ok(instance))) => instances.push(instance),
+                Ok((id, Ok(instance))) => match self.check_version(&instance.describe()) {
+                    Ok(()) => instances.push(instance),
+                    Err(KernelError::Plugin { code, message }) if code == "superseded_by_bundled" => {
+                        tracing::info!(plugin=%id, %message, "Retiring saved override");
+                        self.remove_override(&id, None).await;
+                    }
+                    Err(error) => self.quarantine(&id, saved.get(&id), error).await,
+                },
                 Ok((id, Err(error))) => self.quarantine(&id, saved.get(&id), error).await,
                 Err(error) => tracing::warn!(%error,"WASM compilation failed"),
             }
@@ -73,14 +81,19 @@ impl KernelControlPlugin {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!("{id}: {error}"));
+        let rejected = json!({"reason":error.to_string(),"record":record.map(Arc::as_ref)});
+        self.remove_override(id, activation::put("kernel_wasm_quarantine", id, &rejected).ok()).await;
+    }
+
+    async fn remove_override(&self, id: &str, report: Option<KvPutReq>) {
         let Some(storage) = &self.storage else {
+            delete_persisted_wasm(&self.kernel, &self.persisted_cache, id).await;
             return;
         };
         let stage = KvStage::default();
         stage.delete(WASM_NAMESPACE, id);
         stage.delete(WASM_META_NAMESPACE, id);
-        let rejected = json!({"reason":error.to_string(),"record":record.map(Arc::as_ref)});
-        if let Ok(report) = activation::put("kernel_wasm_quarantine", id, &rejected) {
+        if let Some(report) = report {
             stage.put(report);
         }
         let storage = storage.clone();
@@ -89,7 +102,7 @@ impl KernelControlPlugin {
             .map_err(|e| KernelError::plugin("storage", e.to_string()))
             .and_then(|r| r)
         {
-            tracing::warn!(%error,"Could not persist quarantine");
+            tracing::warn!(%error,"Could not remove saved override");
         }
         remove_persisted_cache(&self.persisted_cache, id);
     }

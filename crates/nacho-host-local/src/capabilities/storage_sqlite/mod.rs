@@ -266,8 +266,13 @@ impl SqliteStoragePlugin {
             loaded.insert(key, serde_json::from_str(&text).map_err(json_err)?);
         }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.cold.remove(namespace).is_some() {
-            guard.kv.insert(namespace.to_owned(), loaded);
+        if let Some(cold) = guard.cold.remove(namespace) {
+            let warm = guard.kv.entry(namespace.to_owned()).or_default();
+            for (key, value) in loaded {
+                if cold.contains(&key) {
+                    warm.entry(key).or_insert(value);
+                }
+            }
         }
         Ok(())
     }

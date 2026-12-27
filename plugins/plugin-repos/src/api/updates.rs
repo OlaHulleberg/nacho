@@ -129,6 +129,9 @@ async fn commit<H: Host>(
         .call(services::KERNEL_CONTROL, "install_batch", encode(&request)?)
         .await
         .map_err(|error| {
+            if error.code == "superseded_by_bundled" {
+                return error;
+            }
             let detail = error.message.lines().next().unwrap_or("Activation failed");
             let hint = if matches!(error.code.as_str(), "unknown_method" | "incompatible_host") {
                 "Check for a desktop update."

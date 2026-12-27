@@ -281,6 +281,15 @@ pub async fn boot_cloud_kernel_with_options(
     .await
 }
 
+#[cfg(feature = "mobile")]
+pub async fn restore_cloud_runtime(kernel: &Kernel, gate: &crate::BootGate) -> Result<(), KernelError> {
+    let runtime = plugins::cloud_runtime(gate.subscribe());
+    let id = runtime.describe().id;
+    kernel.call_service(services::KERNEL_CONTROL, "revert_plugin",
+        Payload::json(&serde_json::json!({"plugin_id":id}))?).await?;
+    kernel.reload_plugin(&id, runtime, None).await
+}
+
 enum Profile {
     #[cfg(feature = "desktop")]
     Desktop(HostBootOverrides),
@@ -330,7 +339,8 @@ async fn boot_kernel(
     mount_standard_plugins(&kernel, desktop, gate, kernel_control.clone(), rpc.clone()).await?;
     if !safe_mode {
         kernel_control.apply_persisted_wasm().await;
-        crate::capabilities::kernel_control::apply_persisted_disabled(&kernel).await;
+        let startup = (!desktop).then_some("nacho.runtime.cloudflare");
+        crate::capabilities::kernel_control::apply_persisted_disabled(&kernel, startup).await;
     }
     Ok((kernel, rpc))
 }
