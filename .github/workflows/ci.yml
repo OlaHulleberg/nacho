@@ -35,7 +35,10 @@ jobs:
             dir=${file%/*}
             [[ $dir != "$worker" ]] && grep -q "^$dir/" changed || continue
             if [[ ! -f $dir/Cargo.lock ]] && ! grep -Fxq "$PWD/$file" members; then cargo generate-lockfile --manifest-path "$file"; fi
-            cargo check --locked --manifest-path "$file"
+            extra=()
+            if grep -Eq '^native[[:space:]]*=' "$file"; then extra+=(--features native); fi
+            if [[ $dir == */worker ]]; then extra+=(--target wasm32-unknown-unknown); fi
+            cargo check --locked --manifest-path "$file" "${extra[@]}"
           done
           if grep -Eq '^crates/nacho-gpui/' changed; then
             sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libvulkan-dev libwayland-dev libxkbcommon-x11-dev
