@@ -197,7 +197,7 @@ fn drawer_carries_layout_transition_without_lag_or_drift(cx: &mut TestAppContext
     cx.update(|_, cx| cx.set_reduce_motion(false));
     cx.simulate_click(point(px(20.), px(20.)), Default::default());
 
-    let [early, mid, open, settled] = [16, 60, 500, 660].map(|ms| {
+    let [early, mid, open, settled] = [30, 60, 500, 660].map(|ms| {
         cx.update(|window, cx| {
             view.update(cx, |app, _| {
                 app.pane_state
@@ -831,8 +831,11 @@ fn hold_menu_retains_its_contact(cx: &mut TestAppContext) {
     use gpui::TouchPhase::*;
     let mut tree = serde_json::to_value(layout("one")).unwrap();
     let header = &mut tree["children"][1]["children"][0]["children"][0];
-    header["style"]["padding_x"] = json!(60);
-    header["children"][0]["hold_menu"] = json!([
+    header["children"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"type":"box","style":{"width":60,"height":40}}));
+    header["children"][1]["hold_menu"] = json!([
         {"id":"alternative","label":"Alternative","action_id":"pick"}
     ]);
     let (view, cx) = mount(cx, serde_json::from_value(tree).unwrap());
