@@ -26,9 +26,16 @@ pub(super) fn confirmation(project: &ProjectInfo, studio: &StudioState) -> UiNod
     .variant(ButtonVariant::Danger)
     .payload(payload)
     .build();
+    let kept = if projects::is_local(project) {
+        "your files and chat history"
+    } else if projects::is_repo_only(project) {
+        "the repository and your chat history"
+    } else {
+        "your files on other devices and chat history"
+    };
     let mut children = vec![nodes::text(
         format!(
-            "Remove “{}” from your workspaces? This unlinks it from threads but keeps your files and chat history.",
+            "Remove “{}” from your workspaces? This unlinks it from threads but keeps {kept}.",
             project.name
         ),
         TextSize::Sm,

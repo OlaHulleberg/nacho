@@ -58,15 +58,8 @@ impl FakeHost {
 
     fn handle(&self, service: &str, method: &str, input: Value) -> Result<Value, HostError> {
         match (service, method) {
-            (services::PROJECTS, "get_session_project" | "get_bound_session_project")
-                if input["session_id"] == "portable" =>
-            {
-                Ok(json!({"session_id":"portable","project":{"id":"bound","name":"Remote","root_path":"  "}}))
-            }
-            (services::PROJECTS, "get_bound_session_project")
-                if input["session_id"] == "sync-fail" =>
-            {
-                Err(HostError::new("fs_io", "workspace unreadable"))
+            (services::PROJECTS, "get_session_project" | "get_bound_session_project") => {
+                Self::session_project(&input)
             }
             (services::PROJECTS, "list") => Ok(json!({
                 "active_project_id":"local",
@@ -113,6 +106,20 @@ impl FakeHost {
             (services::HTTP, "request_stream") => self.http_request(input),
             _ => Err(HostError::new("unknown", "unknown call")),
         }
+    }
+
+    fn session_project(input: &Value) -> Result<Value, HostError> {
+        let project = match input["session_id"].as_str() {
+            Some("repo") => json!({
+                "id":"bound","name":"Remote","root_path":"",
+                "remote_url":"https://github.com/org/demo","git_branch":"topic"
+            }),
+            Some("portable") => json!({"id":"bound","name":"Remote","root_path":"  "}),
+            Some("local") => json!({"id":"local","name":"Local","root_path":"/missing"}),
+            Some("sync-fail") => return Err(HostError::new("fs_io", "workspace unreadable")),
+            _ => return Err(HostError::new("unknown", "unknown call")),
+        };
+        Ok(json!({"session_id":input["session_id"],"project":project}))
     }
 
     fn handle_ui_action(&self, service: &str, input: Value) -> Result<Value, HostError> {
@@ -264,6 +271,18 @@ impl FakeHost {
     }
 
     fn http_request(&self, input: Value) -> Result<Value, HostError> {
+        if input["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/repo/workspace/commit"))
+        {
+            let commit: Value = serde_json::from_str(input["body"].as_str().unwrap()).unwrap();
+            assert_eq!(commit["origin"], "https://github.com/org/demo.git");
+            assert_eq!(commit["hydration"]["branch"], "topic");
+            assert_eq!(commit["manifest"]["files"], json!({}));
+            let body = json!({"committed":commit["manifest"]});
+            self.http_requests.lock().unwrap().push(input);
+            return Ok(json!({"status":200,"headers":{},"body":body.to_string()}));
+        }
         self.http_requests
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -934,5 +953,52 @@ fn store_apply_emits_followups_action_notification_when_state_changes() {
                 && data["session_id"] == "apply")
             .count(),
         1
+    );
+}
+
+#[test]
+fn remote_workspace_capability_and_publication() {
+    let host = with_config();
+    block_on(api::mount(&host)).unwrap();
+    let cap = nacho_contracts::runtime::CAPABILITY_REMOTE_WORKSPACE;
+    assert!(
+        host.last_registered()
+            .target
+            .capabilities
+            .iter()
+            .any(|c| c == cap)
+    );
+    let host = with_config();
+    let head = json!({"committed":null,"pending":null});
+    *host.http.lock().unwrap() = Some(json!({"status":200,"headers":{},"body":head.to_string()}));
+    for _ in 0..2 {
+        block_on(crate::sync::sync_project_workspace(
+            &host,
+            &config(),
+            "repo",
+        ))
+        .unwrap();
+    }
+    assert_eq!(host.http_requests().len(), 2);
+}
+
+#[test]
+fn only_local_upload_errors_are_best_effort() {
+    let host = with_config();
+    let sync = |session| {
+        block_on(crate::sync::sync_project_workspace(
+            &host,
+            &config(),
+            session,
+        ))
+    };
+    assert_eq!(sync("portable").unwrap_err().code, "workspace_unavailable");
+    assert!(sync("repo").is_err());
+    sync("local").unwrap();
+    let request =
+        json!({"session_id":"portable","prompt":"hi","model_config":{"provider":"p","model":"m"}});
+    assert_eq!(
+        dispatch(&host, "run_turn", request).unwrap_err().code,
+        "workspace_unavailable"
     );
 }

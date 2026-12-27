@@ -37,3 +37,5 @@ Discovery checks that `NACHO_SESSION` binds to `NachoSessionDo`. The plugin read
 Before enrollment, discovery sends an empty JSON object to `POST /sync/enroll` and requires HTTP 400 with `invalid_request`. Enrollment uses an R2 challenge or, for deployments without R2, a one-time `NACHO_BOOTSTRAP_TOKEN`. The desktop verifies `/health` with the issued device token before saving the connection.
 
 Account sync stores plaintext JSON, including portable provider and GitHub credentials. The combined portable keys and values must stay below 50,000 bytes. Plugin reconciliation uses the local signed repository installer. Unavailable installs remain pending until a later pull. Worker secrets, device tokens, WASM binaries, local checkout paths, and transient navigation state stay outside the profile.
+
+Workspace records sync repository URLs, not local checkout paths. A GitHub repository can start a cloud thread without a local folder. The runtime publishes the repository and branch before dispatching the turn. If publication fails or the workspace has no supported remote, the turn stops rather than opening an empty sandbox. Local folder uploads remain best effort.

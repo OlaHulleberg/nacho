@@ -195,7 +195,7 @@ fn mobile_shows_available_workspaces_without_asking_for_local_paths() {
     assert!(
         index
             .iter()
-            .any(|node| node["value"] == "No workspaces available")
+            .any(|node| node["value"] == "Add a folder or GitHub repository")
     );
     for viewport in [UiViewport::Compact, UiViewport::Wide] {
         let mobile = render("workspaces", viewport, UiFormFactor::Mobile);
@@ -203,9 +203,21 @@ fn mobile_shows_available_workspaces_without_asking_for_local_paths() {
         assert!(mobile.iter().any(|node| {
             node["value"]
                 .as_str()
-                .is_some_and(|text| text.contains("Add folders on desktop"))
+                .is_some_and(|text| text.contains("Add a GitHub repository here"))
         }));
         let desktop = render("workspaces", viewport, UiFormFactor::Desktop);
+        for nodes in [&mobile, &desktop] {
+            assert_eq!(
+                by_id(nodes, "project-add-repo")["action_id"],
+                "submit_workspace_repo"
+            );
+            assert!(
+                nodes
+                    .iter()
+                    .any(|node| node["placeholder"] == "owner/repo or GitHub URL"
+                        && node["submit_action"] == "submit_workspace_repo")
+            );
+        }
         assert_eq!(
             by_id(&desktop, "project-add")["action_id"],
             "submit_workspace_folder"

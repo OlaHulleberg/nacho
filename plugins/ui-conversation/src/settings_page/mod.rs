@@ -210,6 +210,7 @@ pub(crate) async fn action<H: Host>(
             devices::apply(host, request, client_context.as_ref()).await
         }
         "set_attachment_retention" => attachments::apply(host, &request.payload).await,
+        "submit_workspace_repo" => workspaces::add_repo(host, &request.payload).await,
         "submit_workspace_folder" => workspaces::add(host, &request.payload).await,
         "request_workspace_removal" | "cancel_workspace_removal" | "confirm_workspace_removal" => {
             workspaces::removal::apply(host, request).await

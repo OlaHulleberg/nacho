@@ -88,8 +88,8 @@ impl Match<'_> {
             Self::Workspace(p) => (
                 format!("result-workspace-{}", p.id),
                 &p.name,
-                "folder",
-                "Workspace · New thread".into(),
+                crate::projects::workspace_icon(p),
+                format!("{} · New thread", crate::projects::workspace_detail(p)),
                 "new_thread",
                 json!({"project_id":p.id}),
             ),
