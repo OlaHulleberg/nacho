@@ -8,7 +8,6 @@ use serde_json::Value;
 use crate::manifest::{DEFAULT_FEED_URL, ID, UI_SERVICE};
 use crate::state::UpdaterState;
 
-
 fn boxed(style: NodeStyle, children: Vec<UiNode>) -> UiNode {
     UiNode::Box { style, children }
 }
@@ -41,7 +40,7 @@ pub(crate) fn render_settings_page(page: Page<'_>) -> UiNode {
     if let Some(message) = &page.live.queue_error {
         children.push(rich_text(message, TextSize::Sm, UiTone::Danger, false));
     }
-    children.push(card(vec![policy(st), desktop(&page)]));
+    children.push(card(vec![policy(st), app(&page)]));
     if let Some(section) = managed::components(&page) {
         children.push(section);
     }
@@ -49,7 +48,9 @@ pub(crate) fn render_settings_page(page: Page<'_>) -> UiNode {
         children.push(managed::plugins(&page));
     }
     children.push(history(st));
-    children.push(render_config_card(st));
+    if !st.is_android() {
+        children.push(render_config_card(st));
+    }
     if let Some(upd) = &st.available
         && let Some(notes) = upd
             .notes
@@ -87,6 +88,10 @@ fn line(children: Vec<UiNode>, divider: bool) -> UiNode {
 }
 
 fn copy(title: &str, subtitle: &str) -> UiNode {
+    copy_with_tone(title, subtitle, UiTone::Muted)
+}
+
+fn copy_with_tone(title: &str, subtitle: &str, tone: UiTone) -> UiNode {
     boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -96,17 +101,24 @@ fn copy(title: &str, subtitle: &str) -> UiNode {
         },
         vec![
             rich_text(title, TextSize::Base, UiTone::Default, true),
-            rich_text(subtitle, TextSize::Xs, UiTone::Muted, false),
+            rich_text(subtitle, TextSize::Xs, tone, false),
         ],
     )
 }
 
-fn header(page: &Page) -> UiNode {
-    let mut last = page.st.last_checked.map_or_else(
+fn feedback(page: &Page) -> Vec<UiNode> {
+    let text = |value: &str, tone| rich_text(value, TextSize::Sm, tone, false);
+    if let Some(progress) = &page.live.progress {
+        return vec![text(progress, UiTone::Muted)];
+    }
+    if page.live.desktop_error.is_some() {
+        return vec![text("Check failed", UiTone::Danger)];
+    }
+    let last = page.st.last_checked.map_or_else(
         || "No checks yet".into(),
         |at| format!("Last checked {}", elapsed(at)),
     );
-    let available = usize::from(page.st.available.is_some())
+    let count = usize::from(page.st.installable_update().is_some())
         + page
             .catalog
             .catalog
@@ -114,39 +126,67 @@ fn header(page: &Page) -> UiNode {
             .filter(|p| p.status == "update_available")
             .count()
         + managed::available_components(page);
-    if available > 0 {
-        last.push_str(&format!("  ·  {available} available"));
+    if count > 0 {
+        return vec![text(&format!("{count} available · {last}"), UiTone::Accent)];
     }
-    let mut text = page.live.progress.as_deref().unwrap_or(&last).to_owned();
-    if !page.live.pending.is_empty() {
-        text.push_str(&format!("  ·  {} queued", page.live.pending.len()));
+    if page.st.last_checked.is_none()
+        || page.live.desktop_notice.is_some()
+        || page.live.queue_error.is_some()
+        || !page.live.failed.is_empty()
+    {
+        return vec![text(&last, UiTone::Muted)];
     }
-    let mut children = vec![boxed(
-        NodeStyle {
-            flex_grow: Some(1),
-            gap: Some(4),
-            ..Default::default()
-        },
-        vec![
-            rich_text("Updates", TextSize::Lg, UiTone::Default, true),
-            rich_text(&text, TextSize::Sm, UiTone::Muted, false),
-        ],
-    )];
+    vec![
+        text("Up to date", UiTone::Success),
+        text(&format!("· {last}"), UiTone::Muted),
+    ]
+}
+
+fn header(page: &Page) -> UiNode {
+    let mut button = btn(
+        "app-updater-check",
+        "Check now",
+        "refresh-cw",
+        ButtonVariant::Secondary,
+        "check_updates",
+    );
+    if page.live.progress.is_some()
+        && let UiNode::ActionButton { disabled, .. } = &mut button
+    {
+        *disabled = true;
+    }
+    let mut children = vec![button];
     if page.live.progress.is_some() {
         children.push(UiNode::Spinner {
             label: None,
             size: Some(16),
         });
-    } else {
-        children.push(btn(
-            "app-updater-check",
-            "Check now",
-            "refresh-cw",
-            ButtonVariant::Secondary,
-            "check_updates",
+    }
+    let mut status = feedback(page);
+    if !page.live.pending.is_empty() {
+        status.push(rich_text(
+            &format!("{} queued", page.live.pending.len()),
+            TextSize::Xs,
+            UiTone::Muted,
+            false,
         ));
     }
-    line(children, false)
+    children.push(boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            gap: Some(2),
+            ..Default::default()
+        },
+        status,
+    ));
+    UiNode::Column {
+        gap: 4,
+        children: vec![
+            rich_text("Updates", TextSize::Lg, UiTone::Default, true),
+            line(children, false),
+        ],
+    }
 }
 
 fn switch(key: Option<&str>, checked: bool) -> UiNode {
@@ -162,7 +202,9 @@ fn switch(key: Option<&str>, checked: bool) -> UiNode {
 }
 
 fn policy(st: &UpdaterState) -> UiNode {
-    let detail = if st.auto_update {
+    let detail = if st.auto_update && st.is_android() {
+        "Update plugins and tools when idle. You choose when to install app updates."
+    } else if st.auto_update {
         "Update plugins and tools when idle. You choose when to restart."
     } else {
         "Automatic updates are paused. Your individual choices are saved."
@@ -176,7 +218,7 @@ fn policy(st: &UpdaterState) -> UiNode {
     )
 }
 
-fn desktop(page: &Page) -> UiNode {
+fn app(page: &Page) -> UiNode {
     let st = page.st;
     let Some(env) = &st.last_env else {
         return copy(
@@ -184,23 +226,28 @@ fn desktop(page: &Page) -> UiNode {
             "Check for desktop releases in the local app.",
         );
     };
-    let title = format!("Desktop app  ·  v{}", env.current_version);
-    let status = if let Some(update) = &st.available {
-        format!("v{} is available", update.version)
+    let title = format!("{} · v{}", st.app_label(), env.current_version);
+    let (status, tone) = if let Some(update) = &st.available {
+        (format!("v{} is available", update.version), UiTone::Muted)
     } else if page.live.desktop_error.is_none()
         && st.last_checked.is_some()
         && env.self_update_supported
     {
-        "Up to date".into()
+        ("Up to date".into(), UiTone::Success)
     } else {
-        env.install_kind.label().into()
+        (env.install_kind.label().into(), UiTone::Muted)
     };
-    let mut content = vec![copy(&title, &status)];
+    let mut content = vec![copy_with_tone(&title, &status, tone)];
     if let Some(update) = st.installable_update() {
         if page.live.desktop_queued(&update.version) {
             content.push(rich_text("Queued", TextSize::Sm, UiTone::Accent, false));
         } else if !page.live.desktop_updating {
-            content.push(strip::install(update, "app-updater-install", false));
+            content.push(strip::install(
+                update,
+                "app-updater-install",
+                false,
+                st.is_android(),
+            ));
         }
     }
     let mut rows = vec![line(content, false)];
@@ -209,6 +256,9 @@ fn desktop(page: &Page) -> UiNode {
     }
     if let Some(msg) = page.guard {
         rows.push(rich_text(msg, TextSize::Sm, UiTone::Warning, false));
+    }
+    if let Some(notice) = &page.live.desktop_notice {
+        rows.push(rich_text(notice, TextSize::Sm, UiTone::Warning, false));
     }
     if let Some(err) = &page.live.desktop_error {
         rows.push(rich_text(err, TextSize::Sm, UiTone::Danger, false));

@@ -46,8 +46,13 @@ fn dock_with_exit(
     )
 }
 
-pub(crate) fn install(update: &AvailableUpdate, id: &str, compact: bool) -> UiNode {
-    let label = "Update & Restart".to_owned();
+pub(crate) fn install(update: &AvailableUpdate, id: &str, compact: bool, android: bool) -> UiNode {
+    let label = if android {
+        "Install update"
+    } else {
+        "Update & Restart"
+    }
+    .to_owned();
     UiNode::ActionButton {
         hold_menu: Vec::new(),
         id: id.into(),
@@ -72,11 +77,11 @@ pub(crate) fn install(update: &AvailableUpdate, id: &str, compact: bool) -> UiNo
     }
 }
 
-pub(crate) fn app(update: &AvailableUpdate, compact: bool) -> UiNode {
+pub(crate) fn app(update: &AvailableUpdate, compact: bool, android: bool) -> UiNode {
     if compact {
         return dock(
             true,
-            vec![install(update, "app-updater-rail-install", true)],
+            vec![install(update, "app-updater-rail-install", true, android)],
         );
     }
     let dismiss = UiNode::ActionButton {
@@ -99,7 +104,7 @@ pub(crate) fn app(update: &AvailableUpdate, compact: bool) -> UiNode {
         Some("app-updater-strip"),
         Some("dismiss_banner"),
         vec![
-            install(update, "app-updater-sidebar-install", false),
+            install(update, "app-updater-sidebar-install", false, android),
             dismiss,
         ],
     )

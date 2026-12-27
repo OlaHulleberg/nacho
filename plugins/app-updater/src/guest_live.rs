@@ -117,6 +117,9 @@ impl Drop for Edit {
             if old.queue_error != new.queue_error {
                 view.queue_error.clone_from(&new.queue_error);
             }
+            if old.desktop_notice != new.desktop_notice {
+                view.desktop_notice.clone_from(&new.desktop_notice);
+            }
             if old.desktop_error != new.desktop_error {
                 view.desktop_error.clone_from(&new.desktop_error);
             }

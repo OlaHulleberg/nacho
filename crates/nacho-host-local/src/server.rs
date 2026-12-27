@@ -126,6 +126,11 @@ fn runtime_prefix_policy(mut policy: DispatchPolicy) -> DispatchPolicy {
 
 fn update_policy(policy: DispatchPolicy) -> DispatchPolicy {
     policy
+        .with_method_timeout(
+            services::APP_UPDATE,
+            "install_update",
+            Some(Duration::from_secs(900)),
+        )
         .with_method_class(services::PLUGIN_REPOS, "operations", CallClass::Interactive)
         .with_default_method_class("check", CallClass::LongRunning)
         .with_default_method_class("check_now", CallClass::LongRunning)
@@ -144,10 +149,10 @@ fn update_policy(policy: DispatchPolicy) -> DispatchPolicy {
 }
 
 fn protect_turns(policy: DispatchPolicy) -> DispatchPolicy {
-    let turns = &["send_prompt", "send_quick_prompt", "resume"];
+    let actions = &["send_prompt", "send_quick_prompt", "resume", "install_update"];
     policy
-        .with_stream_selector("ui_action", "action_id", turns)
-        .with_stream_selector("dispatch_action", "action_id", turns)
+        .with_stream_selector("ui_action", "action_id", actions)
+        .with_stream_selector("dispatch_action", "action_id", actions)
         .with_blocking_service_method(services::LOOP, "run_turn")
         .with_blocking_service_method(services::LOOP, "resume")
         .with_blocking_service_method(services::ACP_REMOTE, "run_external_turn")
@@ -189,6 +194,7 @@ pub struct FileStoreDirs {
 #[derive(Default)]
 pub struct HostBootOverrides {
     pub http_plugin: Option<(Arc<LocalHttpPlugin>, Arc<dyn nacho_kernel::PluginInstance>)>,
+    pub app_update_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
     pub env_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
     pub workspace_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
     pub file_store_dirs: Option<FileStoreDirs>,
@@ -228,6 +234,16 @@ pub async fn boot_cloud_kernel(
     files_dir: &Path,
     wasm_cache_dir: &Path,
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
+    boot_cloud_kernel_with_app_update(db_path, files_dir, wasm_cache_dir, None).await
+}
+
+#[cfg(feature = "mobile")]
+pub async fn boot_cloud_kernel_with_app_update(
+    db_path: &Path,
+    files_dir: &Path,
+    wasm_cache_dir: &Path,
+    app_update: Option<Arc<dyn nacho_kernel::PluginInstance>>,
+) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let loader = Arc::new(WasmtimeLoader::with_cache_dir(
         tokio::runtime::Handle::current(),
         Some(wasm_cache_dir.to_owned()),
@@ -240,7 +256,7 @@ pub async fn boot_cloud_kernel(
         Some(db_path),
         false,
         default_host_dispatch_policy(),
-        Profile::Cloud(dirs),
+        Profile::Cloud(dirs, app_update),
         loader,
     )
     .await
@@ -250,7 +266,7 @@ enum Profile {
     #[cfg(feature = "desktop")]
     Desktop(HostBootOverrides),
     #[cfg(feature = "mobile")]
-    Cloud(FileStoreDirs),
+    Cloud(FileStoreDirs, Option<Arc<dyn nacho_kernel::PluginInstance>>),
 }
 
 impl Profile {
@@ -259,10 +275,11 @@ impl Profile {
             #[cfg(feature = "desktop")]
             Self::Desktop(overrides) => (true, overrides),
             #[cfg(feature = "mobile")]
-            Self::Cloud(dirs) => (
+            Self::Cloud(dirs, app_update) => (
                 false,
                 HostBootOverrides {
                     file_store_dirs: Some(dirs),
+                    app_update_plugin: app_update,
                     ..Default::default()
                 },
             ),
@@ -344,6 +361,23 @@ async fn mount_file_store(
         .map(|_| ())
 }
 
+async fn mount_app_update(
+    kernel: &Kernel,
+    plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
+    _desktop: bool,
+) -> Result<(), KernelError> {
+    #[cfg(feature = "desktop")]
+    let plugin = plugin.or_else(|| {
+        _desktop.then(|| {
+            Arc::new(LocalAppUpdatePlugin::new()) as Arc<dyn nacho_kernel::PluginInstance>
+        })
+    });
+    if let Some(plugin) = plugin {
+        kernel.register_plugin(plugin, Payload::empty()).await?;
+    }
+    Ok(())
+}
+
 async fn mount_host_capabilities(
     kernel: &Kernel,
     db_path: Option<&Path>,
@@ -389,12 +423,7 @@ async fn mount_host_capabilities(
     kernel
         .register_plugin(timers.clone(), Payload::empty())
         .await?;
-    #[cfg(feature = "desktop")]
-    if _desktop {
-        kernel
-            .register_plugin(Arc::new(LocalAppUpdatePlugin::new()), Payload::empty())
-            .await?;
-    }
+    mount_app_update(kernel, overrides.app_update_plugin, _desktop).await?;
     let kernel_control = Arc::new(KernelControlPlugin::with_loader(
         kernel.clone(),
         loader,
