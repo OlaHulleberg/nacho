@@ -46,6 +46,7 @@ enum StorageMethod {
     LogAppend,
     LogCompareAppend,
     LogCompareAppendBatch,
+    LogComparePutBatch,
     LogRead,
     LogTail,
     ScopeNamespace,
@@ -411,6 +412,64 @@ impl SqliteStoragePlugin {
             return Payload::json(&seq);
         }
         Payload::json(&true)
+    }
+
+    fn put_window(
+        &self,
+        caller: &Caller,
+        request: nacho_contracts::storage::LogComparePutBatchReq,
+    ) -> Result<Payload, KernelError> {
+        use nacho_contracts::storage::LogComparePutBatchRes;
+        let mut connection = self.connection()?;
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_err)?;
+        let stream = request.stream;
+        if let Some(check) = &request.checkpoint {
+            let req = &check.write;
+            self.authorize_namespace(caller, &req.namespace)?;
+            if stored_value(&tx, &req.namespace, &req.key)? != check.expected {
+                return Payload::json(&LogComparePutBatchRes {
+                    floor: log_floor(&tx, &stream)?,
+                    ..Default::default()
+                });
+            }
+        }
+        let mut prev = 0;
+        let mut inserted = 0;
+        for entry in request.entries {
+            if entry.seq <= prev || entry.seq > i64::MAX as u64 {
+                return Err(KernelError::plugin("storage", "Invalid sequence order"));
+            }
+            prev = entry.seq;
+            inserted += tx
+                .execute(
+                    "INSERT OR IGNORE INTO logs(stream,seq,data) VALUES(?1,?2,?3)",
+                    params![stream, entry.seq as i64, entry.data.to_string()],
+                )
+                .map_err(storage_err)? as u32;
+        }
+        let floor = log_floor(&tx, &stream)?;
+        let write = request.checkpoint.map(|check| check.write);
+        if let Some(req) = &write {
+            tx.execute(
+                "INSERT OR REPLACE INTO kv(namespace,key,value) VALUES(?1,?2,?3)",
+                params![req.namespace, req.key, req.value.to_string()],
+            )
+            .map_err(storage_err)?;
+        }
+        tx.commit().map_err(storage_err)?;
+        let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(req) = write {
+            guard.write(&req.namespace, &req.key, Some(req.value), false);
+        }
+        guard.logs.remove(&stream);
+        guard.log_full_bytes.remove(&stream);
+        Payload::json(&LogComparePutBatchRes {
+            matched: true,
+            inserted,
+            floor,
+        })
     }
 
     fn compare_write_batch(
@@ -870,6 +929,7 @@ impl SqliteStoragePlugin {
             StorageMethod::LogCompareAppendBatch => {
                 self.compare_write_batch(caller, input.parse_json()?)
             }
+            StorageMethod::LogComparePutBatch => self.put_window(caller, input.parse_json()?),
             StorageMethod::LogTail => self.log_tail(input),
             StorageMethod::KvDelete => self.kv_delete(caller, input),
             StorageMethod::KvList => self.kv_list(caller, input),
@@ -959,6 +1019,16 @@ fn append_log_tx(
     let next_seq = insert_log(&tx, stream, data_text)?;
     tx.commit().map_err(storage_err)?;
     Ok(next_seq)
+}
+
+fn log_floor(tx: &rusqlite::Transaction<'_>, stream: &str) -> Result<u64, KernelError> {
+    tx.query_row(
+        "SELECT COALESCE(MIN(seq),0) FROM logs WHERE stream=?1",
+        params![stream],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|v| v as u64)
+    .map_err(storage_err)
 }
 
 fn stored_value(

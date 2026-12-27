@@ -519,3 +519,67 @@ async fn run_scenario_6() -> Result<(), String> {
     }
     driver.assert_invariants()
 }
+
+#[tokio::test]
+async fn selected_remote_thread_waits_for_only_the_root_tail() -> Result<(), String> {
+    let cloud = Arc::new(MockCloudServer::start().await?);
+    let driver = AppDriver::start_hermetic(HermeticConfig {
+        cloud: Some(cloud.clone()),
+        ..Default::default()
+    })
+    .await?;
+    driver.complete_cloud_onboarding().await?;
+    let (release, gate) = tokio::sync::oneshot::channel();
+    {
+        let mut state = cloud.state.lock().unwrap_or_else(|e| e.into_inner());
+        for n in 1..=350 {
+            state.turns.append_event(
+                "long",
+                "user_message",
+                json!({"content":format!("remote-turn-{n}")}),
+            );
+        }
+        state
+            .account
+            .upsert_thread_from_turn("long", "Long thread", 350);
+        state.account.upsert_thread_from_turn("child", "Child", 1);
+        let child = state
+            .account
+            .threads
+            .get_mut("child")
+            .ok_or("missing child")?;
+        child["kind"] = json!("subagent");
+        child["parent_session_id"] = json!("long");
+        state.event_gate = Some(gate);
+    }
+    driver
+        .call("service.runtime.cloudflare", "sync_now", json!({}))
+        .await?;
+    driver
+        .act(
+            "service.ui.shell",
+            "select_session",
+            json!({"session_id":"long"}),
+        )
+        .await?;
+    let render = || driver.call("service.ui.conversation", "render_ui", json!({}));
+    let tree = render().await?.to_string();
+    assert!(tree.contains("conversation-loading") && tree.contains("Long thread"));
+    assert!(!tree.contains("send_prompt") && !tree.contains("New Thread"));
+    let _ = release.send(());
+    driver
+        .wait_for(Duration::from_secs(10), "latest transcript", || async {
+            let tree = render().await?.to_string();
+            Ok(tree.contains("remote-turn-350").then_some(()))
+        })
+        .await?;
+    let state = cloud.state.lock().unwrap_or_else(|e| e.into_inner());
+    let requests = state
+        .requests
+        .iter()
+        .filter(|s| s.contains("/events?"))
+        .collect::<Vec<_>>();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(requests[0].contains("before_seq=") && !requests[0].contains("child="));
+    Ok(())
+}

@@ -172,7 +172,7 @@ impl ConversationCache {
             return None;
         }
         let frame = self.frame.clone()?;
-        if !frame.has_messages || frame.dock.is_none() {
+        if !frame.is_transcript() {
             return None;
         }
         Some((self.version, self.mode, frame))
@@ -218,7 +218,7 @@ impl ConversationCache {
         else {
             return StreamEventOutcome::NoOp;
         };
-        if !frame.has_messages || frame.live.phase != LivePhase::Running || frame.dock.is_none() {
+        if !frame.is_transcript() || frame.live.phase != LivePhase::Running {
             self.invalidate_full();
             return StreamEventOutcome::SlotUpdated;
         }
@@ -283,7 +283,7 @@ impl ConversationCache {
         {
             return StreamEventOutcome::NoOp;
         }
-        if frame.has_messages && frame.live.phase == LivePhase::Running && frame.dock.is_some() {
+        if frame.is_transcript() && frame.live.phase == LivePhase::Running {
             self.version += 1;
             self.mode = CacheMode::TailReloadDrafts;
             return StreamEventOutcome::SlotUpdated;
@@ -358,4 +358,10 @@ fn trim_head(text: &mut String, max_bytes: usize) {
         start += 1;
     }
     text.drain(..start);
+}
+
+impl CachedChatFrame {
+    fn is_transcript(&self) -> bool {
+        self.has_messages && self.dock.is_some()
+    }
 }

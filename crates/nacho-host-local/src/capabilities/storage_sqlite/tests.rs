@@ -243,3 +243,48 @@ fn bounded_log_reads_and_tail_probes_do_not_materialize_a_cold_stream() {
         assert_eq!(storage.cache.read().unwrap().logs.contains_key("large"), warm);
     }
 }
+
+#[test]
+fn explicit_sequences_are_atomic_and_invalidate_cached_ranges() {
+    let storage = SqliteStoragePlugin::in_memory().unwrap();
+    let put = |seqs: Vec<u64>, checkpoint: serde_json::Value| {
+        let entries = seqs
+            .into_iter()
+            .map(|seq| json!({"seq":seq,"data":seq}))
+            .collect::<Vec<_>>();
+        dispatch_json(
+            &storage,
+            &Caller::Host,
+            "log_compare_put_batch",
+            &json!({"stream":"window","entries":entries,"checkpoint":checkpoint}),
+        )
+        .and_then(|p| p.parse_json::<serde_json::Value>())
+    };
+    let check = json!({"namespace":"cursors","key":"id","expected":null,"value":42});
+    assert!(put(vec![1, 0], check.clone()).is_err());
+    assert_eq!(get(&storage, "cursors", "id"), None);
+    assert_eq!(
+        put(vec![41, 42], check.clone()).unwrap(),
+        json!({"matched":true,"floor":41,"inserted":2})
+    );
+    let read = || {
+        dispatch_json(
+            &storage,
+            &Caller::Host,
+            "log_read",
+            &json!({"stream":"window"}),
+        )
+        .unwrap()
+        .parse_json::<LogReadRes>()
+        .unwrap()
+        .entries
+    };
+    assert_eq!(read().len(), 2);
+    assert_eq!(
+        put(vec![35], check).unwrap(),
+        json!({"matched":false,"floor":41,"inserted":0})
+    );
+    assert_eq!(put(vec![40, 41], json!(null)).unwrap()["inserted"], 1);
+    assert_eq!(read()[0].seq, 40);
+    assert_eq!(get(&storage, "cursors", "id"), Some(json!(42)));
+}

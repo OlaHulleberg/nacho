@@ -6,6 +6,7 @@ mod replay;
 mod threads;
 mod timers;
 mod watch;
+pub(crate) mod window;
 
 use crate::{
     account,
@@ -24,7 +25,7 @@ pub(crate) use timers::{TOPICS, cancel, event, schedule_pull, watch_topic};
 pub(crate) use watch::{adopt_orphaned, busy, connect};
 
 #[cfg(feature = "native")]
-pub(crate) use timers::serialized;
+pub(crate) use timers::{RECONCILE, serialized};
 
 type Rows = BTreeMap<String, Value>;
 
@@ -315,13 +316,27 @@ async fn pull(
     apply_plugin_metadata(host, state).await?;
     if applied || rev_changed || summary_changed {
         store::put(host, NAMESPACE, &state_key(c)?, state).await?;
-        emit_pull(host).await?;
+        let selection = if host.independent_selection() && !threads.is_empty() {
+            let studio = store::get::<Value, _>(host, "ui_state", "studio")
+                .await?
+                .unwrap_or_default();
+            studio["selected_session_id"].as_str().is_some_and(|id| {
+                state.replay.contains_key(id) && threads.iter().any(|t| t["session_id"] == id)
+            })
+        } else {
+            false
+        };
+        host.emit(
+            topics::UI_UPDATED,
+            json!({"kind":"sync_pull","id":RUNTIME_ID,"selection":selection}),
+        )
+        .await?;
     }
     watch::reconcile(host, c).await?;
     if summary_changed {
         account::emit_pool_updated(host).await?;
     }
-    finish_pull(host, c, state, !threads.is_empty(), reconcile_now).await?;
+    finish_pull(host, c, state, reconcile_now).await?;
     Ok(state.summary.clone())
 }
 
@@ -329,13 +344,12 @@ async fn finish_pull(
     host: &impl Host,
     c: &CloudflareConfig,
     state: &mut Baseline,
-    eager: bool,
     reconcile_now: bool,
 ) -> Result<(), HostError> {
     if state.replay.is_empty() && state.pending.is_empty() {
         return Ok(());
     }
-    replay::pending(host, c, state, eager).await?;
+    replay::pending(host, c, state).await?;
     if !state.pending.is_empty() {
         if reconcile_now {
             reconcile_plugins(host, state).await?;
@@ -469,7 +483,7 @@ async fn prepare_push(
     state: &mut Baseline,
     key: &str,
 ) -> Result<Value, HostError> {
-    replay::pending(host, c, state, false).await?;
+    replay::pending(host, c, state).await?;
     if !state.plugin_config.is_empty() {
         apply_plugin_metadata(host, state).await?;
     }
@@ -484,7 +498,7 @@ async fn sync(host: &impl Host, c: &CloudflareConfig, mode: SyncMode) -> Result<
     let key = state_key(c)?;
     let mut state = baseline(host, c).await?;
     replay::migrate(host, &mut state, c).await?;
-    let reconcile_now = mode == SyncMode::Background;
+    let reconcile_now = mode == SyncMode::Background && !host.independent_selection();
     let mut summary = if mode != SyncMode::PushOnly || !state.hydrated {
         pull(host, c, &mut state, reconcile_now).await?
     } else {

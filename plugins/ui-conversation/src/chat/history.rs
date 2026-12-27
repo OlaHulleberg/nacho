@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
 use nacho_contracts::services;
-use nacho_contracts::session::{GetEventsQuery, GetEventsReq, GetEventsRes, SessionEvent};
+use nacho_contracts::session::{
+    SESSION_EVENT_SYNC_NAMESPACE, SessionEventSync, GetEventsQuery, GetEventsReq, GetEventsRes,
+    SessionEvent,
+};
 use nacho_contracts::storage::{
     KvGetReq, KvGetRes, KvMutation, KvPutReq, LogTailQuery, LogTailReq,
 };
@@ -204,10 +207,7 @@ async fn fetch_visible_window_before(
         cursor = chunk[0].seq;
         chunk.extend(events);
         events = chunk;
-        let on_turn_start = events.first().is_some_and(|ev| {
-            ev.seq <= 1 || (ev.kind == "user_message" && !events::is_internal_wakeup(ev))
-        });
-        if visible >= target_visible && on_turn_start {
+        if visible >= target_visible {
             break;
         }
     }
@@ -343,7 +343,8 @@ async fn load_windowed_initial(
     desired_floor: Option<u64>,
     tail_fp: Option<Fingerprint>,
 ) -> Option<LoadedEvents> {
-    if let Some(floor) = desired_floor.filter(|&f| f > 1 && f <= tail_seq)
+    if let Some(floor) =
+        desired_floor.filter(|&f| f > 0 && f <= tail_seq && tail_seq.saturating_sub(f) <= 256)
         && let Some((window, fingerprint)) = read_range(host, id, floor, tail_seq).await
         && window.last().map(|ev| ev.seq) == Some(tail_seq)
     {
@@ -357,9 +358,7 @@ async fn load_windowed_initial(
             events: events.into(),
         });
     }
-    if desired_floor != Some(1)
-        && let Some((window, fingerprint)) = read_tail_window(host, id, tail_seq).await
-    {
+    if let Some((window, fingerprint)) = read_tail_window(host, id, tail_seq).await {
         let earliest_seq = window.first().map_or(1, |ev| ev.seq);
         save_window_floor(host, id, earliest_seq).await;
         let events = images::EventBuffer::extend(host, None, window).await;
@@ -435,6 +434,15 @@ pub(super) async fn load_older(host: &impl Host, id: &str, requested_before: u64
     if current_earliest <= 1 || current_earliest < requested_before {
         return None;
     }
+    let sync = sync_state(host, id).await;
+    if sync.head_seq > 0 && sync.floor_seq == current_earliest {
+        let req = json!({
+            "session_id": id,
+            "before_seq": current_earliest,
+            "target_visible": OLDER_TARGET_VISIBLE
+        });
+        let _ = host.call(services::RUNTIMES, "hydrate_before", req).await;
+    }
     let (older, (bytes, hash)) =
         fetch_visible_window_before(host, id, current_earliest, OLDER_TARGET_VISIBLE).await?;
     if older.is_empty() || older.last().is_some_and(|ev| ev.seq >= current_earliest) {
@@ -452,11 +460,31 @@ pub(super) async fn load_older(host: &impl Host, id: &str, requested_before: u64
     Some(new_earliest)
 }
 
-pub(super) async fn load(host: &impl Host, id: Option<&str>) -> (LoadedEvents, Option<UiNode>) {
-    let Some(id) = id else {
-        return (LoadedEvents::Empty, None);
+async fn sync_state(host: &impl Host, id: &str) -> SessionEventSync {
+    let req = KvGetReq {
+        namespace: SESSION_EVENT_SYNC_NAMESPACE.into(),
+        key: id.into(),
     };
-    let (tail, desired_floor) = super::join2(tail(host, id), load_window_floor(host, id)).await;
+    call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &req)
+        .await
+        .ok()
+        .and_then(|r| r.value)
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+pub(super) async fn load(
+    host: &impl Host,
+    id: Option<&str>,
+) -> (LoadedEvents, Option<UiNode>, SessionEventSync) {
+    let Some(id) = id else {
+        return (LoadedEvents::Empty, None, Default::default());
+    };
+    let ((tail, desired_floor), sync) = super::join2(
+        super::join2(tail(host, id), load_window_floor(host, id)),
+        sync_state(host, id),
+    )
+    .await;
     let tail_fp = tail.as_ref().map(|tail| tail.fingerprint);
     if tail_fp.is_some()
         && let Some(cached) = cached_events(host.events_cache(), id, tail_fp)
@@ -465,20 +493,21 @@ pub(super) async fn load(host: &impl Host, id: Option<&str>) -> (LoadedEvents, O
             && cached.earliest_older_seq().is_some_and(|cur| floor < cur)
             && let Some(expanded) = expand_cached_to_floor(host, id, floor, tail_fp).await
         {
-            return (expanded, None);
+            return (expanded, None, sync);
         }
-        return (cached, None);
+        return (cached, None, sync);
     }
     let Some(loaded) = refresh(host, id, tail, desired_floor).await else {
         return (
             cached_events(host.events_cache(), id, None).unwrap_or(LoadedEvents::Empty),
-            Some(notice()),
+            Some(notice(id)),
+            sync,
         );
     };
-    (loaded, None)
+    (loaded, None, sync)
 }
 
-fn notice() -> UiNode {
+pub(super) fn notice(id: &str) -> UiNode {
     nodes::boxed(
         NodeStyle {
             padding_x: Some(20),
@@ -494,6 +523,7 @@ fn notice() -> UiNode {
                     UiTone::Warning,
                 ),
                 Action::new("conv-retry-history", SERVICE, "retry_history")
+                    .payload(json!({"session_id":id}))
                     .label("Retry")
                     .build(),
             ],

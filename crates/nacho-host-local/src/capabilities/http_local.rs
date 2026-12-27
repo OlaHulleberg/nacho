@@ -3,6 +3,7 @@ mod replay;
 mod snapshot;
 mod tls;
 mod watch;
+mod window;
 use replay::Replay;
 pub(crate) use watch::WatchStage;
 
@@ -359,14 +360,31 @@ impl PluginInstance for LocalHttpPlugin {
                 "request" => self.request(input).await,
                 "request_multipart" => self.request_multipart(input).await,
                 "request_stream" => self.request_stream(input).await,
+                "replay_tail" | "replay_before" => {
+                    let ctx = self
+                        .context()
+                        .ok_or_else(|| KernelError::plugin("http", "Not mounted"))?;
+                    window::dispatch(self.client()?, &ctx, method, input).await
+                }
                 "replay_session" => {
                     let ctx = self
                         .context()
                         .ok_or_else(|| KernelError::plugin("http", "Not mounted"))?;
+                    #[derive(serde::Deserialize)]
+                    struct ReplayInput {
+                        #[serde(flatten)]
+                        request: nacho_contracts::http::SessionReplayReq,
+                        only_session_id: Option<String>,
+                    }
+                    let req: ReplayInput = input.parse_json()?;
                     let replay = Replay {
                         client: self.client()?,
-                        request: input.parse_json()?,
+                        request: req.request,
                     };
+                    if let Some(id) = req.only_session_id {
+                        let (_, cursor) = replay.read_until(&ctx, &id, None).await?;
+                        return Payload::json(&json!({"caught_up":true,"cursor":cursor}));
+                    }
                     replay.catch_up(&ctx).await?;
                     Payload::json(&json!({ "caught_up": true }))
                 }

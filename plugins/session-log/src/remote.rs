@@ -299,3 +299,127 @@ fn projection_owned(event: SessionEvent) -> Result<LogAppendReq, Fault> {
         data: codec::event_record_owned(&event.kind, event.payload),
     })
 }
+
+#[derive(serde::Deserialize)]
+pub(crate) struct Window {
+    source: String,
+    session_id: String,
+    events: Vec<SessionEvent>,
+    expected_head: Option<u64>,
+    before_seq: Option<u64>,
+}
+
+impl Window {
+    fn validate(&self, tail: bool) -> Result<u64, Fault> {
+        let bad = || Fault::new("remote_event", "Invalid remote window");
+        let last = self.events.last().ok_or_else(bad)?.seq;
+        if self
+            .events
+            .iter()
+            .any(|e| e.session_id != self.session_id || e.seq == 0)
+            || self
+                .events
+                .windows(2)
+                .any(|p| p[0].seq.checked_add(1) != Some(p[1].seq))
+            || (tail && self.expected_head.is_some_and(|h| last < h))
+            || (!tail && self.before_seq.is_none_or(|b| last >= b))
+        {
+            return Err(bad());
+        }
+        Ok(last)
+    }
+}
+
+pub(crate) async fn window<S: Store + Sync>(
+    store: &S,
+    req: Window,
+    tail: bool,
+) -> Result<Value, Fault> {
+    use nacho_contracts::storage::{LogComparePutBatchReq, LogPutEntry};
+    let key = json!([req.source, req.session_id]).to_string();
+    let cursor = store
+        .kv_get(CURSORS, &key)
+        .await?
+        .and_then(|v| v.as_u64())
+        .unwrap_or_default();
+    let stream = codec::stream(&req.session_id);
+    if tail && cursor > 0 {
+        let floor = store
+            .log_read(&stream, 0, Some(1))
+            .await?
+            .first()
+            .map_or(0, |e| e.seq);
+        return Ok(json!({"seeded":false,"cursor":cursor,"floor":floor}));
+    }
+    if !tail && cursor == 0 {
+        return Err(Fault::new("remote_event", "Missing cursor"));
+    }
+    let last = req.validate(tail)?;
+    let checkpoint = tail.then(|| KvComparePutReq {
+        write: KvPutReq {
+            namespace: CURSORS.into(),
+            key: key.clone(),
+            value: json!(last),
+        },
+        expected: None,
+    });
+    let entries = req
+        .events
+        .iter()
+        .map(|e| LogPutEntry {
+            seq: e.seq,
+            data: codec::event_record(&e.kind, &e.payload),
+        })
+        .collect();
+    let out = store
+        .log_compare_put_batch(&LogComparePutBatchReq {
+            checkpoint,
+            stream,
+            entries,
+        })
+        .await?;
+    if !out.matched {
+        let cursor = store.kv_get(CURSORS, &key).await?;
+        return Ok(json!({"seeded":false,"cursor":cursor,"floor":out.floor}));
+    }
+    notify_window(store, &req, tail, last).await?;
+    if tail {
+        Ok(json!({"seeded":true,"cursor":last,"floor":out.floor}))
+    } else {
+        Ok(json!({"inserted":out.inserted,"floor":out.floor}))
+    }
+}
+
+async fn notify_window<S: Store + Sync>(
+    store: &S,
+    req: &Window,
+    tail: bool,
+    last: u64,
+) -> Result<(), Fault> {
+    let mut usage = false;
+    for event in req.events.iter().filter(|_| tail) {
+        match event.kind.as_str() {
+            "usage_recorded" => {
+                if let Ok(item) = projection(event) {
+                    let _ = store.log_append(&item.stream, item.data).await;
+                    usage = true;
+                }
+            }
+            "delegated_task_updated" => emit_projected(store, event, false, true).await?,
+            _ => {}
+        }
+    }
+    if usage {
+        store
+            .emit(
+                topics::USAGE_UPDATED,
+                json!({"session_id":req.session_id,"replayed":true}),
+            )
+            .await?;
+    }
+    let summary = json!({
+        "session_id": req.session_id, "seq": last, "kind": "history",
+        "payload": null, "replayed": true
+    });
+    store.emit(topics::SESSION_EVENT, summary).await
+}

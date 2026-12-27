@@ -180,9 +180,12 @@ impl KvStage {
             }
             StorageMethod::LogRead => self.pending().read(storage, input),
             StorageMethod::LogTail => self.pending().tail(storage, input.parse_json()?),
-            StorageMethod::ScopeNamespace | StorageMethod::UnscopeNamespace => Err(
-                KernelError::plugin("staging", format!("cannot stage storage.{method}")),
-            ),
+            StorageMethod::LogComparePutBatch
+            | StorageMethod::ScopeNamespace
+            | StorageMethod::UnscopeNamespace => Err(KernelError::plugin(
+                "staging",
+                format!("cannot stage storage.{method}"),
+            )),
         }
     }
 }

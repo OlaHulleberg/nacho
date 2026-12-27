@@ -99,6 +99,13 @@ impl Store for NativeStore<'_> {
         self.call("log_compare_append", &request).await
     }
 
+    async fn log_compare_put_batch(
+        &self,
+        request: &nacho_contracts::storage::LogComparePutBatchReq,
+    ) -> Result<nacho_contracts::storage::LogComparePutBatchRes, Fault> {
+        self.call("log_compare_put_batch", request).await
+    }
+
     async fn log_compare_append_batch(
         &self,
         request: &nacho_contracts::storage::LogCompareAppendBatchReq,
@@ -238,6 +245,8 @@ impl SessionLogNativePlugin {
             method,
             "project_remote"
                 | "project_remote_batch"
+                | "project_remote_tail"
+                | "project_remote_before"
                 | "append_event"
                 | "delete_session"
                 | "fork_session"

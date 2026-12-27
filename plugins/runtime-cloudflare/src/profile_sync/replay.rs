@@ -1,7 +1,6 @@
 use super::*;
 use collections::list;
-use nacho_contracts::http::SessionReplayReq;
-use nacho_contracts::protocol::ParallelCall;
+use nacho_contracts::session::SessionEventSyncPhase;
 
 pub(super) fn events_url(base: &str, root_id: &str) -> String {
     format!(
@@ -51,23 +50,6 @@ pub(super) async fn migrate(
     Ok(())
 }
 
-async fn candidate_ids(
-    host: &impl Host,
-    state: &Baseline,
-    _eager: bool,
-) -> Result<Vec<String>, HostError> {
-    let studio = store::get::<Value, _>(host, "ui_state", "studio")
-        .await?
-        .unwrap_or_default();
-    let Some(id) = studio["selected_session_id"]
-        .as_str()
-        .filter(|id| state.replay.contains_key(*id))
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(vec![id.to_owned()])
-}
-
 pub(super) async fn catch_up_selected(
     host: &impl Host,
     c: &CloudflareConfig,
@@ -77,7 +59,7 @@ pub(super) async fn catch_up_selected(
         return Ok(());
     }
     let before_len = state.replay.len();
-    pending(host, c, &mut state, false).await?;
+    pending(host, c, &mut state).await?;
     if state.replay.len() != before_len {
         store::put(host, NAMESPACE, &state_key(c)?, &state).await?;
         host.emit(
@@ -107,117 +89,34 @@ async fn restore_updated_at(
     Ok(())
 }
 
-fn replay_call(c: &CloudflareConfig, root_id: &str) -> Result<ParallelCall, HostError> {
-    let req = SessionReplayReq {
-        session_id: root_id.to_owned(),
-        url: events_url(&c.worker_url, root_id),
-        headers: api::auth_headers(c),
-    };
-    Ok(ParallelCall {
-        service: services::HTTP.to_owned(),
-        method: "replay_session".to_owned(),
-        input: crate::host::encode(&req)?,
-    })
-}
-
-async fn replay_parallel(
-    host: &impl Host,
-    c: &CloudflareConfig,
-    state: &mut Baseline,
-    roots: &[String],
-) -> Result<bool, HostError> {
-    let calls: Vec<ParallelCall> = roots
-        .iter()
-        .map(|root| replay_call(c, root))
-        .collect::<Result<_, _>>()?;
-    let before = list(host, "sessions").await?;
-    let Ok(results) = call_json::<_, _, Vec<Result<Value, String>>>(
-        host,
-        services::KERNEL_CONTROL,
-        "call_parallel",
-        &calls,
-    )
-    .await
-    else {
-        return Ok(false);
-    };
-    if results.len() != roots.len() {
-        return Ok(false);
-    }
-    let succeeded: std::collections::BTreeSet<&str> = roots
-        .iter()
-        .zip(results.iter())
-        .filter_map(|(root, result)| result.is_ok().then_some(root.as_str()))
-        .collect();
-    let after = list(host, "sessions").await?;
-    for root in &succeeded {
-        restore_updated_at(host, root, before.get(*root), after.get(*root)).await?;
-    }
-    let pending: Vec<String> = state.replay.keys().cloned().collect();
-    let cursors = list(host, "remote_event_cursor").await?;
-    for id in pending {
-        let root = crate::profile_sync::root_session_id(host, &id).await?;
-        if !succeeded.contains(root.as_str()) {
-            continue;
-        }
-        restore_updated_at(host, &id, before.get(&id), after.get(&id)).await?;
-        let target = state.replay.get(&id).map(|(_, last)| *last).unwrap_or_default();
-        let current = cursors
-            .get(&cursor_key(&c.worker_url, &root, &id))
-            .and_then(Value::as_u64)
-            .unwrap_or_default();
-        if current >= target {
-            state.replay.remove(&id);
-        }
-    }
-    Ok(true)
-}
-
 pub(super) async fn pending(
     host: &impl Host,
     c: &CloudflareConfig,
     state: &mut Baseline,
-    eager: bool,
 ) -> Result<(), HostError> {
     if state.replay.is_empty() {
         return Ok(());
     }
-    let ids = candidate_ids(host, state, eager).await?;
-    if ids.is_empty() {
+    let studio = store::get::<Value, _>(host, "ui_state", "studio")
+        .await?
+        .unwrap_or_default();
+    let Some(id) = studio["selected_session_id"].as_str() else {
         return Ok(());
-    }
-    let cursors = list(host, "remote_event_cursor").await?;
-    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
-    for id in ids {
-        let Some((_, last)) = state.replay.get(&id) else {
-            continue;
-        };
-        let root = crate::profile_sync::root_session_id(host, &id).await?;
-        let current = cursors
-            .get(&cursor_key(&c.worker_url, &root, &id))
-            .and_then(Value::as_u64)
-            .unwrap_or_default();
-        if current >= *last {
-            state.replay.remove(&id);
-        } else if let Some((_, ids)) = groups.iter_mut().find(|(existing, _)| *existing == root) {
-            ids.push(id);
+    };
+    let Some((_, head)) = state.replay.get(id) else {
+        return Ok(());
+    };
+    let root = root_session_id(host, id).await?;
+    let current = cursor(host, &c.worker_url, &root, id).await?.unwrap_or_default();
+    if current >= *head {
+        state.replay.remove(id);
+    } else if !host.independent_selection() {
+        if window::fetch(host, c, id).await.is_ok() {
+            state.replay.remove(id);
         } else {
-            groups.push((root, vec![id]));
+            window::update(host, id, None, None, Some(SessionEventSyncPhase::Failed)).await?;
         }
-    }
-    if groups.is_empty() {
-        return Ok(());
-    }
-    let roots: Vec<String> = groups.iter().map(|(root, _)| root.clone()).collect();
-    if roots.len() > 1 && replay_parallel(host, c, state, &roots).await? {
-        return Ok(());
-    }
-    for (root, ids) in groups {
-        if catch_up_root(host, c, &root, &ids).await.is_ok() {
-            for id in ids {
-                state.replay.remove(&id);
-            }
-        }
+        emit_pull(host).await?;
     }
     Ok(())
 }
@@ -262,4 +161,23 @@ pub(super) async fn catch_up(
 ) -> Result<(), HostError> {
     let root = crate::profile_sync::root_session_id(host, id).await?;
     catch_up_root(host, c, &root, &[id.to_owned()]).await
+}
+
+pub(super) async fn delta(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    root: &str,
+    id: &str,
+) -> Result<u64, HostError> {
+    let before = store::get::<Value, _>(host, "sessions", id).await?;
+    let req = json!({
+        "session_id": root,
+        "only_session_id": id,
+        "url": events_url(&c.worker_url, root),
+        "headers": api::auth_headers(c)
+    });
+    let response = host.call(services::HTTP, "replay_session", req).await?;
+    let after = store::get::<Value, _>(host, "sessions", id).await?;
+    restore_updated_at(host, id, before.as_ref(), after.as_ref()).await?;
+    Ok(response["cursor"].as_u64().unwrap_or_default())
 }

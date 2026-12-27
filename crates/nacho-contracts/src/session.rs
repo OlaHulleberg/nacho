@@ -215,3 +215,40 @@ pub struct RemoteEventPage {
     #[serde(default)]
     pub has_more: bool,
 }
+
+pub const SESSION_EVENT_SYNC_NAMESPACE: &str = "session_event_sync";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionEventSyncPhase {
+    #[default]
+    Ready,
+    Fetching,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionEventSync {
+    pub session_id: String,
+    #[serde(default)]
+    pub head_seq: u64,
+    #[serde(default)]
+    pub floor_seq: u64,
+    #[serde(default)]
+    pub phase: SessionEventSyncPhase,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHydrateBeforeReq {
+    pub session_id: String,
+    pub before_seq: u64,
+    #[serde(default)]
+    pub target_visible: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionHydrateBeforeRes {
+    pub hydrated: bool,
+    pub floor_seq: u64,
+    pub head_seq: u64,
+}
