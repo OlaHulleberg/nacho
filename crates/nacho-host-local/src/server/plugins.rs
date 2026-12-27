@@ -58,7 +58,7 @@ pub(super) fn standard(_desktop: bool) -> Plugins {
     ));
 
     add_remote_access(&mut plugins, _desktop);
-    plugins.extend(ui());
+    plugins.extend(ui(_desktop));
     plugins
 }
 
@@ -108,12 +108,14 @@ fn providers() -> Plugins {
     ]
 }
 
-fn ui() -> Plugins {
+fn ui(desktop: bool) -> Plugins {
     vec![
         Arc::new(nacho_agents_md::AgentsMd::default()),
         Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()),
         Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
-        Arc::new(nacho_ui_onboarding::UiOnboardingNativePlugin::new()),
+        Arc::new(nacho_ui_onboarding::UiOnboardingNativePlugin::with_startup(
+            desktop,
+        )),
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),

@@ -225,6 +225,9 @@ pub(crate) async fn dispatch<H: Host>(
     if service != SERVICE {
         return Err(unknown(service, method));
     }
+    if method == "device_identity" {
+        return device_identity(host, caller, input).await;
+    }
     if method == "adopt_device" {
         if !caller.is_host {
             return Err(HostError::new("forbidden_caller", "Only the host can adopt a device."));
@@ -1230,6 +1233,34 @@ pub(crate) async fn logical_endpoint<H: Host>(
 ) -> Result<String, HostError> {
     let root = profile_sync::root_session_id(host, session_id).await?;
     Ok(worker_endpoint(config, &root, action))
+}
+
+async fn device_identity(
+    host: &impl Host,
+    caller: Caller,
+    input: Value,
+) -> Result<Value, HostError> {
+    if !caller.is_host {
+        return Err(HostError::new(
+            "forbidden_caller",
+            "Only the host can inspect device identity.",
+        ));
+    }
+    let Some(config) = stored_config(host).await? else {
+        return Ok(json!({"enrolled":false,"device_id":null,"worker_url":null,"account":null}));
+    };
+    if config.enrolled()
+        && input.get("api_token").is_some()
+        && input["api_token"].as_str() != config.api_token.as_deref()
+    {
+        return Err(HostError::new(
+            "identity_mismatch",
+            "Stored login does not match this device.",
+        ));
+    }
+    Ok(
+        json!({"enrolled":config.enrolled(),"device_id":config.device_id,"worker_url":config.worker_url,"account":config.account}),
+    )
 }
 
 pub(crate) async fn stored_config<H: Host>(

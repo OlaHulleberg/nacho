@@ -1,9 +1,7 @@
 use super::{Credentials, HostBackend, device};
-use nacho_contracts::{
-    runtime::{ListRuntimesRes, RuntimeReadiness},
-    services,
-};
+use nacho_contracts::ui::{UiClientContext, UiSnapshot};
 use nacho_gpui::{UiTransport, recovery_notice};
+use nacho_host_local::BootGate;
 use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
 use serde_json::{Value, json};
 use std::{
@@ -11,7 +9,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{broadcast::error::RecvError, oneshot, watch};
+use tokio::sync::{broadcast::error::RecvError, mpsc, watch};
 
 const SERVICE: &str = "service.runtime.cloudflare";
 
@@ -47,21 +45,27 @@ impl PluginInstance for device::Observer {
 
 pub(super) struct Mounted {
     pub kernel: Kernel,
+    pub snapshot: UiSnapshot,
+    pub setup: Option<tokio::task::JoinHandle<()>>,
     pub backend: HostBackend,
-    pub signals: oneshot::Receiver<device::SessionSignal>,
+    pub signals: mpsc::UnboundedReceiver<device::SessionSignal>,
     pub origin: String,
     pub notice: Option<String>,
 }
 
-async fn ready(kernel: &Kernel) -> Result<bool, KernelError> {
-    let payload = kernel
-        .call_service(services::RUNTIMES, "list", Payload::empty())
-        .await?;
-    let list: ListRuntimesRes = payload.parse_json()?;
-    Ok(list
-        .runtimes
-        .iter()
-        .any(|r| r.id == "cloudflare" && r.readiness == RuntimeReadiness::Ready))
+pub(super) use device::StartError;
+
+async fn needs_setup(
+    kernel: &Kernel,
+    credentials: &mut Credentials,
+    root: &Path,
+) -> Result<bool, StartError> {
+    let request = Payload::json(&json!({"api_token":credentials.token}))?;
+    let identity: Value = kernel
+        .call_service(SERVICE, "device_identity", request)
+        .await?
+        .parse_json()?;
+    device::needs_setup(root, credentials, &identity)
 }
 
 async fn enroll(
@@ -81,24 +85,84 @@ async fn enroll(
     device::save(root, credentials).map_err(|_| KernelError::plugin("save", "Cannot save device"))
 }
 
-async fn connect(
+async fn prepare(
     kernel: &Kernel,
     credentials: &mut Credentials,
     root: &Path,
     fresh: bool,
-) -> Result<oneshot::Receiver<device::SessionSignal>, KernelError> {
-    if fresh || credentials.device_id.is_none() || !ready(kernel).await.unwrap_or(false) {
-        enroll(kernel, credentials, root).await?;
-    }
-    let id = credentials
-        .device_id
-        .as_deref()
-        .ok_or_else(|| KernelError::plugin("missing_device", "No device ID"))?;
-    let (observer, signals) = device::Observer::channel(&credentials.origin, id);
+    client: &UiClientContext,
+) -> Result<Prepared, StartError> {
+    let setup = fresh || needs_setup(kernel, credentials, root).await?;
+    let (observer, signals) = device::Observer::channel(
+        &credentials.origin,
+        credentials.device_id.as_deref().unwrap_or_default(),
+    );
+    let sender = observer.tx.clone();
     kernel
         .register_plugin(Arc::new(observer), Payload::empty())
         .await?;
-    Ok(signals)
+    let transport = UiTransport::InProcess {
+        kernel: kernel.clone(),
+    };
+    let snapshot = transport
+        .get_ui_snapshot_with_context(client)
+        .await
+        .map_err(|_| "Could not open the saved view.")?;
+    if snapshot.root.is_none() {
+        return Err("No saved view available.".into());
+    }
+    Ok(Prepared {
+        snapshot,
+        transport,
+        signals,
+        setup: setup.then_some(sender),
+    })
+}
+
+struct Prepared {
+    snapshot: UiSnapshot,
+    transport: UiTransport,
+    signals: mpsc::UnboundedReceiver<device::SessionSignal>,
+    setup: Option<mpsc::UnboundedSender<device::SessionSignal>>,
+}
+
+fn schedule_setup(
+    kernel: Kernel,
+    gate: Arc<BootGate>,
+    root: PathBuf,
+    mut credentials: Credentials,
+    sender: mpsc::UnboundedSender<device::SessionSignal>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        gate.wait().await;
+        if let Err(error) = enroll(&kernel, &mut credentials, &root).await {
+            let signal = match StartError::from(error) {
+                StartError::Revoked => device::SessionSignal::Unauthorized,
+                _ => device::SessionSignal::SetupFailed,
+            };
+            let _ = sender.send(signal);
+        }
+    })
+}
+
+fn prepare_storage(
+    root: &Path,
+    credentials: &Credentials,
+    fresh: bool,
+) -> Result<(PathBuf, PathBuf, PathBuf), StartError> {
+    if fresh {
+        device::forget(root).map_err(|_| "Could not reset private storage.")?;
+        device::save(root, credentials)
+            .map_err(|_| "Could not save login. Revoke this device on desktop and pair again.")?;
+    }
+    let profile = root.join("nacho");
+    let files = profile.join("files");
+    std::fs::create_dir_all(&files).map_err(|_| "Could not prepare private storage.")?;
+    Ok((
+        profile.join("nacho.sqlite"),
+        files,
+        profile.join("wasm-cache"),
+    ))
 }
 
 pub(super) async fn start(
@@ -106,51 +170,51 @@ pub(super) async fn start(
     mut credentials: Credentials,
     fresh: bool,
     local: Option<Arc<crate::updater::Installed>>,
-) -> Result<Mounted, String> {
-    if fresh {
-        device::forget(&root).map_err(|_| "Could not reset private storage.")?;
-        device::save(&root, &credentials)
-            .map_err(|_| "Could not save login. Revoke this device on desktop and pair again.")?;
-    }
-    let profile = root.join("nacho");
-    let db = profile.join("nacho.sqlite");
-    let files = profile.join("files");
-    let cache = profile.join("wasm-cache");
-    for path in [&files, &cache] {
-        std::fs::create_dir_all(path).map_err(|_| "Could not prepare private storage.")?;
-    }
+    client: UiClientContext,
+) -> Result<Mounted, StartError> {
+    let (db, files, cache) = prepare_storage(&root, &credentials, fresh)?;
     let app_update = local.map(|app| {
         Arc::new(super::app_update_plugin::AndroidAppUpdatePlugin::new(app))
             as Arc<dyn PluginInstance>
     });
-    let (kernel, rpc) =
-        nacho_host_local::boot_cloud_kernel_with_app_update(&db, &files, &cache, app_update)
-            .await
-            .map_err(|_| "Could not start Nacho.")?;
-    let signals = match connect(&kernel, &mut credentials, &root, fresh).await {
-        Ok(signals) => signals,
+    let gate = Arc::new(BootGate::closed());
+    let (kernel, rpc) = nacho_host_local::boot_cloud_kernel_with_options(
+        &db,
+        &files,
+        &cache,
+        app_update,
+        gate.clone(),
+    )
+    .await
+    .map_err(|_| "Could not start Nacho.")?;
+    let updates = notifications(rpc.subscribe_notifications());
+    let Prepared {
+        snapshot,
+        transport,
+        signals,
+        setup,
+    } = match prepare(&kernel, &mut credentials, &root, fresh, &client).await {
+        Ok(result) => result,
         Err(error) => {
             stop(kernel, false).await;
-            if matches!(error, KernelError::Plugin { ref code, .. } if code == "device_unauthorized")
-            {
-                device::forget(&root).map_err(|_| "Could not clear private storage.")?;
-                return Err("Device access expired or revoked. Pair this phone again.".into());
-            }
-            return Err(
-                "Could not connect to Nacho Cloud. Check your connection and restart Nacho.".into(),
-            );
+            return Err(error);
         }
     };
-    let updates = notifications(rpc.subscribe_notifications());
-    let transport = UiTransport::InProcess {
-        kernel: kernel.clone(),
-    };
     let notice = recovery_notice(&transport).await;
+    let origin = credentials.origin.clone();
+    let setup =
+        setup.map(|sender| schedule_setup(kernel.clone(), gate.clone(), root, credentials, sender));
     Ok(Mounted {
         kernel,
-        backend: HostBackend { transport, updates },
+        backend: HostBackend {
+            gate,
+            transport,
+            updates,
+        },
         signals,
-        origin: credentials.origin,
+        snapshot,
+        setup,
+        origin,
         notice,
     })
 }

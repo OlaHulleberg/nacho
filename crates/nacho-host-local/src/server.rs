@@ -193,6 +193,7 @@ pub struct FileStoreDirs {
 
 #[derive(Default)]
 pub struct HostBootOverrides {
+    pub gate: Arc<crate::BootGate>,
     pub http_plugin: Option<(Arc<LocalHttpPlugin>, Arc<dyn nacho_kernel::PluginInstance>)>,
     pub app_update_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
     pub env_plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
@@ -244,6 +245,24 @@ pub async fn boot_cloud_kernel_with_app_update(
     wasm_cache_dir: &Path,
     app_update: Option<Arc<dyn nacho_kernel::PluginInstance>>,
 ) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
+    boot_cloud_kernel_with_options(
+        db_path,
+        files_dir,
+        wasm_cache_dir,
+        app_update,
+        Arc::default(),
+    )
+    .await
+}
+
+#[cfg(feature = "mobile")]
+pub async fn boot_cloud_kernel_with_options(
+    db_path: &Path,
+    files_dir: &Path,
+    wasm_cache_dir: &Path,
+    app_update: Option<Arc<dyn nacho_kernel::PluginInstance>>,
+    gate: Arc<crate::BootGate>,
+) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
     let loader = Arc::new(WasmtimeLoader::with_cache_dir(
         tokio::runtime::Handle::current(),
         Some(wasm_cache_dir.to_owned()),
@@ -256,7 +275,7 @@ pub async fn boot_cloud_kernel_with_app_update(
         Some(db_path),
         false,
         default_host_dispatch_policy(),
-        Profile::Cloud(dirs, app_update),
+        Profile::Cloud(dirs, app_update, gate),
         loader,
     )
     .await
@@ -266,7 +285,11 @@ enum Profile {
     #[cfg(feature = "desktop")]
     Desktop(HostBootOverrides),
     #[cfg(feature = "mobile")]
-    Cloud(FileStoreDirs, Option<Arc<dyn nacho_kernel::PluginInstance>>),
+    Cloud(
+        FileStoreDirs,
+        Option<Arc<dyn nacho_kernel::PluginInstance>>,
+        Arc<crate::BootGate>,
+    ),
 }
 
 impl Profile {
@@ -275,9 +298,10 @@ impl Profile {
             #[cfg(feature = "desktop")]
             Self::Desktop(overrides) => (true, overrides),
             #[cfg(feature = "mobile")]
-            Self::Cloud(dirs, app_update) => (
+            Self::Cloud(dirs, app_update, gate) => (
                 false,
                 HostBootOverrides {
+                    gate,
                     file_store_dirs: Some(dirs),
                     app_update_plugin: app_update,
                     ..Default::default()
@@ -393,7 +417,7 @@ async fn mount_host_capabilities(
         match overrides.http_plugin {
             Some(pair) => pair,
             None => {
-                let plugin = Arc::new(LocalHttpPlugin::new());
+                let plugin = Arc::new(LocalHttpPlugin::with_gate(overrides.gate.clone()));
                 (plugin.clone(), plugin)
             }
         };
@@ -419,7 +443,7 @@ async fn mount_host_capabilities(
             .register_plugin(Arc::new(LocalBrowserAuthPlugin::new()), Payload::empty())
             .await?;
     }
-    let timers = Arc::new(LocalTimerPlugin::new(kernel.clone()));
+    let timers = Arc::new(LocalTimerPlugin::with_gate(kernel.clone(), overrides.gate));
     kernel
         .register_plugin(timers.clone(), Payload::empty())
         .await?;
@@ -441,6 +465,23 @@ async fn mount_host_capabilities(
 }
 
 async fn mount_standard_plugins(kernel: &Kernel, desktop: bool) -> Result<(), KernelError> {
+    if !desktop {
+        let (registries, extensions): (Vec<_>, Vec<_>) =
+            plugins::standard(false).into_iter().partition(|p| {
+                p.describe().provides.iter().any(|service| {
+                    matches!(
+                        service.as_str(),
+                        services::UI
+                            | services::PROVIDERS
+                            | services::RUNTIMES
+                            | services::ACCOUNTS
+                            | "service.ui.shell"
+                    )
+                })
+            });
+        kernel.register_plugins(registries).await?;
+        return kernel.register_plugins(extensions).await;
+    }
     for plugin in plugins::standard(desktop) {
         kernel.register_plugin(plugin, Payload::empty()).await?;
     }

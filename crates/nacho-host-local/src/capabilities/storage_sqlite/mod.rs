@@ -139,7 +139,7 @@ impl SqliteStoragePlugin {
                 );",
             )
             .map_err(storage_err)?;
-        let cache = MemoryCache::from_connection(&connection).map_err(storage_err)?;
+        let cache = MemoryCache::default();
         Ok(Self {
             context: Default::default(),
             fresh_install,
@@ -165,6 +165,32 @@ impl SqliteStoragePlugin {
                 service: format!("{}:{namespace}", services::STORAGE),
                 caller: caller.clone(),
             });
+        }
+        self.index_namespace(namespace)
+    }
+
+    fn index_namespace(&self, namespace: &str) -> Result<(), KernelError> {
+        if self
+            .cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .indexed
+            .contains(namespace)
+        {
+            return Ok(());
+        }
+        let connection = self.connection()?;
+        let mut stmt = connection
+            .prepare_cached("SELECT key FROM kv WHERE namespace = ?1")
+            .map_err(storage_err)?;
+        let keys = stmt
+            .query_map([namespace], |row| row.get::<_, String>(0))
+            .map_err(storage_err)?
+            .collect::<Result<std::collections::HashSet<_>, _>>()
+            .map_err(storage_err)?;
+        let mut cache = self.cache.write().unwrap_or_else(|e| e.into_inner());
+        if cache.indexed.insert(namespace.to_owned()) && !keys.is_empty() {
+            cache.cold.insert(namespace.to_owned(), keys);
         }
         Ok(())
     }

@@ -23,6 +23,9 @@ struct TestBackend {
     keyboard: AtomicBool,
     contexts: Mutex<Vec<UiClientContext>>,
     snapshots: AtomicUsize,
+    frames: AtomicUsize,
+    since: Mutex<Option<u64>>,
+    seed: Option<UiSnapshot>,
     fail_first: usize,
     updates: AtomicUsize,
     fail_updates: usize,
@@ -42,6 +45,9 @@ impl Drop for StalledRead<'_> {
 }
 
 impl UiBackend for TestBackend {
+    fn first_frame_rendered(&self) {
+        self.frames.fetch_add(1, SeqCst);
+    }
     fn get_ui_snapshot(&self, client: UiClientContext) -> UiFuture<'_, UiSnapshot> {
         self.contexts.lock().unwrap().push(client);
         Box::pin(async {
@@ -71,6 +77,7 @@ impl UiBackend for TestBackend {
     ) -> UiFuture<'_, UiUpdateRes> {
         self.contexts.lock().unwrap().push(client);
         Box::pin(async move {
+            *self.since.lock().unwrap() = since;
             if self.updates.fetch_add(1, SeqCst) < self.fail_updates {
                 return Err("offline".into());
             }
@@ -158,7 +165,12 @@ fn start(
     });
     let mut app = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let view = cx.new(|cx| NachoApp::with_backend(runtime, backend.clone(), window, cx));
+        let view = cx.new(|cx| match backend.seed.clone() {
+            Some(snapshot) => {
+                NachoApp::with_backend_and_snapshot(runtime, backend.clone(), snapshot, window, cx)
+            }
+            None => NachoApp::with_backend(runtime, backend.clone(), window, cx),
+        });
         app = Some(view.clone());
         Root::new(view, window, cx)
     });
@@ -247,7 +259,7 @@ fn scoped_editor_imports_only_selected_images_and_releases_picker_paths(cx: &mut
 }
 
 #[gpui::test]
-fn polling_pauses_and_restarts_from_snapshot_without_replaying_actions(cx: &mut TestAppContext) {
+fn polling_pauses_and_resumes_incrementally_without_replaying_actions(cx: &mut TestAppContext) {
     let (view, backend, cx) = mount(cx);
     cx.simulate_visibility_change(WindowVisibility::Hidden);
     cx.run_until_parked();
@@ -260,7 +272,8 @@ fn polling_pauses_and_restarts_from_snapshot_without_replaying_actions(cx: &mut 
     cx.background_executor
         .advance_clock(Duration::from_millis(100));
     settle(cx, |cx| {
-        backend.snapshots.load(SeqCst) == 2
+        backend.updates.load(SeqCst) == 1
+            && backend.snapshots.load(SeqCst) == 1
             && cx.update(|_, cx| view.read(cx).refresh.synced_version.load(SeqCst) == 1)
     });
     cx.update(|_, cx| {
@@ -302,7 +315,8 @@ fn native_activity_resumes_after_picker_without_window_callbacks(cx: &mut TestAp
         editor.update(cx, |field, cx| field.set_value("draft", window, cx));
         editor
     });
-    for (expected, select) in [(2, true), (3, false)] {
+    for select in [true, false] {
+        let previous = backend.updates.load(SeqCst);
         cx.update(|window, cx| {
             view.update(cx, |app, cx| {
                 app.prompt_attach_images(app.drafts.active["editor"].clone(), window, cx);
@@ -313,8 +327,8 @@ fn native_activity_resumes_after_picker_without_window_callbacks(cx: &mut TestAp
         cx.background_executor
             .advance_clock(Duration::from_secs(10));
         cx.run_until_parked();
-        assert_eq!(backend.updates.load(SeqCst), 0);
-        assert_eq!(backend.snapshots.load(SeqCst), expected - 1);
+        assert_eq!(backend.updates.load(SeqCst), previous);
+        assert_eq!(backend.snapshots.load(SeqCst), 1);
         cx.simulate_path_prompt_response(|_| {
             select.then(|| {
                 vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/nacho-logo.png")]
@@ -326,7 +340,7 @@ fn native_activity_resumes_after_picker_without_window_callbacks(cx: &mut TestAp
         cx.background_executor
             .advance_clock(Duration::from_millis(100));
         settle(cx, |cx| {
-            backend.snapshots.load(SeqCst) == expected
+            backend.updates.load(SeqCst) > previous
                 && cx.update(|_, cx| view.read(cx).refresh.synced_version.load(SeqCst) == 1)
         });
         cx.update(|window, cx| {
@@ -345,7 +359,8 @@ fn native_activity_resumes_after_picker_without_window_callbacks(cx: &mut TestAp
     cx.background_executor
         .advance_clock(Duration::from_millis(100));
     settle(cx, |_| backend.updates.load(SeqCst) > 0);
-    assert_eq!(backend.snapshots.load(SeqCst), 3);
+    assert_eq!(backend.snapshots.load(SeqCst), 1);
+    assert_eq!(*backend.since.lock().unwrap(), Some(1));
     assert_eq!(backend.actions.load(SeqCst), 0);
 }
 

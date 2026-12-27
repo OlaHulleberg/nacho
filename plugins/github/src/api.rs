@@ -17,17 +17,34 @@ use crate::tools;
 use crate::ui;
 use crate::write;
 
+pub(crate) const SYNC_ACCOUNT: &str = "github.sync_account";
+
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     ui::register(host).await;
     if host.cloud() {
         write::migrate_cloud(host).await?;
     }
-    let _ = client::sync_account(host).await;
+    let _: Result<Value, _> = call_json(
+        host,
+        services::TIMER,
+        "schedule",
+        &nacho_contracts::timer::ScheduleTimerReq {
+            timer_id: Some(SYNC_ACCOUNT.into()),
+            topic: SYNC_ACCOUNT.into(),
+            delay_ms: 100,
+            owner_plugin_id: crate::manifest::ID.into(),
+            payload: json!({}),
+        },
+    )
+    .await;
     write::recover_interrupted(host).await;
     Ok(())
 }
 
 pub(crate) async fn on_event<H: Host>(host: &H, topic: &str, data: Value) -> Result<(), HostError> {
+    if topic == SYNC_ACCOUNT {
+        let _ = client::sync_account(host).await;
+    }
     if topic == nacho_contracts::topics::AGENT_CANCEL_REQUESTED
         && let Ok(request) = decode::<CancelTurnReq>(data)
     {

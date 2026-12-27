@@ -40,7 +40,8 @@ const CANCEL_NS: &str = "loop_cancel";
 const MAX_EXEC_STREAM_BYTES: usize = 16_384;
 
 pub struct LocalHttpPlugin {
-    client: Result<reqwest::Client, String>,
+    gate: Arc<crate::BootGate>,
+    client: Arc<std::sync::OnceLock<Result<reqwest::Client, String>>>,
     ctx: Mutex<Option<Context>>,
     watches: watch::Watches,
     active_turn_streams: Arc<Mutex<HashMap<String, usize>>>,
@@ -48,6 +49,9 @@ pub struct LocalHttpPlugin {
 
 impl LocalHttpPlugin {
     pub fn new() -> Self {
+        Self::with_gate(Arc::default())
+    }
+    fn build_client() -> Result<reqwest::Client, String> {
         let client = tls::http().and_then(|builder| {
             builder
                 .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
@@ -64,8 +68,12 @@ impl LocalHttpPlugin {
                 .build()
                 .map_err(|err| err.to_string())
         });
+        client
+    }
+    pub(crate) fn with_gate(gate: Arc<crate::BootGate>) -> Self {
         Self {
-            client,
+            gate,
+            client: Arc::default(),
             ctx: Mutex::new(None),
             watches: watch::Watches::default(),
             active_turn_streams: Arc::default(),
@@ -74,6 +82,7 @@ impl LocalHttpPlugin {
 
     fn client(&self) -> Result<&reqwest::Client, KernelError> {
         self.client
+            .get_or_init(Self::build_client)
             .as_ref()
             .map_err(|err| KernelError::plugin("http", err.clone()))
     }
@@ -284,7 +293,6 @@ impl PluginInstance for LocalHttpPlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            self.client()?;
             ctx.provide_service(services::HTTP)?;
             ctx.subscribe(topics::PLUGIN_DEACTIVATED)?;
             *self
@@ -1283,6 +1291,32 @@ fn http_err(error: reqwest::Error) -> KernelError {
 
 fn header_err(error: impl std::fmt::Display) -> KernelError {
     KernelError::plugin("http", error.to_string())
+}
+
+#[tokio::test]
+async fn gated_watch_defers_http_client_until_open() -> Result<(), KernelError> {
+    let gate = Arc::new(crate::BootGate::closed());
+    let http = Arc::new(LocalHttpPlugin::with_gate(gate.clone()));
+    let kernel = nacho_kernel::Kernel::new();
+    kernel
+        .register_plugin(http.clone(), Payload::empty())
+        .await?;
+    assert!(http.client.get().is_none());
+    http.watch(
+        &Caller::Plugin("test".into()),
+        Payload::json(&json!({"key":"account","transport":"websocket","url":"ws://127.0.0.1:0"}))?,
+    )?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(http.client.get().is_none());
+    gate.open();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while http.client.get().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|e| KernelError::plugin("http", e.to_string()))?;
+    kernel.unload(PLUGIN_ID).await
 }
 
 #[cfg(test)]

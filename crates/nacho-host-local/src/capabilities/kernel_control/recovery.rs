@@ -3,11 +3,12 @@ use super::*;
 impl KernelControlPlugin {
     pub(crate) async fn apply_persisted_wasm(&self) {
         let records = load_persisted_records(&self.kernel, self.storage.as_deref()).await;
-        let meta = sync_persisted_meta_on_boot(&self.kernel, &records).await;
-        set_persisted_cache(&self.persisted_cache, meta);
         if records.is_empty() {
+            set_persisted_cache(&self.persisted_cache, BTreeMap::new());
             return;
         }
+        let meta = sync_persisted_meta_on_boot(&self.kernel, &records).await;
+        set_persisted_cache(&self.persisted_cache, meta);
         let mut tasks: JoinSet<CompileOutcome> = JoinSet::new();
         let permits = Arc::new(Semaphore::new(wasm_parallelism()));
         let mut saved = BTreeMap::new();

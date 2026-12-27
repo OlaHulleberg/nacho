@@ -27,6 +27,7 @@ impl From<String> for RefreshError {
 }
 
 pub trait UiBackend: Send + Sync + 'static {
+    fn first_frame_rendered(&self) {}
     fn get_ui_snapshot(&self, client: UiClientContext) -> UiFuture<'_, UiSnapshot>;
     fn get_ui_update(
         &self,

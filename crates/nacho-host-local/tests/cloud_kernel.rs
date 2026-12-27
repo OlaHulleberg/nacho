@@ -76,3 +76,67 @@ fn assert_mobile_services(status: nacho_kernel::KernelStatus) {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_mobile_profile_renders_before_account_watch_connects()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nacho_contracts::ui::{UiClientContext, UiFormFactor, UiInput, UiViewport};
+    use nacho_host_local::{BootGate, boot_cloud_kernel_with_options, client::UiTransport};
+    use std::{sync::Arc, time::Duration};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let dir = std::env::temp_dir().join(format!("paired-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let db = dir.join("host.sqlite");
+    drop(nacho_host_local::SqliteStoragePlugin::open(&db)?);
+    let token = format!("ndev_{}", "a".repeat(64));
+    let config = json!({"account":"local","worker_url":url,"deployment_id":"test","device_id":"dev_phone","api_token":token});
+    rusqlite::Connection::open(&db)?.execute(
+        "INSERT INTO kv VALUES('runtime_cf','config',?1)",
+        [config.to_string()],
+    )?;
+    let gate = Arc::new(BootGate::closed());
+    let (kernel, _rpc) = boot_cloud_kernel_with_options(
+        &db,
+        &dir.join("files"),
+        &dir.join("cache"),
+        None,
+        gate.clone(),
+    )
+    .await?;
+    assert_mobile_services(kernel.status());
+    let identity: serde_json::Value = kernel
+        .call_service(
+            "service.runtime.cloudflare",
+            "device_identity",
+            Payload::json(&json!({"api_token":token}))?,
+        )
+        .await?
+        .parse_json()?;
+    assert_eq!(identity["device_id"], "dev_phone");
+    assert_eq!(identity["enrolled"], true);
+    let transport = UiTransport::InProcess {
+        kernel: kernel.clone(),
+    };
+    let client = UiClientContext {
+        os: "android".into(),
+        form_factor: UiFormFactor::Mobile,
+        input: UiInput::Touch,
+        viewport: UiViewport::Compact,
+    };
+    let snapshot = transport.get_ui_snapshot_with_context(&client).await?;
+    assert!(snapshot.root.is_some());
+    assert!(!serde_json::to_string(&snapshot)?.contains("nacho.ui-onboarding.startup"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), listener.accept())
+            .await
+            .is_err()
+    );
+    gate.open();
+    let _ = tokio::time::timeout(Duration::from_secs(3), listener.accept()).await??;
+    for plugin in kernel.status().plugins {
+        let _ = kernel.unload(&plugin.id).await;
+    }
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

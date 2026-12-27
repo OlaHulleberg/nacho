@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.58"
+version = "0.1.59"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -2922,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.80"
+version = "0.1.81"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3091,7 +3091,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-onboarding"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

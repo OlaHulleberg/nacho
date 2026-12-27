@@ -604,3 +604,33 @@ fn only_matching_enrolled_401_revokes() {
         )]
     );
 }
+
+#[test]
+fn identity_is_local_host_only_and_never_returns_a_token() {
+    let host = with_config();
+    let input = json!({"api_token":config().api_token});
+    let identity = dispatch(&host, "device_identity", input.clone()).unwrap();
+    assert_eq!(identity["device_id"], "dev_test");
+    assert_eq!(identity["enrolled"], true);
+    assert_eq!(identity["worker_url"], worker_url());
+    assert!(!identity.to_string().contains("ndev_"));
+    assert_eq!(
+        dispatch(&host, "device_identity", json!({"api_token":"wrong"}))
+            .unwrap_err()
+            .code,
+        "identity_mismatch"
+    );
+    assert_eq!(
+        block_on(api::dispatch(
+            &host,
+            SERVICE,
+            "device_identity",
+            input,
+            api::caller(false, LOCAL)
+        ))
+        .unwrap_err()
+        .code,
+        "forbidden_caller"
+    );
+    assert!(host.http_requests().is_empty());
+}

@@ -161,7 +161,7 @@ pub(crate) async fn reconcile_on_update<H: Host>(
         }
         return Ok(());
     }
-    let _ = ensure_synced_for_discovery(host, runtime).await;
+    schedule_refresh(host, runtime, &key).await;
     Ok(())
 }
 

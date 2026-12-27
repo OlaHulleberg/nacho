@@ -8,12 +8,17 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, UI_SERVICE, VERSION};
 
 pub struct UiOnboardingNativePlugin {
+    startup: bool,
     ctx: Mutex<Option<Context>>,
 }
 
 impl UiOnboardingNativePlugin {
     pub fn new() -> Self {
+        Self::with_startup(true)
+    }
+    pub fn with_startup(startup: bool) -> Self {
         Self {
+            startup,
             ctx: Mutex::new(None),
         }
     }
@@ -90,7 +95,11 @@ impl PluginInstance for UiOnboardingNativePlugin {
             let _ = ctx.provide_service(UI_SERVICE)?;
             let host = ContextHost { ctx: ctx.clone() };
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
-            api::mount(&host).await.map_err(kernel_error)?;
+            if self.startup {
+                api::mount(&host).await.map_err(kernel_error)?;
+            } else {
+                api::unmount(&host).await.map_err(kernel_error)?;
+            }
             Ok(())
         })
     }

@@ -1,12 +1,12 @@
+use nacho_kernel::KernelError;
 use nacho_mobile_client::Credentials;
 use std::{
     fs,
     io::{self, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    sync::Mutex,
 };
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 
 pub const UNAUTHORIZED: &str = "runtime_cloudflare.device_unauthorized";
 pub const SIGNED_OUT: &str = "runtime_cloudflare.signed_out";
@@ -15,29 +15,32 @@ pub const SIGNED_OUT: &str = "runtime_cloudflare.signed_out";
 pub enum SessionSignal {
     Unauthorized,
     SignedOut,
+    SetupFailed,
 }
 
 pub struct Observer {
     origin: String,
     id: String,
-    tx: Mutex<Option<oneshot::Sender<SessionSignal>>>,
+    pub tx: mpsc::UnboundedSender<SessionSignal>,
 }
 
 impl Observer {
-    pub fn channel(origin: &str, id: &str) -> (Self, oneshot::Receiver<SessionSignal>) {
-        let (tx, rx) = oneshot::channel();
+    pub fn channel(origin: &str, id: &str) -> (Self, mpsc::UnboundedReceiver<SessionSignal>) {
+        let (tx, rx) = mpsc::unbounded_channel();
         (
             Self {
                 origin: origin.into(),
                 id: id.into(),
-                tx: Mutex::new(Some(tx)),
+                tx,
             },
             rx,
         )
     }
 
     pub fn report(&self, topic: &str, data: &serde_json::Value) {
-        if data["worker_url"] != self.origin || data["device_id"] != self.id {
+        if data["worker_url"] != self.origin
+            || (!self.id.is_empty() && data["device_id"] != self.id)
+        {
             return;
         }
         let signal = match topic {
@@ -45,10 +48,61 @@ impl Observer {
             SIGNED_OUT => SessionSignal::SignedOut,
             _ => return,
         };
-        if let Some(tx) = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = tx.send(signal);
+        let _ = self.tx.send(signal);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartError {
+    Revoked,
+    Retryable(String),
+    Fatal(String),
+}
+
+impl From<KernelError> for StartError {
+    fn from(error: KernelError) -> Self {
+        match error {
+            KernelError::Plugin { code, .. } if code == "device_unauthorized" => Self::Revoked,
+            KernelError::Plugin { code, .. } if code == "identity_mismatch" => {
+                Self::Fatal("Saved account does not match this login.".into())
+            }
+            _ => Self::Retryable("Could not open this phone’s saved account.".into()),
         }
     }
+}
+
+impl From<&str> for StartError {
+    fn from(message: &str) -> Self {
+        Self::Retryable(message.into())
+    }
+}
+
+pub fn needs_setup(
+    root: &Path,
+    credentials: &mut Credentials,
+    identity: &serde_json::Value,
+) -> Result<bool, StartError> {
+    if identity["enrolled"] == false {
+        return Ok(true);
+    }
+    let id = identity["device_id"]
+        .as_str()
+        .ok_or("Could not read device identity.")?;
+    if identity["worker_url"] != credentials.origin
+        || credentials
+            .device_id
+            .as_deref()
+            .is_some_and(|old| old != id)
+    {
+        return Err(StartError::Fatal(
+            "Saved account does not match this login.".into(),
+        ));
+    }
+    if credentials.device_id.is_none() {
+        credentials.device_id = Some(id.to_owned());
+        save(root, credentials).map_err(|_| "Could not save device identity.")?;
+    }
+    Ok(false)
 }
 
 const FILE: &str = "device.json";
@@ -111,7 +165,7 @@ mod tests {
 
     #[test]
     fn rejection_is_typed_and_scoped_to_one_mount() {
-        use oneshot::error::TryRecvError;
+        use mpsc::error::TryRecvError;
         use serde_json::json;
         let data = json!({"worker_url":"https://a.example","device_id":"dev_1"});
         let open = || Observer::channel("https://a.example", "dev_1");
@@ -132,10 +186,63 @@ mod tests {
         current.report(UNAUTHORIZED, &data);
         current.report(SIGNED_OUT, &data);
         assert_eq!(listener.try_recv(), Ok(SessionSignal::Unauthorized));
-        assert_eq!(listener.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(listener.try_recv(), Ok(SessionSignal::SignedOut));
         let (current, mut listener) = open();
         current.report(SIGNED_OUT, &data);
         assert_eq!(listener.try_recv(), Ok(SessionSignal::SignedOut));
+    }
+
+    #[test]
+    fn only_typed_rejection_revokes_and_setup_errors_preserve_login() {
+        for code in [
+            "permission",
+            "403",
+            "http",
+            "timeout",
+            "network",
+            "storage",
+            "500",
+        ] {
+            assert!(matches!(
+                StartError::from(KernelError::plugin(code, "401")),
+                StartError::Retryable(_)
+            ));
+        }
+        assert_eq!(
+            StartError::from(KernelError::plugin("device_unauthorized", "rejected")),
+            StartError::Revoked
+        );
+        let (observer, mut rx) = Observer::channel("https://a.example", "dev_test");
+        observer.tx.send(SessionSignal::SetupFailed).unwrap();
+        assert_eq!(rx.try_recv(), Ok(SessionSignal::SetupFailed));
+    }
+
+    #[test]
+    fn enrolled_legacy_login_migrates_without_network() {
+        let root = std::env::temp_dir().join(format!("nacho-legacy-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let mut login = Credentials {
+            origin: "https://a.example".into(),
+            token: "ndev_saved".into(),
+            device_id: None,
+        };
+        save(&root, &login).unwrap();
+        let identity =
+            serde_json::json!({"enrolled":true,"device_id":"dev_test","worker_url":login.origin});
+        assert!(!needs_setup(&root, &mut login, &identity).unwrap());
+        assert_eq!(
+            load(&root).unwrap().unwrap().device_id.as_deref(),
+            Some("dev_test")
+        );
+        assert!(!needs_setup(&root, &mut login, &identity).unwrap());
+        assert!(needs_setup(&root, &mut login, &serde_json::json!({"enrolled":false})).unwrap());
+        login.origin = "https://other.example".into();
+        assert!(matches!(
+            needs_setup(&root, &mut login, &identity),
+            Err(StartError::Fatal(_))
+        ));
+        assert_eq!(load(&root).unwrap().unwrap().token, "ndev_saved");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

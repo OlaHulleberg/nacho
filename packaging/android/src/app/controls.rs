@@ -71,11 +71,17 @@ impl Bootstrap {
         if event.keystroke.key != "escape"
             || window.default_prevented()
             || !self.focus.is_rendered(window)
-            || (matches!(self.pairing, Pairing::Welcome) && self.session.is_none())
+            || matches!(
+                self.launch,
+                Launch::Booting { .. }
+                    | Launch::Failed { .. }
+                    | Launch::Revoked
+                    | Launch::Unpaired(Pairing::Welcome)
+            )
         {
             return;
         }
-        if let Some(session) = &self.session
+        if let Launch::Ready(session) = &self.launch
             && !self.confirm_logout
         {
             session.view.update(cx, |view, cx| {
@@ -105,14 +111,16 @@ impl Render for Bootstrap {
             .pb(insets.bottom)
             .pl(insets.left)
             .pr(insets.right);
-        if let Some(bar) = self.update_bar(cx) {
+        if matches!(self.launch, Launch::Unpaired(_))
+            && let Some(bar) = self.update_bar(cx)
+        {
             root = root.gap_0().child(bar);
         }
-        let content = match &self.session {
-            Some(session) if self.confirm_logout => {
+        let content = match &self.launch {
+            Launch::Ready(session) if self.confirm_logout => {
                 self.sign_out(&session.origin, cx).into_any_element()
             }
-            Some(session) => {
+            Launch::Ready(session) => {
                 session
                     .view
                     .update(cx, |view, cx| view.set_viewport_insets(insets, cx));
@@ -124,28 +132,84 @@ impl Render for Bootstrap {
                         .child(session.view.clone()),
                 );
             }
-            None => self.welcome(window, cx).into_any_element(),
+            Launch::Unpaired(pairing) => self.welcome(pairing, window, cx).into_any_element(),
+            Launch::Revoked => col()
+                .child(note(
+                    "Device access expired or revoked. Pair this phone again.",
+                ))
+                .child(self.welcome(&Pairing::Welcome, window, cx))
+                .into_any_element(),
+            Launch::Booting { setup } => return root.child(boot_screen(*setup)),
+            Launch::Failed {
+                error,
+                retryable,
+                can_reset,
+            } => {
+                return root.child(Self::failure_screen(
+                    error.clone(),
+                    *retryable,
+                    *can_reset,
+                    cx,
+                ));
+            }
         };
-        root.child(
-            col()
-                .flex_1()
-                .min_h_0()
-                .p_3()
-                .child(content)
-                .when_some(self.busy, |view, busy| {
-                    view.child(note(busy).flex_shrink_0())
-                })
-                .when_some(self.error.clone(), |view, error| {
-                    view.child(
-                        note(error)
-                            .text_color(rgb(0xffab9f))
-                            .id("dismiss")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.error = None;
-                                cx.notify();
-                            })),
-                    )
-                }),
-        )
+        root.child(self.pairing_content(content, cx))
     }
+}
+
+impl Bootstrap {
+    fn failure_screen(
+        error: String,
+        retryable: bool,
+        can_reset: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        col()
+            .p_4()
+            .justify_center()
+            .flex_1()
+            .child(note(error))
+            .when(retryable, |v| {
+                v.child(button("Retry", true, cx, Self::retry))
+            })
+            .when(can_reset, |v| {
+                v.child(button("Sign out / Reset", false, cx, |this, _, _| {
+                    this.reset(false)
+                }))
+            })
+    }
+    fn pairing_content(&self, content: AnyElement, cx: &mut Context<Self>) -> Div {
+        col()
+            .flex_1()
+            .min_h_0()
+            .p_3()
+            .child(content)
+            .when_some(self.pairing_busy, |view, busy| {
+                view.child(note(busy).flex_shrink_0())
+            })
+            .when_some(self.pairing_error.clone(), |view, error| {
+                view.child(
+                    note(error)
+                        .text_color(rgb(0xffab9f))
+                        .id("dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pairing_error = None;
+                            cx.notify();
+                        })),
+                )
+            })
+    }
+}
+
+fn boot_screen(setup: bool) -> Div {
+    col()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .child(img(nacho_gpui::BRAND_LOGO.clone()).size(px(76.)))
+        .child(note(if setup {
+            "Setting up this phone…"
+        } else {
+            "Opening Nacho…"
+        }))
 }

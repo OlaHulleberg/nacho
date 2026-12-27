@@ -38,7 +38,7 @@ mod desktop;
 #[path = "voice/disabled.rs"]
 mod voice;
 
-pub use app::NachoApp;
+pub use app::{BRAND_LOGO, NachoApp, ui_viewport_for_window};
 pub use assets::NachoAssets;
 pub use backend::{RefreshError, UiBackend, UiFuture};
 #[cfg(feature = "desktop")]

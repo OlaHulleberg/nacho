@@ -42,7 +42,22 @@ pub fn open(cx: &mut App, storage: Option<PathBuf>) {
     cx.activate(true);
 }
 
+enum Launch {
+    Unpaired(Pairing),
+    Booting {
+        setup: bool,
+    },
+    Ready(Session),
+    Failed {
+        error: String,
+        retryable: bool,
+        can_reset: bool,
+    },
+    Revoked,
+}
+
 struct Session {
+    setup: Option<tokio::task::JoinHandle<()>>,
     view: Entity<NachoApp>,
     _signals: Task<()>,
     kernel: nacho_kernel::Kernel,
@@ -53,13 +68,12 @@ struct Bootstrap {
     updates: updates::Updates,
     runtime: Arc<Runtime>,
     storage: Option<PathBuf>,
-    pairing: Pairing,
-    session: Option<Session>,
+    launch: Launch,
     confirm_logout: bool,
     focus: FocusHandle,
     _insets: Task<()>,
-    busy: Option<&'static str>,
-    error: Option<String>,
+    pairing_busy: Option<&'static str>,
+    pairing_error: Option<String>,
 }
 
 impl Bootstrap {
@@ -73,28 +87,55 @@ impl Bootstrap {
             runtime: Arc::new(runtime),
             updates: updates::Updates::new(cx),
             storage,
-            pairing: Pairing::Welcome,
-            session: None,
+            launch: Launch::Booting { setup: false },
             confirm_logout: false,
             focus: cx.focus_handle(),
             _insets: ime::observe(cx),
-            busy: None,
-            error: None,
+            pairing_busy: None,
+            pairing_error: None,
         };
         app.focus.focus(window, cx);
         let back = cx.listener(Self::system_back);
         let keys = cx.intercept_keystrokes(back);
         cx.on_release(move |_, _| drop(keys)).detach();
-        match app.storage.as_deref().map(device::load) {
-            Some(Ok(Some(credentials))) => app.mount(credentials, false, window, cx),
-            Some(Ok(None)) => {}
-            Some(Err(_)) => {
-                app.error = Some("Could not read this device’s login. Pair again.".into())
-            }
-            None => app.error = Some("Private storage unavailable. Restart Nacho to pair.".into()),
-        }
-        app.check_updates(cx);
+        app.retry(window, cx);
         app
+    }
+
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.storage.as_deref().map(device::load) {
+            Some(Ok(Some(credentials))) => self.mount(credentials, false, window, cx),
+            Some(Ok(None)) => {
+                self.launch = Launch::Unpaired(Pairing::Welcome);
+                self.check_updates(cx);
+            }
+            Some(Err(_)) => self.fail("Could not read this device’s login.".into(), true),
+            None => self.fail("Private storage unavailable. Restart Nacho.".into(), true),
+        }
+    }
+
+    fn fail(&mut self, error: String, retryable: bool) {
+        self.launch = Launch::Failed {
+            error,
+            retryable,
+            can_reset: self.storage.is_some(),
+        };
+    }
+
+    fn reset(&mut self, revoked: bool) {
+        if self
+            .storage
+            .as_deref()
+            .is_some_and(|root| device::forget(root).is_ok())
+        {
+            self.launch = if revoked {
+                Launch::Revoked
+            } else {
+                Launch::Unpaired(Pairing::Welcome)
+            };
+        } else {
+            self.fail("Could not clear private storage.".into(), false);
+        }
     }
 
     fn mount(
@@ -107,21 +148,23 @@ impl Bootstrap {
         let Some(root) = self.storage.clone() else {
             return;
         };
-        self.busy = Some("Opening Nacho…");
+        self.launch = Launch::Booting { setup: fresh };
         let job = self.runtime.spawn(host::start(
             root,
             credentials,
             fresh,
             self.updates.local.clone(),
+            crate::platform::client_context(nacho_gpui::ui_viewport_for_window(window)),
         ));
         cx.spawn_in(window, async move |view, cx| {
             let result = job.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = None;
                 match result {
                     Ok(Ok(mounted)) => this.show_session(mounted, window, cx),
-                    Ok(Err(error)) => this.error = Some(error),
-                    Err(_) => this.error = Some("Startup interrupted. Restart Nacho.".into()),
+                    Ok(Err(host::StartError::Revoked)) => this.reset(true),
+                    Ok(Err(host::StartError::Retryable(error))) => this.fail(error, true),
+                    Ok(Err(host::StartError::Fatal(error))) => this.fail(error, false),
+                    Err(_) => this.fail("Startup interrupted.".into(), true),
                 }
                 cx.notify();
             });
@@ -141,16 +184,25 @@ impl Bootstrap {
             signals,
             origin,
             notice,
+            snapshot,
+            setup,
         } = mounted;
         let sign_out = cx.listener(Self::request_logout);
         let view = cx.new(|cx| {
-            NachoApp::with_backend(self.runtime.clone(), Arc::new(backend), window, cx)
-                .with_session_action("Sign out of Nacho…", "log-out", sign_out)
+            NachoApp::with_backend_and_snapshot(
+                self.runtime.clone(),
+                Arc::new(backend),
+                snapshot,
+                window,
+                cx,
+            )
+            .with_session_action("Sign out of Nacho…", "log-out", sign_out)
         });
         if let Some(notice) = notice {
             view.update(cx, |app, cx| app.push_toast(notice, true, cx));
         }
-        self.session = Some(Session {
+        self.launch = Launch::Ready(Session {
+            setup,
             kernel,
             _signals: Self::observe_session(view.entity_id(), signals, window, cx),
             view,
@@ -160,25 +212,17 @@ impl Bootstrap {
 
     fn observe_session(
         id: EntityId,
-        signals: tokio::sync::oneshot::Receiver<device::SessionSignal>,
+        mut signals: tokio::sync::mpsc::UnboundedReceiver<device::SessionSignal>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn_in(window, async move |view, cx| {
-            let Ok(signal) = signals.await else {
+            let Some(signal) = signals.recv().await else {
                 return;
             };
             let _ = view.update_in(cx, |this, window, cx| {
-                if this
-                    .session
-                    .as_ref()
-                    .is_some_and(|s| s.view.entity_id() == id)
-                {
-                    let revoked = signal == device::SessionSignal::Unauthorized;
-                    let message = revoked
-                        .then_some("Device access expired or revoked. Pair this phone again.");
-                    this.logout_local(revoked, message, window, cx);
-                    cx.notify();
+                if matches!(&this.launch,Launch::Ready(s) if s.view.entity_id()==id) {
+                    this.logout_local(Some(signal), window, cx);
                 }
             });
         })
@@ -192,38 +236,55 @@ impl Bootstrap {
     }
 
     fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.logout_local(true, None, window, cx);
+        self.logout_local(None, window, cx);
     }
 
     fn logout_local(
         &mut self,
-        sign_out: bool,
-        message: Option<&'static str>,
+        signal: Option<device::SessionSignal>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.session.take() else {
+        if !matches!(self.launch, Launch::Ready(_)) {
+            return;
+        }
+        let Launch::Ready(session) =
+            std::mem::replace(&mut self.launch, Launch::Booting { setup: false })
+        else {
             return;
         };
         self.confirm_logout = false;
-        self.error = message.map(str::to_owned);
-        self.pairing = Pairing::Welcome;
-        self.busy = Some("Signing out…");
         gpui_mobile::hide_keyboard();
         self.focus.focus(window, cx);
         let root = self.storage.clone();
-        let kernel = session.kernel;
+        let failed = signal == Some(device::SessionSignal::SetupFailed);
+        let revoked = signal == Some(device::SessionSignal::Unauthorized);
         let job = self.runtime.spawn(async move {
-            host::stop(kernel, sign_out).await;
-            root.is_some_and(|root| device::forget(&root).is_ok())
+            if let Some(task) = session.setup {
+                task.abort();
+                let _ = task.await;
+            }
+            host::stop(session.kernel, signal.is_none()).await;
+            !failed && root.is_some_and(|root| device::forget(&root).is_ok())
         });
         cx.spawn(async move |view, cx| {
             let erased = job.await.unwrap_or(false);
             let _ = view.update(cx, |this, cx| {
-                this.busy = None;
-                if !erased {
-                    this.error =
-                        Some("Could not erase login. Clear storage in Android settings.".into());
+                if failed {
+                    this.fail(
+                        "Could not set up this phone. Check your connection and retry.".into(),
+                        true,
+                    );
+                } else if !erased {
+                    this.fail(
+                        "Could not erase login. Clear storage in Android settings.".into(),
+                        false,
+                    );
+                } else if revoked {
+                    this.launch = Launch::Revoked;
+                } else {
+                    this.launch = Launch::Unpaired(Pairing::Welcome);
+                    this.check_updates(cx);
                 }
                 cx.notify();
             });
@@ -233,8 +294,10 @@ impl Bootstrap {
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.reset_pairing(window);
-        self.error = None;
+        if matches!(self.launch, Launch::Unpaired(_)) {
+            self.reset_pairing(window);
+        }
+        self.pairing_error = None;
         self.confirm_logout = false;
         self.focus.focus(window, cx);
         gpui_mobile::hide_keyboard();

@@ -142,7 +142,6 @@ impl LocalHttpPlugin {
     }
 
     pub(super) fn watch(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
-        self.client()?;
         let req: HttpWatchReq = input.parse_json()?;
         let id = watch_id(caller, &req.key)?;
         let streams = lock(&self.active_turn_streams);
@@ -183,9 +182,8 @@ impl LocalHttpPlugin {
     }
 
     fn arm(&self, active: &mut Active, id: WatchId, spec: Spec, ctx: Context) {
-        let Ok(client) = self.client.clone() else {
-            return;
-        };
+        let client = self.client.clone();
+        let gate = self.gate.clone();
         let session = spec.session().map(str::to_owned);
         let previous = session
             .as_deref()
@@ -212,7 +210,11 @@ impl LocalHttpPlugin {
                 for done in previous {
                     let _ = done.await;
                 }
-                events.run(&client, &spec.req).await
+                gate.wait().await;
+                match client.get_or_init(Self::build_client) {
+                    Ok(client) => events.run(client, &spec.req).await,
+                    Err(error) => json!({"reason":"error","error":error}),
+                }
             };
             let close = tokio::select! {
                 biased;

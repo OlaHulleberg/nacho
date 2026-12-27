@@ -8,6 +8,7 @@ const MAX_CACHED_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct MemoryCache {
+    pub(super) indexed: HashSet<String>,
     pub(super) generation: u64,
     pub(super) kv: HashMap<String, BTreeMap<String, Value>>,
     pub(super) cold: HashMap<String, HashSet<String>>,
@@ -21,20 +22,6 @@ pub(super) struct MemoryCache {
 }
 
 impl MemoryCache {
-    pub(super) fn from_connection(connection: &rusqlite::Connection) -> rusqlite::Result<Self> {
-        let mut cache = Self::default();
-        let mut stmt = connection.prepare("SELECT namespace, key FROM kv")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            cache
-                .cold
-                .entry(row.get(0)?)
-                .or_default()
-                .insert(row.get(1)?);
-        }
-        Ok(cache)
-    }
-
     pub(super) fn cold_key(&self, ns: &str, key: &str) -> bool {
         self.cold.get(ns).is_some_and(|keys| keys.contains(key))
     }
@@ -166,4 +153,18 @@ impl MemoryCache {
         let value = self.value(&key.0, &key.1);
         (value.is_some() || !self.cold_key(&key.0, &key.1)) && value == expected.as_ref()
     }
+}
+
+#[test]
+fn opening_does_not_index_unrelated_namespaces() -> Result<(), Box<dyn std::error::Error>> {
+    let db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT,PRIMARY KEY(namespace,key)); INSERT INTO kv VALUES('a','present','true'),('b','other','false');")?;
+    let storage = super::SqliteStoragePlugin::from_connection(db, false)?;
+    let read = || storage.cache.read().unwrap_or_else(|e| e.into_inner());
+    assert!(read().cold.is_empty());
+    storage.authorize_namespace(&nacho_kernel::Caller::Host, "a")?;
+    assert!(read().cold_key("a", "present"));
+    assert!(!read().cold_key("a", "missing"));
+    assert!(!read().indexed.contains("b"));
+    Ok(())
 }

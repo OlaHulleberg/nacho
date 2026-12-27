@@ -52,6 +52,7 @@ impl NachoPlugin for GithubPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(services::GITHUB)?;
+        let _ = ctx.subscribe(api::SYNC_ACCOUNT)?;
         let _ = ctx.subscribe(nacho_contracts::topics::AGENT_CANCEL_REQUESTED)?;
         let host = WasmHost { ctx };
         poll_once(api::mount(&host))?.map_err(plugin_error)?;
