@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.parse
 
 SKIP_DIRS = {".git", "target", "node_modules", "dist", "build", ".wrangler"}
@@ -100,6 +101,7 @@ def sync_changes(state):
         print(json.dumps(dict(revision=None, files={}, deleted_files=[])))
         return
     old = state["files"]
+    pending = set(state.get("pending", []))
     cache, next_cache = load_stat_cache(), {}
     seen_or_skipped = set()
     files = {}
@@ -119,7 +121,7 @@ def sync_changes(state):
                 value = cached_read(path, name, st, old, cache, next_cache)
             except OSError:
                 continue
-            if not isinstance(value, str) or value == old.get(name):
+            if not isinstance(value, str) or (value == old.get(name) and name not in pending):
                 continue
             size = len(value.encode())
             if size <= MAX_SYNC_FILE_BYTES and total + size <= MAX_TOTAL_SYNC_BYTES:
@@ -127,8 +129,8 @@ def sync_changes(state):
                 total += size
     save_stat_cache(next_cache)
     deleted = [
-        name for name, before in old.items()
-        if isinstance(before, str) and name not in seen_or_skipped
+        name for name in sorted(old.keys() | pending)
+        if (name in pending or isinstance(old.get(name), str)) and name not in seen_or_skipped
         and is_valid_sync_path(name) and not os.path.lexists(root / name)
     ]
     print(json.dumps(dict(revision=state["revision"], files=files, deleted_files=deleted)))
@@ -318,14 +320,41 @@ def ensure_git_defaults(directory):
     set_git_default(directory, f"branch.{branch}.merge", f"refs/heads/{branch}")
 
 
+def preserve(directory, path):
+    conflicts = root.with_name(".nacho-conflicts")
+    if conflicts.is_symlink():
+        raise ValueError("Unsafe conflict directory")
+    conflicts.mkdir(mode=0o700, exist_ok=True)
+    backup = Path(tempfile.mkdtemp(prefix=f"{time.time_ns()}-", dir=conflicts))
+    destination = backup / path.relative_to(directory.resolve())
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    path.replace(destination)
+
+
 def apply(directory, updates):
-    for name, text in updates.items():
+    for name, text in sorted(updates.items(), key=lambda item: item[1] is None):
         path = target(directory, name)
         if text is None:
-            path.unlink(missing_ok=True)
-        else:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(text.encode())
+            if path.is_file():
+                path.unlink(missing_ok=True)
+            continue
+        for parent in path.relative_to(directory.resolve()).parents:
+            entry = directory.resolve() / parent
+            if entry.is_file():
+                preserve(directory, entry)
+                break
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
+            staged = Path(output.name)
+            output.write(text.encode())
+        try:
+            if path.is_dir():
+                preserve(directory, path)
+            elif path.is_file():
+                staged.chmod(stat.S_IMODE(path.stat().st_mode) & 0o777)
+            staged.replace(path)
+        finally:
+            staged.unlink(missing_ok=True)
 
 
 def staged_chunks(request):
@@ -461,7 +490,7 @@ def recover_safe(recovery, state, updates):
     for name, expected_hash in preserved.items():
         existing = files.get(name)
         if not isinstance(existing, str) or digest(existing.encode()) != expected_hash:
-            raise ValueError(f"Workspace conflict: {name}")
+            raise ValueError(f"Recovery precondition changed: {name}")
     expected_bases = recovery.get("expected_base_hashes") or {}
     to_write = {}
     for name, new in updates.items():
@@ -474,17 +503,17 @@ def recover_safe(recovery, state, updates):
                 to_write[name] = None
                 files.pop(name, None)
             else:
-                raise ValueError(f"Workspace conflict: {name}")
+                raise ValueError(f"Recovery precondition changed: {name}")
             continue
         if current == new:
             files[name] = new
             continue
         if current != base:
-            raise ValueError(f"Workspace conflict: {name}")
+            raise ValueError(f"Recovery precondition changed: {name}")
         expected_base = expected_bases.get(name)
         actual_base = digest(base.encode()) if isinstance(base, str) else None
         if isinstance(base, dict) or actual_base != expected_base:
-            raise ValueError(f"Workspace conflict: {name}")
+            raise ValueError(f"Recovery precondition changed: {name}")
         to_write[name] = new
         files[name] = new
     apply(root, to_write)
@@ -534,17 +563,29 @@ def recover_fresh_copy(recovery, state, repo, updates, temp):
     return files
 
 
-def baseline_updates(request):
+def disk_value(name):
+    path = target(root, name)
+    try:
+        if not path.is_file():
+            return None
+        if path.stat().st_size > MAX_SYNC_FILE_BYTES:
+            return {"oversized": True}
+        return read(path)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None
+
+
+def baseline_updates(request, adopted):
     updates = {}
-    for name, expected in request["baseline_hashes"].items():
-        current = read(target(root, name))
-        if not isinstance(current, str) or digest(current.encode()) != expected:
-            raise ValueError(f"Workspace conflict: {name}")
+    expected = {**request["baseline_hashes"], **dict.fromkeys(request["deleted"])}
+    for name, hashed in expected.items():
+        current = disk_value(name)
+        if isinstance(current, dict):
+            adopted.append(name)
+            current = None
+        elif (digest(current.encode()) if current is not None else None) != hashed:
+            adopted.append(name)
         updates[name] = current
-    for name in request["deleted"]:
-        if read(target(root, name)) is not None:
-            raise ValueError(f"Workspace conflict: {name}")
-        updates[name] = None
     return updates
 
 
@@ -555,6 +596,8 @@ def sync(request, state, temp, revision):
     updates.update(dict.fromkeys(request.get("deleted", [])))
     recovery = request.get("recovery")
     baseline_only = request.get("baseline_only")
+    adopted = []
+    pending = set()
     if recovery is not None:
         actual = state.get("revision") if isinstance(state, dict) else None
         if actual != recovery.get("expected_vm_revision"):
@@ -581,14 +624,19 @@ def sync(request, state, temp, revision):
         if state["revision"] != request["previous"]:
             updates = verified_successor_delta(request, state)
         files = state["files"]
+        pending = set(state.get("pending", []))
         if baseline_only:
-            updates = baseline_updates(request)
+            updates = baseline_updates(request, adopted)
         else:
+            writes = {}
             for name, new in updates.items():
-                current = read(target(root, name))
+                current = disk_value(name)
                 if current != files.get(name) and current != new:
-                    raise ValueError(f"Workspace conflict: {name}")
-            apply(root, updates)
+                    adopted.append(name)
+                    updates[name] = current if isinstance(current, str) else None
+                elif current != new:
+                    writes[name] = new
+            apply(root, writes)
         if not baseline_only and request.get("rehydrate") and repo and (root / ".git").exists():
             remote = clean_remote(os.environ.get("NACHO_GIT_REMOTE_URL")) or clean_remote(
                 repo.get("remote_url")
@@ -605,7 +653,9 @@ def sync(request, state, temp, revision):
     if not baseline_only:
         ensure_git_defaults(root)
     saved = temp / "baseline.json"
-    saved.write_text(json.dumps({"revision": revision, "files": files}))
+    pending.difference_update(updates)
+    pending.update(adopted)
+    saved.write_text(json.dumps({"revision": revision, "files": files, "pending": sorted(pending)}))
     saved.replace(baseline)
     if baseline_only:
         cache = load_stat_cache()
@@ -614,6 +664,7 @@ def sync(request, state, temp, revision):
         save_stat_cache(cache)
     else:
         stat_cache.unlink(missing_ok=True)
+    print(json.dumps({"adopted": adopted}))
 
 
 def diff(name, before, after):
@@ -828,9 +879,17 @@ with root.with_name(".nacho-lock").open("a") as lock:
         inspect(saved)
     elif operation.startswith("reconcile"):
         # Removing the unique manifest under the apply lock fences a delayed submitter.
-        discard_staged(operation.removeprefix("reconcile"))
-        if saved and not root.is_dir():
-            raise ValueError("Missing workspace")
+        if operation != "reconcile":
+            discard_staged(operation.removeprefix("reconcile"))
+        if not root.is_dir():
+            saved = None
+            baseline.unlink(missing_ok=True)
+        elif not saved and any(root.iterdir()):
+            saved = {"revision": digest(os.urandom(32)), "files": {}}
+            with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+                staged = Path(tmp) / "baseline.json"
+                staged.write_text(json.dumps(saved))
+                staged.replace(baseline)
         print(json.dumps(saved["revision"] if saved else None))
     else:
         revision = operation.rsplit("x", 1)[-1]

@@ -49,12 +49,16 @@ pub(crate) async fn try_hot_session<H: Host>(
     };
     let now_ms = lease::now_epoch_ms();
     let trust_window = HOT_SESSION_TRUST_MS.min(req.policy.renew_interval_ms);
-    if existing.verified_at_ms == 0 || now_ms.saturating_sub(existing.verified_at_ms) >= trust_window
+    if existing.verified_at_ms == 0
+        || now_ms.saturating_sub(existing.verified_at_ms) >= trust_window
     {
         return Ok(None);
     }
-    let min_remaining = (req.op_ttl_secs.saturating_mul(1_000).saturating_mul(3) / 4)
-        .max(req.policy.renew_interval_ms.saturating_add(HOT_LEASE_SAFETY_MARGIN_MS));
+    let min_remaining = (req.op_ttl_secs.saturating_mul(1_000).saturating_mul(3) / 4).max(
+        req.policy
+            .renew_interval_ms
+            .saturating_add(HOT_LEASE_SAFETY_MARGIN_MS),
+    );
     if deadline_ms <= now_ms || deadline_ms.saturating_sub(now_ms) < min_remaining {
         return Ok(None);
     }
@@ -175,7 +179,7 @@ async fn try_abort_stopping_resume<H: Host>(
 async fn reuse_or_resize_session<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,
-    mut existing: BoatSessionState,
+    existing: BoatSessionState,
     req: &SessionReadyReq<'_>,
     ctx: (&BoatSandboxRecord, &TierIntent),
 ) -> Result<ReadySession, HostError> {
@@ -195,8 +199,10 @@ async fn reuse_or_resize_session<H: Host>(
     let current = effective_session_machine(&existing, record, cfg).to_owned();
     let target = intent.candidates.first().map_or("small", String::as_str);
     if client::is_active_state(&record.state) || client::is_waking_state(&record.state) {
-        if intent.requested.is_some() && machine_rank(target) > machine_rank(&current) {
-            stop_before_resize(host, cfg, req, &existing, record).await?;
+        if intent.requested.is_some()
+            && machine_rank(target) > machine_rank(&current)
+            && stop_before_resize(host, cfg, req, &existing, record).await?
+        {
             return resume_and_save_session(
                 host,
                 cfg,
@@ -206,21 +212,7 @@ async fn reuse_or_resize_session<H: Host>(
             )
             .await;
         }
-        let ready = if client::is_waking_state(&record.state) {
-            lease::wait_for_vm_ready(host, cfg, record, req.policy).await?
-        } else {
-            record.clone()
-        };
-        if existing.machine_type != current {
-            existing = session::update(host, req.session_id, &existing, |state| {
-                state.machine_type.clone_from(&current);
-                Ok(())
-            }).await?;
-        }
-        return Ok(ReadySession {
-            state: existing,
-            record: ready,
-        });
+        return reuse_active_session(host, cfg, req, existing, record).await;
     }
     if lease::is_stopped_state(&record.state) {
         let resume_candidates = resume_candidates_with_current(&intent.candidates, &current);
@@ -239,19 +231,48 @@ async fn reuse_or_resize_session<H: Host>(
     ))
 }
 
+async fn reuse_active_session<H: Host>(
+    host: &H,
+    cfg: &BoatConfig,
+    req: &SessionReadyReq<'_>,
+    mut existing: BoatSessionState,
+    record: &BoatSandboxRecord,
+) -> Result<ReadySession, HostError> {
+    let ready = if client::is_waking_state(&record.state) {
+        lease::wait_for_vm_ready(host, cfg, record, req.policy).await?
+    } else {
+        record.clone()
+    };
+    let current = effective_session_machine(&existing, &ready, cfg).to_owned();
+    if existing.machine_type != current {
+        existing = session::update(host, req.session_id, &existing, |state| {
+            state.machine_type.clone_from(&current);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(ReadySession {
+        state: existing,
+        record: ready,
+    })
+}
+
 async fn stop_before_resize<H: Host>(
     host: &H,
     cfg: &BoatConfig,
     req: &SessionReadyReq<'_>,
     existing: &BoatSessionState,
     record: &BoatSandboxRecord,
-) -> Result<(), HostError> {
-    let stopped = client::stop_sandbox(host, cfg, &record.id).await?;
+) -> Result<bool, HostError> {
+    let stopped = match client::stop_sandbox(host, cfg, &record.id).await {
+        Err(error) if error.message.contains("VM is in use") => return Ok(false),
+        other => other?,
+    };
     let _ = session::invalidate(host, req.session_id, existing).await;
     if stopped.is_some_and(|rec| lease::is_stopping_state(&rec.state)) {
         let _ = lease::wait_for_vm_stopped(host, cfg, record, req.policy).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 async fn resume_and_save_session<H: Host>(
@@ -279,7 +300,8 @@ async fn resume_and_save_session<H: Host>(
         state.verified_at_ms = 0;
         state.archive_after_ms = None;
         Ok(())
-    }).await?;
+    })
+    .await?;
     Ok(ReadySession {
         state: existing,
         record: ready,

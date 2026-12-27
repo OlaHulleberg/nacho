@@ -417,9 +417,13 @@ async fn run_workspace_command<H: Host>(
         "timeoutSeconds": timeout_secs,
     });
     let command = client::run_command(host, cfg, &sandbox_id, cmd_body).await?;
-    let delta = post_exec::post_exec_sync(host, cfg, session, req)
-        .await
-        .unwrap_or_default();
+    let delta = match post_exec::post_exec_sync(host, cfg, session, req).await {
+        Ok(delta) => delta.unwrap_or_default(),
+        Err(error) => {
+            post_exec::warn(host, &req.exec.session_id, "post_exec_sync", &error).await;
+            post_exec::PostExecDelta::default()
+        }
+    };
     Ok(CommandOutput { command, delta })
 }
 
