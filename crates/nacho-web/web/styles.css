@@ -683,10 +683,8 @@ button {
   background: var(--nacho-panel);
   box-shadow: var(--n-shadow-lg);
   visibility: hidden;
-  touch-action: pan-y;
-  opacity: 0;
   pointer-events: none;
-  transition: transform 210ms var(--n-ease), opacity 210ms var(--n-ease), visibility 0s linear 210ms;
+  transition: transform 360ms cubic-bezier(.2,.86,.26,1), visibility 0s linear 360ms;
 }
 
 .n-drawer > * {
@@ -697,15 +695,16 @@ button {
 .n-drawer-left {
   left: 0;
   padding-left: env(safe-area-inset-left);
-  transform: translateX(-8px);
+  transform: translateX(-100%);
 }
 
 .n-drawer-right {
+  touch-action: pan-y;
   right: 0;
   max-width: min(90vw, 360px);
   padding-right: env(safe-area-inset-right);
   background: var(--nacho-canvas);
-  transform: translateX(8px);
+  transform: translateX(100%);
 }
 
 .n-drawer.is-open {
@@ -713,22 +712,38 @@ button {
   transform: none;
   pointer-events: auto;
   opacity: 1;
-  transition: transform 210ms var(--n-ease), opacity 210ms var(--n-ease);
+  transition: transform 360ms cubic-bezier(.2,.86,.26,1);
 }
 
 .n-drawer-backdrop {
   position: fixed;
   inset: 0;
   z-index: 150;
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.42);
   opacity: 0;
   pointer-events: none;
-  transition: opacity 0.2s ease;
+  transition: opacity 360ms cubic-bezier(.2,.86,.26,1);
 }
 
 .n-drawer-backdrop.is-open {
   opacity: 1;
   pointer-events: auto;
+}
+
+.n-drawer-left::before {
+  content: "";
+  position: absolute;
+  inset: 0 100% 0 -28px;
+  background: inherit;
+}
+
+.n-drawer.is-dragging, .n-drawer-backdrop.is-dragging {
+  transition: none;
+  visibility: visible;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .n-drawer, .n-drawer.is-open, .n-drawer-backdrop { transition: none; }
 }
 
 .n-drawer-toggle {

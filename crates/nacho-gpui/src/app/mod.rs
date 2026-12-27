@@ -396,6 +396,7 @@ impl NachoApp {
             }
             self.menus.hold.dismiss(cx);
             self.cancel_lightbox_gesture(cx);
+            self.cancel_drawer_gesture(cx);
         }
     }
 

@@ -1,7 +1,9 @@
 package app.getnacho.android;
 
 import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.WindowInsets;
 import android.view.View;
 import android.view.ViewTreeObserver;
 import dev.gpui.mobile.GpuiInputActivity;
@@ -15,6 +17,7 @@ public final class NachoActivity extends GpuiInputActivity {
     private View content;
     private boolean resumed;
     private final QrCamera camera = new QrCamera(this);
+    private static native void systemGestureInsets(float left, float right);
     private static native void keyboardInset(float height);
     private static native void windowActive(boolean active);
 
@@ -81,6 +84,12 @@ public final class NachoActivity extends GpuiInputActivity {
         // reach both the idle IME proxy and the native GPUI window.
         content.setFocusableInTouchMode(true);
         content.getViewTreeObserver().addOnGlobalLayoutListener(layout);
+        if (Build.VERSION.SDK_INT >= 29) {
+            content.setOnApplyWindowInsetsListener((view, insets) -> {
+                reportGestures(insets, getResources().getDisplayMetrics().density);
+                return view.onApplyWindowInsets(insets);
+            });
+        }
     }
 
     // Only unhandled Back events reach the Activity. Keep the native GPUI
@@ -90,10 +99,24 @@ public final class NachoActivity extends GpuiInputActivity {
         moveTaskToBack(true);
     }
 
+    @SuppressWarnings("deprecation")
+    private void reportGestures(WindowInsets insets, float density) {
+        if (insets == null) {
+            systemGestureInsets(0, 0);
+        } else if (Build.VERSION.SDK_INT >= 30) {
+            android.graphics.Insets edges = insets.getInsets(WindowInsets.Type.systemGestures());
+            systemGestureInsets(edges.left / density, edges.right / density);
+        } else {
+            android.graphics.Insets edges = insets.getSystemGestureInsets();
+            systemGestureInsets(edges.left / density, edges.right / density);
+        }
+    }
+
     private void measure() {
         content.getWindowVisibleDisplayFrame(frame);
         content.getLocationOnScreen(position);
         float density = getResources().getDisplayMetrics().density;
+        reportGestures(Build.VERSION.SDK_INT >= 29 ? content.getRootWindowInsets() : null, density);
         float overlap = (position[1] + content.getHeight() - frame.bottom) / density;
         keyboardInset(overlap > 80 ? overlap : 0);
     }

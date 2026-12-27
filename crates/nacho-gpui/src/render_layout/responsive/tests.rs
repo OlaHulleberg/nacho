@@ -197,10 +197,12 @@ fn drawer_carries_layout_transition_without_lag_or_drift(cx: &mut TestAppContext
     cx.update(|_, cx| cx.set_reduce_motion(false));
     cx.simulate_click(point(px(20.), px(20.)), Default::default());
 
-    let [early, mid, open, settled] = [16, 60, 180, 260].map(|ms| {
+    let [early, mid, open, settled] = [16, 60, 500, 660].map(|ms| {
         cx.update(|window, cx| {
             view.update(cx, |app, _| {
-                app.pane_state.opened = Some(Instant::now() - Duration::from_millis(ms));
+                app.pane_state
+                    .drawer
+                    .rewind(Instant::now() - Duration::from_millis(ms));
             });
             window.refresh();
             window.draw(cx).clear(cx);
@@ -621,4 +623,224 @@ fn overlay_blocks_elevated_content_but_accepts_dropdown_selection(cx: &mut TestA
         cx.simulate_click(point(px(80.), px(80.)), Default::default());
         cx.update(|_, cx| assert_eq!(view.read(cx).pane_state.selected(), Some("c")));
     }
+}
+
+fn finger(cx: &mut VisualTestContext, phase: gpui::TouchPhase, x: f32, y: f32) {
+    cx.simulate_event(gpui::TouchEvent {
+        id: gpui::TouchId(1),
+        phase,
+        position: point(px(x), px(y)),
+        predicted_position: None,
+        force: None,
+    });
+}
+
+fn pan(cx: &mut VisualTestContext, x: f32, dx: f32, phase: gpui::TouchPhase) {
+    cx.simulate_event(gpui::ScrollEvent {
+        position: point(px(x), px(300.)),
+        source: gpui::ScrollSource::Touch,
+        touch_phase: phase,
+        delta: gpui::ScrollDelta::Pixels(point(px(dx), px(0.))),
+        ..Default::default()
+    });
+}
+
+#[gpui::test]
+fn reserved_edges_vertical_motion_and_cancellation_leave_primary_visible(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::*;
+    let (view, cx) = mount(cx, layout("one"));
+    assert_eq!(widths(cx), [0., 360., 0.]);
+    for (x, dx, dy) in [(16., 160., 0.), (344., 160., 0.), (80., 4., 100.)] {
+        finger(cx, Started, x, 300.);
+        finger(cx, Moved, x + dx, 300. + dy);
+        finger(cx, Ended, x + dx, 300. + dy);
+        assert_primary(&view, cx);
+    }
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_system_gesture_insets(
+                gpui::Edges {
+                    left: px(44.),
+                    right: px(44.),
+                    ..Default::default()
+                },
+                cx,
+            )
+        })
+    });
+    for x in [40., 320.] {
+        pan(cx, x, 150., Started);
+        pan(cx, x, 0., Ended);
+        assert_primary(&view, cx);
+    }
+    finger(cx, Started, 80., 300.);
+    finger(cx, Moved, 240., 300.);
+    assert_eq!(widths(cx), [313., 360., 0.]);
+    finger(cx, Cancelled, 240., 300.);
+    assert_eq!(widths(cx), [0., 360., 0.]);
+    assert_primary(&view, cx);
+}
+
+fn check_reveal(cx: &mut VisualTestContext, expected: f32) {
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let quads = window.painted_quads();
+        let quad = |color| {
+            quads
+                .iter()
+                .find(|q| q.background.as_solid() == Some(rgb(color).into()))
+                .unwrap()
+        };
+        let panel = quad(0xff0000);
+        let badge = quad(0xffff00);
+        assert_eq!(
+            panel.bounds.right().as_f32(),
+            expected * window.scale_factor()
+        );
+        assert_eq!(
+            badge.bounds.origin.x.as_f32() - panel.bounds.origin.x.as_f32(),
+            272. * window.scale_factor()
+        );
+        assert_eq!(badge.content_mask.bounds.right(), panel.bounds.right());
+    });
+}
+
+#[gpui::test]
+fn live_translation_carries_children_and_scrim_drag_closes(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::*;
+    let mut tree = serde_json::to_value(layout("one")).unwrap();
+    tree["children"][0]["children"] = json!([
+        {"type":"box","style":{"key":"marker","layout_transition":{"duration_ms":160},
+        "position":{"kind":"absolute","left":272,"top":12},
+        "width":24,"height":20,"colors":{"bg":"#ffff00"}}}
+    ]);
+    let (view, cx) = mount(cx, serde_json::from_value(tree).unwrap());
+    widths(cx);
+    finger(cx, Started, 80., 300.);
+    finger(cx, Moved, 230., 300.);
+    check_reveal(cx, 140.);
+    assert_primary(&view, cx);
+    finger(cx, Moved, 260., 300.);
+    check_reveal(cx, 170.);
+    finger(cx, Ended, 260., 300.);
+    check_reveal(cx, 313.);
+    finger(cx, Started, 323., 300.);
+    finger(cx, Moved, 213., 300.);
+    check_reveal(cx, 213.);
+    finger(cx, Moved, 143., 300.);
+    check_reveal(cx, 143.);
+    finger(cx, Ended, 143., 300.);
+    assert_primary(&view, cx);
+    assert_eq!(widths(cx), [0., 360., 0.]);
+}
+
+#[gpui::test]
+fn fast_short_flicks_override_distance_but_pauses_snap_back(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::*;
+    use std::time::{Duration, Instant};
+    let (view, cx) = mount(cx, layout("one"));
+    widths(cx);
+    for (dx, ms, open) in [(64., 160, false), (64., 40, true), (-64., 40, false)] {
+        cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.pane_state.touch_start = Some(Instant::now() - Duration::from_millis(ms));
+            })
+        });
+        pan(cx, 150., dx, Started);
+        pan(cx, 150., 0., Ended);
+        cx.update(|_, cx| assert_eq!(view.read(cx).pane_state.drawer_selected(), open));
+        assert_eq!(widths(cx)[0], if open { 313. } else { 0. });
+    }
+}
+
+#[gpui::test]
+fn grabbing_opening_spring_preserves_intermediate_position(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::*;
+    use std::time::{Duration, Instant};
+    let (view, cx) = mount(cx, layout("one"));
+    widths(cx);
+    cx.update(|_, cx| {
+        cx.set_reduce_motion(false);
+        view.update(cx, |app, _| {
+            app.pane_state.open("a");
+            app.pane_state
+                .drawer
+                .rewind(Instant::now() - Duration::from_millis(70));
+        });
+    });
+    pan(cx, 210., -10., Started);
+    cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            let (p, _, moving) = app.pane_state.drawer.frame(Instant::now(), 313., false);
+            assert!(!moving && (0.35..0.95).contains(&p));
+        })
+    });
+    std::thread::sleep(Duration::from_millis(16));
+    pan(cx, 210., -170., Moved);
+    pan(cx, 210., 0., Ended);
+    assert_primary(&view, cx);
+}
+
+#[gpui::test]
+fn nested_scroll_and_overlay_win_before_drawer(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::*;
+    for overlay in [false, true] {
+        let mut tree = serde_json::to_value(layout("one")).unwrap();
+        if overlay {
+            tree["children"].as_array_mut().unwrap().push(json!({"type":"overlay","id":"modal","children":[{"type":"text","value":"dialog"}]}));
+        } else {
+            tree["children"][1]["children"][0]["children"] = json!([{"type":"box","style":{"overflow":"scroll_x","height":500,"full_width":true},"children":[{"type":"box","style":{"width":800,"height":450}}]}]);
+        }
+        let (view, cx) = mount(cx, serde_json::from_value(tree).unwrap());
+        widths(cx);
+        pan(cx, 80., 170., Started);
+        pan(cx, 80., 0., Ended);
+        assert_primary(&view, cx);
+    }
+}
+
+#[gpui::test]
+fn focused_field_and_popup_do_not_yield_to_drawer(cx: &mut TestAppContext) {
+    use gpui::{Focusable as _, TouchPhase::*};
+    let (view, cx) = mount(cx, layout("one"));
+    widths(cx);
+    cx.update(|w, cx| {
+        let state = view.read(cx);
+        state.composers[&state.drafts.active["input"]]
+            .read(cx)
+            .focus_handle(cx)
+            .focus(w, cx);
+    });
+    pan(cx, 80., 170., Started);
+    pan(cx, 80., 0., Ended);
+    assert_primary(&view, cx);
+    cx.update(|w, cx| {
+        view.update(cx, |app, cx| {
+            assert!(app.any_text_input_focused(w, cx));
+            app.focus_handle.focus(w, cx);
+            app.open_context_menu("menu".into(), point(px(80.), px(200.)), vec![], cx);
+        })
+    });
+    pan(cx, 80., 170., Started);
+    pan(cx, 80., 0., Ended);
+    assert_primary(&view, cx);
+}
+
+#[gpui::test]
+fn hold_menu_retains_its_contact(cx: &mut TestAppContext) {
+    use gpui::TouchPhase::*;
+    let mut tree = serde_json::to_value(layout("one")).unwrap();
+    let header = &mut tree["children"][1]["children"][0]["children"][0];
+    header["style"]["padding_x"] = json!(60);
+    header["children"][0]["hold_menu"] = json!([
+        {"id":"alternative","label":"Alternative","action_id":"pick"}
+    ]);
+    let (view, cx) = mount(cx, serde_json::from_value(tree).unwrap());
+    widths(cx);
+    finger(cx, Started, 80., 20.);
+    cx.update(|_, cx| assert!(view.read(cx).menus.hold.active()));
+    pan(cx, 80., 160., Started);
+    pan(cx, 80., 0., Ended);
+    assert_primary(&view, cx);
+    finger(cx, Cancelled, 80., 20.);
 }

@@ -53,6 +53,7 @@ pub fn render_ui_root(
         overlay_depth: 0,
         overlays: Some(Vec::new()),
     };
+    let gestures = crate::render_layout::responsive::gesture_listener(&rctx);
     let drawer = render_drawer(&mut rctx, &panes);
     let mut content = div()
         .relative()
@@ -60,6 +61,7 @@ pub fn render_ui_root(
         .overflow_hidden()
         .bg(palette.canvas)
         .text_color(palette.text)
+        .children(gestures)
         .child(render_node(&mut rctx, page.unwrap_or(root), "root"));
     if page.is_some()
         && let UiNode::Box { children, .. } = root
@@ -84,6 +86,10 @@ pub fn render_ui_root(
         &panes,
     );
     rctx.app.drafts.forms.end_frame();
+    rctx.app.pane_state.overlay_visible = rctx
+        .overlays
+        .as_ref()
+        .is_some_and(|layers| !layers.is_empty());
     (content, rctx.overlays.unwrap_or_default())
 }
 

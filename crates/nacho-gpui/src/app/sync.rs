@@ -690,7 +690,7 @@ impl NachoApp {
         true
     }
 
-    pub(super) fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+    pub(crate) fn any_text_input_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
         self.dropdown
             .search
             .as_ref()

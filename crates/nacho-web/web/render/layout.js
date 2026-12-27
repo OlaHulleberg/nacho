@@ -1,3 +1,4 @@
+import { drawerHandlers } from "../drawer-gesture.js";
 import { cx, h, memo, px } from "./h.js";
 import { SUBMISSION } from "./preview.js";
 import { resizableBox } from "./resize.js";
@@ -623,13 +624,14 @@ function drawer(slot, panels, ctx) {
     "div",
     {
       key: `drawer-${slot}`,
+      "data-drawer": slot,
       class: cx("n-drawer", `n-drawer-${side}`, open && "is-open"),
       role: "dialog",
       tabindex: "-1",
       "aria-modal": open ? "true" : undefined,
       "aria-hidden": open ? undefined : "true",
       inert: open ? undefined : true,
-      on: swipeHandlers(side, ctx.closeDrawers),
+      on: side === "right" ? swipeHandlers(side, ctx.closeDrawers) : undefined,
     },
     children,
   );
@@ -760,7 +762,7 @@ function renderBox(node, ctx) {
   }
   const box = h(
     "div",
-    { hooks, class: cx("n-box", ...styled.classes), style: styled.style, ...styled.attrs, ...dnd.attrs, on: dnd.on },
+    { hooks, class: cx("n-box", ...styled.classes), style: styled.style, ...styled.attrs, ...dnd.attrs, on: role === "row" ? { ...dnd.on, ...drawerHandlers(ctx) } : dnd.on },
     rendered,
   );
   if (style.resize_width && key && style.width) {
