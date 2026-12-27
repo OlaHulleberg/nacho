@@ -1162,7 +1162,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
