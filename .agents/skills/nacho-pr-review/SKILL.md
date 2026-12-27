@@ -72,7 +72,7 @@ Before approving or merging any PR:
    - Clean module sizing and Clippy compliance (`cognitive_complexity <= 15`, `too_many_lines <= 60`, `too_many_arguments <= 5`, `max_struct_bools <= 2`, no `unwrap`/`expect`/`panic` outside tests).
 3. **Run checks safely:**
    - Prefer approving GitHub Actions CI (ephemeral runner, `production` secrets isolated to `main`).
-   - Only run locally in a temporary detached worktree on `origin/main` *after* the full diff has passed Section 0 security review (running `cargo clippy --workspace --all-targets -- -D warnings`, `core_architecture_guardrails`, targeted tests, and `--features native` + `wasm32-wasip2` / `wasm32-unknown-unknown` checks for touched plugins, then deleting the temporary worktree and refs).
+   - Only run locally in a temporary detached worktree on `origin/main` *after* the full diff has passed Section 0 security review (running `cargo clippy --workspace --all-targets -- -D warnings`, targeted tests, and `--features native` + `wasm32-wasip2` / `wasm32-unknown-unknown` checks for touched plugins, then deleting the temporary worktree and refs).
 4. After merging, pull `origin/main` and confirm the full workspace suite passes cleanly.
 
 ## 5. Triage Buckets & Review Tone

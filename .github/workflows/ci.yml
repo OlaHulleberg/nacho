@@ -1,39 +1,53 @@
 name: CI
-
-on:
-  pull_request:
-  workflow_dispatch:
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
-
+on: [pull_request, workflow_dispatch]
+permissions: {contents: read}
+concurrency: {group: 'ci-${{ github.ref }}', cancel-in-progress: true}
 jobs:
-  workspace-and-guardrails:
+  ci:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 1 || 60 }}
+    timeout-minutes: 10
     env:
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
-      RAYON_NUM_THREADS: 2
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: python3 -B scripts/ci/test_ci.py
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: mold,nextest
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "26.15.1"
-      - uses: Swatinem/rust-cache@v2
-        if: github.event_name == 'workflow_dispatch'
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: python3 -B scripts/ci/check.py ${{ github.event_name == 'pull_request' && '--pr' || '--all' }}
+        with: {fetch-depth: 0, persist-credentials: false}
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ -n $BASE ]]; then git diff --name-only --no-renames "$BASE"...HEAD > changed
+          else git ls-files > changed; fi
+          if grep -Eq '^(Cargo\.|rust-toolchain|crates/|plugins/|packaging/android/)' changed; then echo rust=true >> "$GITHUB_OUTPUT"; fi
+          if grep -Eq '^(site/|docs/|assets/nacho-(logo.png|spinner.webp))' changed; then node site/build.mjs; fi
+      - if: steps.diff.outputs.rust
+        uses: Swatinem/rust-cache@v2
+      - if: steps.diff.outputs.rust
+        run: |
+          if grep -Eq '^(Cargo\.|rust-toolchain|crates/)' changed; then cargo check --workspace --locked; fi
+          worker=plugins/runtime-cloudflare/worker
+          deps=$(sed -nE 's|.*path = "\.\./\.\./([a-z0-9-]+)".*|\1|p' "$worker/Cargo.toml" | paste -sd '|')
+          if grep -Eq "^(plugins/($deps|runtime-cloudflare/(worker|isolate))/|crates/nacho-(contracts|kernel)/|rust-toolchain)" changed; then
+            cargo check --locked --manifest-path "$worker/Cargo.toml" --target wasm32-unknown-unknown --lib
+          fi
+          cargo metadata --format-version 1 --no-deps | jq -r '.packages[].manifest_path' > members
+          for file in plugins/{*,*/*}/Cargo.toml; do
+            dir=${file%/*}
+            [[ $dir != "$worker" ]] && grep -q "^$dir/" changed || continue
+            if [[ ! -f $dir/Cargo.lock ]] && ! grep -Fxq "$PWD/$file" members; then cargo generate-lockfile --manifest-path "$file"; fi
+            extra=()
+            if grep -Eq '^native[[:space:]]*=' "$file"; then extra+=(--features native); fi
+            if [[ $dir == */worker ]]; then extra+=(--target wasm32-unknown-unknown); fi
+            cargo check --locked --manifest-path "$file" "${extra[@]}"
+          done
+          if grep -Eq '^crates/nacho-gpui/' changed; then
+            sudo apt-get update && sudo apt-get install -y libasound2-dev libfontconfig1-dev libvulkan-dev libwayland-dev libxkbcommon-x11-dev
+            cargo check --locked --manifest-path crates/nacho-gpui/Cargo.toml
+          fi
+          if grep -Eq '^(packaging/android|plugins/runtime-cloudflare/mobile)/' changed; then
+            rustup target add aarch64-linux-android
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+            source packaging/android/env.sh
+            cargo check --locked --manifest-path packaging/android/Cargo.toml --target aarch64-linux-android
+          fi

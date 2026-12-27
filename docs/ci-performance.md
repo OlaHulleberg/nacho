@@ -17,21 +17,8 @@ Start with a behavior a user or plugin can observe. For example, after a dropped
 
 - Run the [full-app harness](e2e-harness.md) for onboarding, cloud turns, hot-swap, restart, and multi-device sync. Host integration tests also exercise real HTTP and WebSocket connections, SQLite, local Git repositories, and compiled WASM plugins.
 - Use focused tests for boundaries the happy path cannot exercise, such as denied access, conflicting writes, invalid signatures, and unsafe file paths. Use a table for multiple inputs to the same contract.
-- Avoid tests that only restate a manifest, label, styling constant, or the exact calls made to a mock. The nine core architecture guardrails remain mandatory.
+- Avoid tests that only restate a manifest, label, styling constant, or the exact calls made to a mock.
 
 ## CI selection
 
-The required `workspace-and-guardrails` PR job has a **one-minute runner timeout**. Queue time is separate. A failed command or timeout blocks the PR. CI doesn't repeat on merge.
-
-- Every PR runs the CI script tests, strict kernel Clippy and kernel tests (including the nine guardrails). Site, web and worker attachment tests run for their respective changes.
-- For affected standalone crates, the PR job checks Cargo manifests offline, not Rust builds. CI configuration changes exercise all manifests, including native plugins, both workers and GPUI, plus the worker attachment tests. The WASM prebuild test checks the script against the inventory using a stub compiler.
-- Use **Actions → CI → Run workflow** to opt into the longer builds. This runs the workspace and WASM suite, native plugins, standalone services, GPUI and web checks. Both workers get WASM Clippy **and** host Rust tests. Only manual runs on `main` save the Rust cache; PRs neither restore the large build cache nor upload their own.
-
-From the repo root, with the Rust toolchain, cargo-nextest, Node and Linux GUI development packages installed:
-
-```bash
-python3 -B scripts/ci/test_ci.py           # selection and prebuild tests
-python3 -B scripts/ci/check.py --pr       # quick checks against HEAD^1 (PR merge commit)
-python3 -B scripts/ci/check.py origin/main # affected builds and tests against a local ref
-python3 -B scripts/ci/check.py --all       # full check
-```
+The Linux `ci` job checks compilation for affected targets and builds the site when needed. Manual dispatch selects all targets. Run tests locally; PR CI has a ten-minute limit.

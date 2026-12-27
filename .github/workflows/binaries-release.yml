@@ -1,0 +1,71 @@
+name: Static Linux binaries
+on:
+  push:
+    branches: [main]
+    paths: [plugins/acp-remote/proxy/**, crates/nacho-contracts/src/acp_remote.rs,
+      crates/nacho-contracts/src/agent.rs, crates/nacho-contracts/src/decision.rs,
+      crates/nacho-contracts/src/file_store.rs, crates/nacho-contracts/src/llm.rs,
+      crates/nacho-contracts/src/providers.rs, crates/nacho-contracts/src/usage.rs]
+  workflow_dispatch:
+permissions: {contents: read}
+concurrency:
+  group: binaries-release-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  DIR: plugins/acp-remote/proxy
+jobs:
+  build:
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
+    env:
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      OUT: nacho-acp-proxy-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: plugins/acp-remote/proxy -> target
+          shared-key: acp-proxy-${{ matrix.arch }}
+      - run: |
+          export NACHO_ACP_BUILD_ID="${GITHUB_SHA:0:12}"
+          cargo build --release --locked --manifest-path "$DIR/Cargo.toml" --target "$TARGET"
+          install -s "$DIR/target/$TARGET/release/nacho-acp-proxy" "$OUT"
+          file "$OUT" | grep -E 'statically linked|static-pie linked'
+          "./$OUT" --version | grep -F "build_id=$NACHO_ACP_BUILD_ID)"
+      - uses: actions/upload-artifact@v7
+        with: {name: '${{ env.OUT }}', path: '${{ env.OUT }}'}
+  publish:
+    needs: build
+    permissions: {contents: write}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with: {merge-multiple: true, path: dist}
+      - working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="acp-proxy-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          version=$(awk -F'"' '/^version =/{print $2; exit}' "../$DIR/Cargo.toml")
+          api=$(sed -nE 's/^const PROXY_API: u32 = ([0-9]+);/\1/p' "../$DIR/src/main.rs")
+          sha256sum nacho-acp-proxy-linux-{aarch64,x86_64} > SHA256SUMS
+          while read -r hash file; do
+            jq -n --arg file "$file" --arg hash "$hash" --argjson size "$(stat -c%s "$file")" \
+              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$file" \
+              '{key:($file|split("-")|last),value:{filename:$file,sha256:$hash,size:$size,url:$url}}'
+          done < SHA256SUMS | jq -s --arg tag "$tag" --arg version "$version" --argjson api "$api" '
+            {schema_version:1, tag:"acp-proxy-latest", immutable_tag:$tag, version:$version,
+             proxy_api:$api, proxy_api_min:15, git_sha:env.GITHUB_SHA, build_id:env.GITHUB_SHA[:12],
+             built_at:(now|todateiso8601), artifacts:from_entries}' > manifest.json
+          gh release create "$tag" ./* --target "$GITHUB_SHA" --latest=false --notes "Static ACP proxy"
+          if gh release view acp-proxy-latest >/dev/null 2>&1; then
+            gh release upload acp-proxy-latest ./* --clobber
+          else
+            gh release create acp-proxy-latest ./* --target "$GITHUB_SHA" --latest=false --notes "Latest ACP proxy"
+          fi
