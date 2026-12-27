@@ -42,7 +42,7 @@ impl MotionMode {
         )
     }
 }
-pub use offset::{column_transition, transition};
+pub(crate) use offset::{column_transition, transition, translate};
 
 use std::time::{Duration, Instant};
 

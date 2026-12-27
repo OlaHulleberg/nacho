@@ -28,7 +28,10 @@ impl Activity {
             let Some(key) = group(kind, data) else {
                 continue;
             };
-            let slot = state.groups.entry(key).or_default();
+            let slot = state.groups.entry(key).or_insert_with(|| Group {
+                first: e.seq,
+                ..Group::default()
+            });
             slot.last = e.seq;
             slot.apply(kind, data);
         }
@@ -56,7 +59,12 @@ impl Activity {
         let label = label(kind)?;
         let text = if let Some(key) = group(kind, data) {
             let summary = self.groups.get(&key)?;
-            if summary.last != e.seq {
+            let anchor = if kind == "subagent" {
+                summary.first
+            } else {
+                summary.last
+            };
+            if anchor != e.seq {
                 return None;
             }
             summary.text()
@@ -104,6 +112,7 @@ fn segment(payload: &Value, data: &Value) -> Option<(String, String)> {
 
 #[derive(Default)]
 struct Group {
+    first: u64,
     last: u64,
     title: String,
     detail: String,

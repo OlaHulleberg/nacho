@@ -170,3 +170,134 @@ fn page_preserves_extension_tabs_and_falls_back_when_unloaded() {
         true
     );
 }
+
+fn lineage_ids(entries: &[crate::lineage::LineageEntry]) -> Vec<&str> {
+    entries.iter().map(|e| e.session.id.as_str()).collect()
+}
+
+#[test]
+fn lineage_ignores_update_order_in_both_sections() {
+    let host = host();
+    host.seed_studio(json!({"selected_session_id":"root"}));
+    assert!(action(&host, "toggle_previous_agents", json!({})).ok);
+    let studio = block_on(state::load(&host)).unwrap();
+    let active = ["z", "b", "a"].map(String::from).into();
+    let mut sessions: Vec<nacho_contracts::session::SessionMeta> =
+        [("z", 1), ("a", 2), ("b", 2), ("y", 1), ("d", 2), ("c", 2)]
+            .into_iter()
+            .map(|(id, created)| {
+                serde_json::from_value(json!({
+                    "id":id,"title":id,"parent_session_id":"root","created_at_ms":created
+                }))
+                .unwrap()
+            })
+            .collect();
+    for _ in 0..2 {
+        sessions.reverse();
+        for (index, session) in sessions.iter_mut().enumerate() {
+            session.updated_at_ms = 100 - index as u64;
+        }
+        let view = block_on(crate::lineage::load(
+            &host,
+            &studio,
+            &sessions,
+            &active,
+            &[],
+        ));
+        assert_eq!(lineage_ids(&view.running), ["z", "a", "b"]);
+        assert_eq!(lineage_ids(&view.previous), ["y", "c", "d"]);
+    }
+}
+
+#[test]
+fn previous_keeps_recent_six_and_earlier_selection_in_order() {
+    let host = host();
+    let sessions: Vec<_> = (1..=10)
+        .rev()
+        .map(|n| {
+            serde_json::from_value(json!({
+                "id":n.to_string(),"title":"Child","parent_session_id":"root","created_at_ms":n
+            }))
+            .unwrap()
+        })
+        .collect();
+    assert!(action(&host, "toggle_previous_agents", json!({})).ok);
+    for selected in ["root", "2"] {
+        host.seed_studio(json!({"selected_session_id":selected}));
+        let studio = block_on(state::load(&host)).unwrap();
+        let view = block_on(crate::lineage::load(
+            &host,
+            &studio,
+            &sessions,
+            &Default::default(),
+            &[],
+        ));
+        let expected = ["2", "5", "6", "7", "8", "9", "10"];
+        assert_eq!(
+            lineage_ids(&view.previous),
+            &expected[usize::from(selected == "root")..]
+        );
+    }
+}
+
+#[test]
+fn synthetic_agents_ignore_late_start_times() {
+    let mut host = host();
+    host.seed_studio(json!({"selected_session_id":"root"}));
+    let studio = block_on(state::load(&host)).unwrap();
+    for start in [None, Some(30)] {
+        let tasks = [(2, "a", Some(20)), (1, "z", start)].map(|(seq, id, time)| {
+            json!({
+                "task_id":id,"parent_session_id":"root","child_session_id":id,"title":id,
+                "work_state":"working","created_seq":seq,"started_at_ms":time
+            })
+        });
+        host.responses.insert(
+            "service.orchestration.list_task_views".into(),
+            json!({"tasks":tasks}),
+        );
+        let view = block_on(crate::lineage::load(
+            &host,
+            &studio,
+            &[],
+            &Default::default(),
+            &[],
+        ));
+        assert_eq!(lineage_ids(&view.running), ["z", "a"]);
+    }
+}
+
+#[test]
+fn fallback_panel_keeps_last_twelve_in_creation_order() {
+    let host = host();
+    host.seed_studio(json!({"drawer":"agents"}));
+    let studio = block_on(state::load(&host)).unwrap();
+    let tasks: Vec<_> = (1..=14)
+        .map(|n| {
+            json!({
+                "task_id":n.to_string(),"parent_session_id":"root","child_session_id":n.to_string(),
+                "title":"Child","work_state":"working","created_seq":n,"updated_seq":n,
+                "role":"general","depth":1,"task":"Review"
+            })
+        })
+        .collect();
+    let view = block_on(crate::agents::load_from_batch(
+        &host,
+        &studio,
+        None,
+        Some(json!({"tasks":tasks})),
+    ));
+    let panel = serde_json::to_value(crate::agents::panel(&view, &studio)).unwrap();
+    let ids: Vec<_> = panel
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["id"].as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        (3..=14)
+            .map(|n| format!("agent-task-{n}"))
+            .collect::<Vec<_>>()
+    );
+}

@@ -105,11 +105,7 @@ fn children(sql: &impl FastSql) -> Result<Vec<SessionMeta>, KernelError> {
         .map_err(serialization)?;
     sessions.retain(SessionMeta::is_subagent);
     sessions.sort_by(|left, right| {
-        right
-            .sort_timestamp_ms()
-            .cmp(&left.sort_timestamp_ms())
-            .then_with(|| right.created_at_ms.cmp(&left.created_at_ms))
-            .then_with(|| right.id.cmp(&left.id))
+        (left.created_at_ms, left.id.as_str()).cmp(&(right.created_at_ms, right.id.as_str()))
     });
     Ok(sessions)
 }

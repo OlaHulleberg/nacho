@@ -79,7 +79,7 @@ struct Offset {
     translation: Translation,
 }
 
-pub(super) fn translate(child: AnyElement, offset: Position) -> AnyElement {
+pub(crate) fn translate(child: AnyElement, offset: Position) -> AnyElement {
     if offset == Position::default() {
         return child;
     }
