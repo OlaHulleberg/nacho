@@ -1,6 +1,9 @@
+mod gestures;
+mod interaction;
 mod media;
 mod navigation;
 
+pub(crate) use interaction::gesture_listener;
 pub(crate) use navigation::{render_drawer, with_navigation};
 
 use gpui::{
@@ -75,7 +78,9 @@ impl NachoApp {
             return self.dispatch_pane_back(self.pane_state.back_request(), cx);
         }
         state.close();
-        self.focus_handle.focus(window, cx);
+        if !state.drawer.mounted {
+            self.focus_handle.focus(window, cx);
+        }
         cx.notify();
         true
     }
@@ -270,7 +275,11 @@ pub struct PaneState {
     pub(crate) viewport: Viewport,
     media_width: f32,
     routes: Vec<(String, CompactPane)>,
-    opened: Option<std::time::Instant>,
+    drawer: gestures::Drawer,
+    system_gestures: Edges<Pixels>,
+    pub(crate) overlay_visible: bool,
+    horizontal_child: bool,
+    touch_start: Option<std::time::Instant>,
     active: Option<String>,
     primary: Option<String>,
     selection: Option<String>,
@@ -335,7 +344,10 @@ impl PaneState {
             self.drawer_origin = None;
         }
         self.active.clone_from(&self.primary);
-        self.opened = None;
+        if self.drawer.mounted || self.drawer.dragging() {
+            self.drawer
+                .settle(false, 0., std::time::Instant::now(), self.drawer_width());
+        }
     }
 
     pub(crate) fn available(
@@ -379,7 +391,12 @@ impl PaneState {
     fn open(&mut self, key: &str) {
         if self.selected() != Some(key) && self.has_route(key) {
             self.active = Some(key.to_owned());
-            self.opened = Some(std::time::Instant::now());
+            if self.drawer_selected() {
+                self.drawer
+                    .settle(true, 0., std::time::Instant::now(), self.drawer_width());
+            } else {
+                self.drawer = Default::default();
+            }
         }
     }
 
@@ -415,9 +432,10 @@ impl PaneState {
         self.media_width = viewport.width;
         if !viewport.single_pane() {
             self.routes.clear();
-            self.opened = None;
+            self.drawer = Default::default();
             return Vec::new();
         }
+        let was_drawer = self.drawer_selected();
         let mut panes = Vec::new();
         collect(root, viewport, &mut panes);
         if self.routes.len() != panes.len()
@@ -433,6 +451,12 @@ impl PaneState {
                 .collect();
         }
         self.sync_selection(&panes);
+        if !was_drawer && self.drawer_selected() {
+            self.drawer
+                .settle(true, 0., std::time::Instant::now(), self.drawer_width());
+        } else if was_drawer && !self.drawer_selected() {
+            self.drawer = Default::default();
+        }
         panes
     }
 

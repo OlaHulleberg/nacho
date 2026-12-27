@@ -33,3 +33,14 @@ fn android_main(activity: android_activity::AndroidApp) {
         .with_assets(nacho_gpui::NachoAssets)
         .run(move |cx| app::open(cx, storage));
 }
+
+#[cfg(target_os = "android")]
+#[unsafe(export_name = "Java_app_getnacho_android_NachoActivity_systemGestureInsets")]
+extern "system" fn system_gesture_insets(
+    _: *mut std::ffi::c_void,
+    _: *mut std::ffi::c_void,
+    left: f32,
+    right: f32,
+) {
+    app::ime::update_gestures(left, right);
+}

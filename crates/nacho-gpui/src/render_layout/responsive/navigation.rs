@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::Instant;
 
 use gpui::{
     AnyElement, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
@@ -12,31 +12,66 @@ use crate::layers::DRAWER_BASE;
 use crate::render_controls::render_ui_icon;
 use crate::ui_renderer::{RenderCtx, render_node};
 
-fn progress(elapsed: Option<Duration>, reduced: bool) -> f32 {
-    let Some(elapsed) = elapsed.filter(|_| !reduced) else {
-        return 1.;
-    };
-    crate::render_anim::ease_out((elapsed.as_secs_f32() / 0.18).min(1.))
-}
-
 pub(crate) fn render_drawer(
     rctx: &mut RenderCtx<'_, '_>,
     panes: &[Pane<'_>],
 ) -> Option<AnyElement> {
-    let state = &rctx.app.pane_state;
+    let state = &mut rctx.app.pane_state;
     state.primary.as_ref()?;
-    let pane = panes.iter().find(|pane| {
-        pane.hint.placement == Some(CompactPlacement::Drawer) && state.selected() == Some(pane.key)
-    })?;
-    let width = (state.viewport.width * 0.87).min(376.).round();
-    let offset = progress(
-        state.opened.map(|time| time.elapsed()),
-        rctx.cx.reduce_motion(),
-    );
-    if offset < 1. {
+    let width = state.drawer_width();
+    let (offset, extra, animating) =
+        state
+            .drawer
+            .frame(Instant::now(), width, rctx.cx.reduce_motion());
+    if animating {
         rctx.window.request_animation_frame();
+    } else if !state.drawer.dragging() && !state.drawer_selected() {
+        return None;
     }
+    let pane = panes.iter().find(|pane| {
+        pane.hint.placement == Some(CompactPlacement::Drawer)
+            && (!state.drawer_selected() || state.selected() == Some(pane.key))
+    })?;
+    let mounted = state.drawer.mounted;
     let id = format!("pane-drawer-{}", pane.key);
+    let mut drawer = div().absolute().inset_0();
+    let layer = mounted.then(|| drawer_layer(rctx, &id));
+    if let Some(layer) = &layer {
+        drawer = drawer
+            .track_focus(&layer.scope)
+            .child(layer.boundary(false));
+    }
+    let panel = panel(rctx, pane, &id, width);
+    let panel = crate::render_anim::translate(
+        panel,
+        gpui::point(
+            rctx.window.pixel_snap(px((offset - 1.) * width + extra)),
+            px(0.),
+        ),
+    );
+    if extra > 0. {
+        drawer = drawer.child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(px(28.))
+                .bg(rctx.palette.panel),
+        );
+    }
+    let drawer = drawer
+        .child(panel)
+        .child(scrim(rctx, pane, width * offset + extra, offset))
+        .children(layer.map(|l| l.boundary(true)));
+    Some(
+        gpui::deferred(drawer)
+            .with_priority(DRAWER_BASE)
+            .into_any_element(),
+    )
+}
+
+fn drawer_layer(rctx: &mut RenderCtx<'_, '_>, id: &str) -> crate::app::focus::Layer {
     let target = UiActionTarget {
         service: "client.pane".into(),
         action_id: "close".into(),
@@ -46,16 +81,20 @@ pub(crate) fn render_drawer(
     let (layer, fresh) = rctx
         .app
         .layers
-        .mount(&id, Some(&target), rctx.window, rctx.cx);
+        .mount(id, Some(&target), rctx.window, rctx.cx);
     if fresh {
         layer.scope.focus(rctx.window, rctx.cx);
     }
+    layer
+}
+
+fn panel(rctx: &mut RenderCtx<'_, '_>, pane: &Pane<'_>, id: &str, width: f32) -> AnyElement {
     rctx.app.pane_state.media_width = width;
     let parent = std::mem::replace(&mut rctx.layer_base, DRAWER_BASE);
-    let content = render_node(rctx, pane.node, &id);
+    let content = render_node(rctx, pane.node, id);
     rctx.layer_base = parent;
     rctx.app.pane_state.media_width = rctx.viewport().width;
-    let panel = v_flex()
+    v_flex()
         .absolute()
         .top_0()
         .bottom_0()
@@ -64,34 +103,18 @@ pub(crate) fn render_drawer(
         .overflow_hidden()
         .occlude()
         .bg(rctx.palette.panel)
-        .child(content);
-    let panel = crate::render_anim::translate(
-        panel.into_any_element(),
-        gpui::point(rctx.window.pixel_snap(px((offset - 1.) * width)), px(0.)),
-    );
-    let drawer = div()
-        .absolute()
-        .inset_0()
-        .track_focus(&layer.scope)
-        .child(layer.boundary(false))
-        .child(panel)
-        .child(scrim(rctx, pane, width, offset))
-        .child(layer.boundary(true));
-    Some(
-        gpui::deferred(drawer)
-            .with_priority(DRAWER_BASE)
-            .into_any_element(),
-    )
+        .child(content)
+        .into_any_element()
 }
 
-fn scrim(rctx: &RenderCtx<'_, '_>, pane: &Pane<'_>, width: f32, offset: f32) -> AnyElement {
+fn scrim(rctx: &RenderCtx<'_, '_>, pane: &Pane<'_>, left: f32, offset: f32) -> AnyElement {
     div()
         .id("pane-scrim")
         .absolute()
         .top_0()
         .bottom_0()
         .right_0()
-        .left(px(width * offset))
+        .left(px(left))
         .occlude()
         .bg(gpui::black().alpha(0.42 * offset))
         .focusable()
@@ -133,6 +156,7 @@ pub(crate) fn with_navigation(
         .id("pane-shortcuts")
         .w_full()
         .overflow_x_scroll()
+        .on_scroll(rctx.cx.listener(super::NachoApp::reserve_horizontal))
         .flex_shrink_0()
         .bg(rctx.palette.canvas)
         .children(choices);
@@ -169,19 +193,4 @@ fn shortcut(rctx: &RenderCtx<'_, '_>, pane: &Pane<'_>, back: bool) -> AnyElement
             cx.notify();
         }))
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn slide_eases_and_honors_reduced_motion() {
-        let mid = Some(Duration::from_millis(90));
-        assert_eq!(progress(None, false), 1.);
-        assert_eq!(progress(Some(Duration::ZERO), false), 0.);
-        assert!((0.5..1.).contains(&progress(mid, false)));
-        assert_eq!(progress(mid, true), 1.);
-        assert_eq!(progress(Some(Duration::from_secs(3)), false), 1.);
-    }
 }

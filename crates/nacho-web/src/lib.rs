@@ -37,6 +37,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     embed!("markdown.js", JS),
     embed!("keybindings.js", JS),
     embed!("mobile.js", JS),
+    embed!("drawer-gesture.js", JS),
     embed!("lightbox.js", JS),
     embed!("render/lightbox.js", JS),
     embed!("render/h.js", JS),

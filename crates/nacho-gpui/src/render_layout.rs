@@ -187,7 +187,7 @@ fn render_box(
     } else if has_scroll || has_dnd || tooltip_ms.is_some() {
         let mut stateful = el.id(SharedString::from(format!("box-state-{path}")));
         if style.overflow == Some(OverflowMode::ScrollX) {
-            stateful = stateful.overflow_x_scroll();
+            stateful = stateful.overflow_x_scroll().on_scroll(rctx.cx.listener(NachoApp::reserve_horizontal));
         } else if style.overflow == Some(OverflowMode::ScrollY) {
             stateful = stateful.overflow_y_scroll();
         }

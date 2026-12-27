@@ -2,7 +2,7 @@ mod app_update_plugin;
 mod backend;
 mod controls;
 mod host;
-mod ime;
+pub(crate) mod ime;
 mod installer;
 mod pairing;
 mod scanner;
