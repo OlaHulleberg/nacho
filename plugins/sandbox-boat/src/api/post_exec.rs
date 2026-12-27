@@ -23,38 +23,70 @@ pub(super) async fn post_exec_sync(
     cfg: &BoatConfig,
     session: &mut BoatSessionState,
     req: &SandboxExecReq,
-) -> Option<PostExecDelta> {
+) -> Result<Option<PostExecDelta>, HostError> {
     if !req.exec.workspace_deferred
         || !session.hydrated
         || session.revision.is_none()
         || session.diverged_baseline.is_some()
         || session.sync.is_some()
     {
-        return None;
+        return Ok(None);
     }
-    let delta = collect_sync_changes(host, cfg, &session.sandbox_id)
-        .await
-        .ok()?;
-    if delta.revision.is_none() || (delta.files.is_empty() && delta.deleted_files.is_empty()) {
-        return None;
+    let delta = collect_sync_changes(host, cfg, &session.sandbox_id).await?;
+    if delta.revision == session.revision
+        && delta.files.is_empty()
+        && delta.deleted_files.is_empty()
+    {
+        return Ok(None);
     }
     let id = &req.exec.session_id;
-    let mut state = sync::acquire(host, cfg, id, session).await.ok()?;
-    let Some(applied) = commit_delta(host, id, &state, delta).await else {
-        sync::release_preparing(host, id, &state).await;
-        return None;
+    let mut state = sync::acquire(host, cfg, id, session).await?;
+    let applied = match commit_current(host, cfg, id, &mut state, delta).await {
+        Ok(Some(applied)) => applied,
+        result => {
+            sync::release_preparing(host, id, &state).await;
+            return result;
+        }
     };
-    if advance_baseline(host, cfg, id, &mut state, &applied)
-        .await
-        .is_ok()
-    {
+    if let Err(error) = advance_baseline(host, cfg, id, &mut state, &applied).await {
+        sync::release_preparing(host, id, &state).await;
+        warn(host, id, "advance_baseline", &error).await;
+    } else {
         state.verified_at_ms = session.verified_at_ms;
         state.archive_after_ms = session.archive_after_ms;
         *session = state;
-    } else {
-        sync::release_preparing(host, id, &state).await;
     }
-    Some(applied)
+    Ok(Some(applied))
+}
+
+pub(super) async fn warn(host: &impl Host, id: &str, phase: &str, error: &HostError) {
+    let _ = host
+        .emit(
+            "workspace.sync",
+            json!({
+                "session_id": id, "phase": phase, "level": "warning", "code": error.code
+            }),
+        )
+        .await;
+}
+
+async fn commit_current(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    id: &str,
+    state: &mut BoatSessionState,
+    mut delta: SyncChanges,
+) -> Result<Option<PostExecDelta>, HostError> {
+    if state.revision != delta.revision {
+        delta = collect_sync_changes(host, cfg, &state.sandbox_id).await?;
+        if state.revision != delta.revision {
+            sync::refresh_head(host, id, state, delta.revision.clone()).await?;
+        }
+    }
+    if delta.files.is_empty() && delta.deleted_files.is_empty() {
+        return Ok(None);
+    }
+    commit_delta(host, id, state, delta).await
 }
 
 async fn commit_delta(
@@ -62,9 +94,12 @@ async fn commit_delta(
     id: &str,
     state: &BoatSessionState,
     delta: SyncChanges,
-) -> Option<PostExecDelta> {
+) -> Result<Option<PostExecDelta>, HostError> {
     if !state.hydrated || state.revision != delta.revision || state.diverged_baseline.is_some() {
-        return None;
+        return Err(HostError::new(
+            "boat_busy",
+            "Workspace revision changed during commit",
+        ));
     }
     let expected_hashes = delta
         .files
@@ -80,21 +115,19 @@ async fn commit_delta(
         expected_hashes,
         ..ExecWorkspaceReq::default()
     };
-    let res: ExecWorkspaceRes = call_json(host, services::WORKSPACE, "commit", &request)
-        .await
-        .ok()?;
+    let res: ExecWorkspaceRes = call_json(host, services::WORKSPACE, "commit", &request).await?;
     let modified: BTreeSet<_> = res.modified.into_iter().collect();
     let deleted: BTreeSet<_> = res.deleted.into_iter().collect();
     request.files.retain(|path, _| modified.contains(path));
     request.deleted_files.retain(|path| deleted.contains(path));
     if request.files.is_empty() && request.deleted_files.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(PostExecDelta {
+    Ok(Some(PostExecDelta {
         file_changes: request.files,
         deleted_files: request.deleted_files,
         workspace_committed: true,
-    })
+    }))
 }
 
 async fn advance_baseline(

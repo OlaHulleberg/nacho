@@ -521,11 +521,7 @@ impl Owner {
             }
             Command::Stop { ref vm, ref scope } | Command::Invalidate { ref vm, ref scope } => {
                 let cfg = self.connection(vm, scope)?;
-                if schedule
-                    .leases
-                    .get(vm)
-                    .is_some_and(|l| l.idle_at.is_none() || &l.scope != scope)
-                {
+                if schedule.blocks_stop(vm, scope, now()) {
                     return Err(failure("VM is in use"));
                 }
                 schedule.leases.remove(vm);
@@ -704,7 +700,7 @@ impl Owner {
             return Ok(LeaseCheck::ok());
         }
         if active_turn {
-            lease.keep_alive(now.saturating_add(MAX_OPERATION), now);
+            lease.keep_alive(now);
         }
         lease.expire_with_activity(now, active_turn);
         lease.owner_epoch = next;
