@@ -25,7 +25,7 @@ use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, Justify, LayoutTransition, NodeStyle, SuggestGroup, SurfaceBg,
     TextMotion, TextMotionKind, TextSize, UiActionReq, UiClientContext, UiClientRequest,
-    UiFormFactor, UiMediaRule, UiNode, UiTone,
+    UiFormFactor, UiInput, UiMediaRule, UiNode, UiTone,
 };
 use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
 use serde::Deserialize;
@@ -608,6 +608,7 @@ pub(crate) async fn stage_with_frame_info_preloaded<H: Host>(
     let (node, frame) = finalize_chat_stage(host.events_cache(), StageBuildContext {
         compact: nodes::is_compact(client_context),
         form_factor: client_context.map(|client| client.form_factor).unwrap_or_default(),
+        input: client_context.map(|client| client.input).unwrap_or_default(),
         studio,
         inputs,
         live,
@@ -696,6 +697,7 @@ async fn load_stage_extras<H: Host>(
 struct StageBuildContext {
     compact: bool,
     form_factor: UiFormFactor,
+    input: UiInput,
     studio: StudioState,
     inputs: StageInputs,
     live: LiveDraftState,
@@ -747,12 +749,10 @@ fn finalize_chat_stage(cache: &EventsCache, ctx: StageBuildContext) -> (UiNode, 
     let now_ms = subagents::now_ms();
     let subagents_fp =
         subagents::cache_fingerprint(&ctx.inputs.task_views, &ctx.inputs.expanded_groups, now_ms);
-    let attachment_scope = ctx
-        .inputs
-        .services
-        .file_store
-        .then(|| sid.unwrap_or("default"));
+    let attachment_scope = ctx.inputs.services.file_store.then(|| sid.unwrap_or("default"));
     let composer = ComposerData {
+        form_factor: ctx.form_factor,
+        input: ctx.input,
         context: &ctx.inputs.context,
         runtimes: &ctx.inputs.runtimes,
         providers: &ctx.inputs.providers,

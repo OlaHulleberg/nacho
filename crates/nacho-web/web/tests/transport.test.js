@@ -39,6 +39,9 @@ test("direct transport sends the bearer token and maps 401 to the auth prompt", 
   assert.deepEqual(await transport.fetchSnapshot(), { root: null });
   assert.equal(calls[0].url, "http://host:7420/ui");
   assert.equal(calls[0].init.headers.authorization, "Bearer secret");
+  const client = calls[0].init.headers["x-nacho-ui-client"];
+  assert.ok(client.length <= 512);
+  assert.deepEqual(JSON.parse(client), { os: "web", form_factor: "desktop", input: "pointer", viewport: "wide" });
   assert.equal(transport.authState(), "ready");
 
   await transport.dispatchAction({ surface_id: "s", plugin_id: "p", service: "svc", action_id: "a", payload: { x: 1 } });

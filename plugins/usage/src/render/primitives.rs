@@ -147,6 +147,7 @@ pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
     let children = items
         .into_iter()
         .map(|item| UiNode::ActionButton {
+            hold_menu: Vec::new(),
             id: item.id,
             tooltip: crate::shortcuts::tooltip(&item.action_id, &item.label, item.active),
             label: Some(item.label),

@@ -146,6 +146,12 @@ pub struct DropdownState {
     search: Option<Entity<InputState>>,
 }
 
+#[derive(Default)]
+pub(crate) struct PopupMenus {
+    pub(crate) hold: crate::render_controls::hold_menu::Hold,
+    pub(crate) context: Option<ContextMenuState>,
+}
+
 pub struct NachoApp {
     pub runtime: Arc<tokio::runtime::Runtime>,
     session: Session,
@@ -192,7 +198,7 @@ pub struct NachoApp {
     pub collapsing_disclosures: HashMap<String, u64>,
     pub dropdown: DropdownState,
     pub dropdown_group: HashMap<String, Option<String>>,
-    pub open_context_menu: Option<ContextMenuState>,
+    pub(crate) menus: PopupMenus,
     last_system_titlebar: Option<bool>,
     pub window_drag: DragState,
     pub button_layout: gpui::WindowButtonLayout,
@@ -388,6 +394,7 @@ impl NachoApp {
             if self.width_drag.take().is_some() {
                 cx.notify();
             }
+            self.menus.hold.dismiss(cx);
             self.cancel_lightbox_gesture(cx);
         }
     }
@@ -469,7 +476,7 @@ impl NachoApp {
             collapsing_disclosures: HashMap::new(),
             dropdown: DropdownState::default(),
             dropdown_group: HashMap::new(),
-            open_context_menu: None,
+            menus: Default::default(),
             last_system_titlebar: None,
             window_drag: DragState::Idle,
             focus_handle,
@@ -583,7 +590,8 @@ impl NachoApp {
             visible
                 || self.dropdown.id.is_some()
                 || self.lightbox.is_some()
-                || self.open_context_menu.is_some()
+                || self.menus.hold.active()
+                || self.menus.context.is_some()
                 || self.suggest_popup.is_some(),
         );
         self.layers.finish(window, &self.focus_handle);
@@ -599,6 +607,7 @@ impl NachoApp {
         self.exits.handoffs.begin_frame();
         self.drafts.active.clear();
         self.dropdown.mounted = false;
+        self.menus.hold.mounted = false;
         #[cfg(feature = "desktop")]
         self.ephemeral.begin_frame();
     }
@@ -626,6 +635,9 @@ impl Render for NachoApp {
         self.begin_frame(window, cx);
         let palette = self.palette;
         let (content, overlays) = self.render_content(window, cx);
+        if !self.menus.hold.mounted {
+            self.menus.hold = Default::default();
+        }
         #[cfg(feature = "desktop")]
         self.sync_voice(cx);
         #[cfg(feature = "desktop")]
@@ -650,7 +662,7 @@ impl Render for NachoApp {
             );
         }
         root.text_style().font_fallbacks = Some(crate::theme::emoji::fallbacks());
-        if let Some(menu) = self.open_context_menu.clone() {
+        if let Some(menu) = self.menus.context.clone() {
             let menu = crate::render_layout::render_context_menu_overlay(
                 &menu,
                 palette,

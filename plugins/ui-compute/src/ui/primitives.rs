@@ -73,6 +73,7 @@ impl<'a> Btn<'a> {
 
     pub(crate) fn build(self) -> UiNode {
         UiNode::ActionButton {
+            hold_menu: Vec::new(),
             id: self.id,
             label: self.label,
             icon: self.icon.map(str::to_owned),
@@ -124,6 +125,7 @@ pub(crate) fn segmented(items: Vec<SegItem>) -> UiNode {
     let children = items
         .into_iter()
         .map(|item| UiNode::ActionButton {
+            hold_menu: Vec::new(),
             id: item.id,
             label: Some(item.label),
             icon: None,

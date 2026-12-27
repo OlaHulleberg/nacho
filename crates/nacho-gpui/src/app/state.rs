@@ -296,7 +296,7 @@ impl NachoApp {
             return;
         }
         self.dropdown = Default::default();
-        self.open_context_menu = None;
+        self.menus = Default::default();
         self.lightbox = Some(LightboxState::new(images, index));
         cx.notify();
     }
@@ -480,6 +480,7 @@ impl NachoApp {
             self.close_dropdown(cx);
             return;
         }
+        self.menus = Default::default();
         self.dropdown.exit = None;
         self.dropdown.closing = None;
         self.dropdown.opener = window.focused(cx);
@@ -544,7 +545,8 @@ impl NachoApp {
         cx: &mut Context<Self>,
     ) {
         self.dropdown = Default::default();
-        self.open_context_menu = Some(ContextMenuState {
+        self.menus = Default::default();
+        self.menus.context = Some(ContextMenuState {
             id,
             position,
             items,
@@ -553,7 +555,7 @@ impl NachoApp {
     }
 
     pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
-        if self.open_context_menu.take().is_some() {
+        if self.menus.context.take().is_some() {
             cx.notify();
         }
     }

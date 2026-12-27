@@ -133,6 +133,7 @@ fn git_identity_actions(view: &GithubCloudAccountView) -> Vec<UiNode> {
         "expected_git_identity_revision": view.git_identity_revision
     });
     let mut actions = vec![UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "github-git-identity-save".to_owned(),
         label: Some("Save identity".to_owned()),
         icon: None,
@@ -148,6 +149,7 @@ fn git_identity_actions(view: &GithubCloudAccountView) -> Vec<UiNode> {
     }];
     if view.git_name_override.is_some() || view.git_email_override.is_some() {
         actions.push(UiNode::ActionButton {
+            hold_menu: Vec::new(),
             id: "github-git-identity-reset".to_owned(),
             label: Some("Use GitHub defaults".to_owned()),
             icon: None,
@@ -423,6 +425,7 @@ pub(super) fn cloud_policy_label(policy: GithubCloudWritePolicy) -> &'static str
 
 fn cloud_action_button(id: &str, label: &str, action: &str, payload: Value) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: id.to_owned(),
         label: Some(label.to_owned()),
         icon: None,
@@ -448,6 +451,7 @@ fn gh_cli_button(view: &GithubCloudAccountView) -> UiNode {
 
 fn device_start_button(view: &GithubCloudAccountView) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "github-device-start".to_owned(),
         label: Some("Connect with GitHub".to_owned()),
         icon: Some("github".to_owned()),
@@ -465,6 +469,7 @@ fn device_start_button(view: &GithubCloudAccountView) -> UiNode {
 
 fn device_check_button(view: &GithubCloudAccountView) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "github-device-check".to_owned(),
         label: Some("Check connection".to_owned()),
         icon: Some("refresh-cw".to_owned()),
@@ -482,6 +487,7 @@ fn device_check_button(view: &GithubCloudAccountView) -> UiNode {
 
 fn device_copy_button(code: &str) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "github-device-copy".to_owned(),
         label: Some("Copy code".to_owned()),
         icon: Some("copy".to_owned()),
@@ -499,6 +505,7 @@ fn device_copy_button(code: &str) -> UiNode {
 
 fn device_cancel_button(view: &GithubCloudAccountView) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "github-device-cancel".to_owned(),
         label: Some("Cancel".to_owned()),
         icon: None,
@@ -516,6 +523,7 @@ fn device_cancel_button(view: &GithubCloudAccountView) -> UiNode {
 
 fn device_open_button(url: &str) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "github-device-open".to_owned(),
         label: Some("Open browser".to_owned()),
         icon: Some("external-link".to_owned()),
@@ -537,6 +545,7 @@ fn gh_cli_action_button(
     variant: ButtonVariant,
 ) -> UiNode {
     UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "github-cloud-gh-cli".to_owned(),
         label: Some(label.to_owned()),
         icon: Some("terminal".to_owned()),
@@ -569,6 +578,7 @@ fn token_form(view: &GithubCloudAccountView, primary: bool) -> UiNode {
         submit_action: None,
     };
     let connect = UiNode::ActionButton {
+        hold_menu: Vec::new(),
         id: "github-cloud-connect".to_owned(),
         label: Some(
             if view.connected {

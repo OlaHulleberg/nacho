@@ -64,8 +64,11 @@ pub(super) async fn workspace_files<H: Host>(
         .collect()
 }
 
-pub(super) fn placeholder(running: bool, groups: &[SuggestGroup]) -> &'static str {
+pub(super) fn placeholder(running: bool, touch: bool, groups: &[SuggestGroup]) -> &'static str {
     if running {
+        if touch {
+            return "Steer, or hold send for options…";
+        }
         return "Enter steers · Tab queues…";
     }
     let has = |trigger| {
