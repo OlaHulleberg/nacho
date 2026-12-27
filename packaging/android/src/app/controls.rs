@@ -121,9 +121,10 @@ impl Render for Bootstrap {
                 self.sign_out(&session.origin, cx).into_any_element()
             }
             Launch::Ready(session) => {
-                session
-                    .view
-                    .update(cx, |view, cx| view.set_viewport_insets(insets, cx));
+                session.view.update(cx, |view, cx| {
+                    view.set_viewport_insets(insets, cx);
+                    view.set_system_gesture_insets(ime::system_gesture_insets(), cx);
+                });
                 return root.child(
                     div()
                         .flex_1()
