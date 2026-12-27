@@ -287,7 +287,7 @@ fn stale_receipts_do_not_clear_followup_results() {
             .contains("completed")
     );
     assert!(!run(store::set_reminded(&host, &entries[0], true)));
-    run(tasks::sync_task_on_turn_start(&host, child));
+    run(tasks::sync_task_on_turn_start(&host, child)).unwrap();
     run(tasks::sync_task_on_session_done(
         &host,
         child,
@@ -411,7 +411,7 @@ fn cancelling_a_subtree_never_enqueues_mail_for_its_cancelled_parent() {
 }
 
 #[test]
-fn mid_turn_failure_commits_delivery_while_turn_busy_rearms() {
+fn non_busy_parent_wake_failure_rearms_delivery() {
     let host = FakeHost::with_executor();
     let parent = "crash-parent";
     host.provider_fail_sessions
@@ -422,17 +422,25 @@ fn mid_turn_failure_commits_delivery_while_turn_busy_rearms() {
     flush(&host);
     let task_id = first["task"]["task_id"].as_str().unwrap();
     let stored = run(store::load_task(&host, task_id)).unwrap().unwrap();
-    assert!(stored.delivered);
-    assert!(
+    assert!(!stored.delivered);
+    assert_eq!(
         run(store::load_pending_wakeups(&host, parent))
             .unwrap()
-            .is_empty()
+            .len(),
+        1
     );
+    host.provider_fail_sessions.lock().unwrap().clear();
     assert_eq!(
         run(tasks::recover_pending(&host)).unwrap()["wakeups_retried"],
-        0
+        1
     );
-
+    flush(&host);
+    assert!(
+        run(store::load_task(&host, task_id))
+            .unwrap()
+            .unwrap()
+            .delivered
+    );
     let busy_parent = "busy-parent";
     host.fail_sessions
         .lock()
@@ -567,4 +575,281 @@ fn task_lists_follow_creation_even_when_start_and_status_change() {
         );
         assert_eq!(views.tasks[0].created_seq, 1);
     }
+}
+
+fn checkpoint(host: &FakeHost, child: &str, phase: Value) {
+    host.checkpoints.lock().unwrap().insert(
+        child.into(),
+        json!({
+        "session_id":child,"turn_id":1,"step":1,"max_steps":8,"messages":[],
+        "model_config":{"provider":"mock","model":"mock-model"},"phase":phase
+        }),
+    );
+}
+
+fn stuck(host: &FakeHost, parent: &str) -> (String, String) {
+    let task = invoke(
+        host,
+        parent,
+        "delegate_task",
+        json!({"task":"Review","provider_id":"mock"}),
+    );
+    host.spawn_calls.lock().unwrap().clear();
+    let id = task["task"]["task_id"].as_str().unwrap();
+    let child = task["task"]["child_session_id"].as_str().unwrap();
+    checkpoint(
+        host,
+        child,
+        json!({"phase":"completed","answer":"Recovered"}),
+    );
+    for key in ["executing", "exec_claim"] {
+        host.kv.lock().unwrap().insert(
+            ("orchestration_meta".into(), format!("{key}:{id}")),
+            json!(true),
+        );
+    }
+    (id.into(), child.into())
+}
+
+fn status(host: &FakeHost, id: &str) -> Value {
+    call_orch(host, "task_status", json!({"task_id":id}))
+}
+
+#[test]
+fn recovered_completion_settles_stale_executing_task() {
+    let host = FakeHost::with_executor();
+    let (id, child) = stuck(&host, "old-execution");
+    let done = || {
+        run(tasks::sync_task_on_session_done(
+            &host,
+            &child,
+            &json!({"turn_id":1,"answer":"fallback"}),
+        ))
+    };
+    done();
+    let task = status(&host, &id);
+    assert_eq!(task["task"]["summary"], "Recovered");
+    assert!(!run(store::is_task_executing(&host, &id)).unwrap());
+    done();
+    assert_eq!(task, status(&host, &id));
+    assert_eq!(host.spawn_calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn reconcile_heals_legacy_stuck_task_on_status_and_list() {
+    let host = FakeHost::with_executor();
+    let (id, _) = stuck(&host, "legacy-status");
+    assert_eq!(status(&host, &id)["task"]["work_state"], "result_available");
+    let (other, _) = stuck(&host, "legacy-list");
+    let list: Value = call_orch(&host, "list_task_views", json!({}));
+    assert!(
+        list["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["task_id"] == other && t["work_state"] == "result_available")
+    );
+}
+
+#[test]
+fn reconcile_skips_running_child_and_pending_approval() {
+    let host = FakeHost::with_executor();
+    let (id, child) = stuck(&host, "approval");
+    host.running_sessions.lock().unwrap().push(child.clone());
+    assert_eq!(status(&host, &id)["task"]["work_state"], "working");
+    host.running_sessions.lock().unwrap().clear();
+    checkpoint(
+        &host,
+        &child,
+        json!({"phase":"pending_approval","call_id":"a","request_id":"b"}),
+    );
+    run(tasks::recover_pending(&host)).unwrap();
+    assert_eq!(status(&host, &id)["task"]["work_state"], "working");
+    assert!(host.spawn_calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stale_claim_resumes_nonterminal_checkpoint_without_duplicate_prompt() {
+    let host = FakeHost::with_executor();
+    let (id, child) = stuck(&host, "resume");
+    checkpoint(&host, &child, json!({"phase":"pending_model"}));
+    host.running_sessions.lock().unwrap().push("resume".into());
+    run(tasks::recover_pending(&host)).unwrap();
+    flush(&host);
+    assert_eq!(*host.resumes.lock().unwrap(), [child]);
+    assert!(host.run_turns.lock().unwrap().is_empty());
+    assert_eq!(status(&host, &id)["task"]["summary"], "Resumed");
+}
+
+#[test]
+fn late_completion_from_old_turn_is_ignored_after_followup_start() {
+    let host = FakeHost::with_executor();
+    let (id, child) = stuck(&host, "late");
+    status(&host, &id);
+    run(tasks::sync_task_on_turn_start(&host, &child)).unwrap();
+    run(tasks::sync_task_on_session_done(
+        &host,
+        &child,
+        &json!({"turn_id":1,"answer":"stale"}),
+    ));
+    assert_eq!(status(&host, &id)["task"]["work_state"], "working");
+}
+
+#[test]
+fn followup_to_previously_stuck_subagent_reconciles_then_runs() {
+    let host = FakeHost::with_executor();
+    let (id, child) = stuck(&host, "new-work");
+    host.running_sessions
+        .lock()
+        .unwrap()
+        .push("new-work".into());
+    invoke(
+        &host,
+        "new-work",
+        "send_to_thread",
+        json!({"thread_id":child,"message":"More"}),
+    );
+    assert_eq!(status(&host, &id)["task"]["summary"], "Recovered");
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap()[0].session_id, child);
+    assert_ne!(status(&host, &id)["task"]["summary"], "Recovered");
+    assert_eq!(status(&host, &id)["task"]["work_state"], "result_available");
+}
+
+#[test]
+fn lost_mailbox_wake_is_rearmed_by_reconcile() {
+    let host = FakeHost::with_executor();
+    let (id, child) = stuck(&host, "lost-mail");
+    invoke(
+        &host,
+        "lost-mail",
+        "send_to_thread",
+        json!({"thread_id":child,"message":"More"}),
+    );
+    host.spawn_calls.lock().unwrap().clear();
+    run(crate::mailbox::claim_wake(&host, &child))
+        .unwrap()
+        .unwrap();
+    host.kv
+        .lock()
+        .unwrap()
+        .get_mut(&("orchestration_mailbox".into(), child.clone()))
+        .unwrap()["claimed_at_ms"] = json!(1);
+    run(tasks::recover_pending(&host)).unwrap();
+    assert!(run(crate::mailbox::wake_pending(&host, &child)).unwrap());
+    assert!(host.has_scheduled_turn(&child));
+    assert_eq!(status(&host, &id)["task"]["summary"], "Recovered");
+}
+
+#[test]
+fn settled_undelivered_task_repairs_missing_outbox_entry() {
+    let host = FakeHost::with_executor();
+    let (id, _) = stuck(&host, "repair");
+    status(&host, &id);
+    host.kv
+        .lock()
+        .unwrap()
+        .retain(|(ns, _), _| ns != "orchestration_pending");
+    run(tasks::recover_pending(&host)).unwrap();
+    assert_eq!(
+        run(store::load_pending_wakeups(&host, "repair"))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn completion_notice_counts_only_live_siblings() {
+    let host = FakeHost::with_executor();
+    let (id, _) = stuck(&host, "siblings");
+    stuck(&host, "siblings");
+    let (_, child) = stuck(&host, "siblings");
+    host.running_sessions.lock().unwrap().push(child);
+    status(&host, &id);
+    run(tasks::try_wake_parent(&host, "siblings"));
+    assert!(
+        host.run_turns.lock().unwrap()[0]
+            .prompt
+            .contains("1 other delegated")
+    );
+}
+
+#[test]
+fn waiting_for_children_parent_settles_after_last_child_reconcile() {
+    let host = FakeHost::with_executor();
+    let (id, child) = stuck(&host, "nested");
+    stuck(&host, &child);
+    run(tasks::sync_task_on_session_done(
+        &host,
+        &child,
+        &json!({"turn_id":1}),
+    ));
+    assert_eq!(
+        run(store::load_task(&host, &id))
+            .unwrap()
+            .unwrap()
+            .work_state,
+        WorkState::WaitingForChildren
+    );
+    assert_eq!(status(&host, &id)["task"]["work_state"], "result_available");
+    assert_eq!(
+        run(store::load_pending_wakeups(&host, "nested"))
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn timer_retries_are_coalesced_detached_and_back_off() {
+    let host = FakeHost::with_executor();
+    let (id, _) = stuck(&host, "timers");
+    status(&host, &id);
+    status(&host, &id);
+    let wake = || {
+        host.timers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["topic"] == tasks::timers::WAKE)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(wake().len(), 1);
+    for (attempt, delay) in [250, 1000, 5000, 15000, 30000, 30000]
+        .into_iter()
+        .enumerate()
+    {
+        let timer = &wake()[attempt];
+        assert_eq!(timer["delay_ms"], delay);
+        run(tasks::timers::handle(
+            &host,
+            tasks::timers::WAKE,
+            &timer["payload"],
+        ));
+        assert!(host.run_turns.lock().unwrap().is_empty());
+    }
+    flush(&host);
+    assert_eq!(host.run_turns.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn interrupted_followup_restores_the_prior_result_after_grace() {
+    let host = FakeHost::with_executor();
+    let (id, child) = stuck(&host, "interrupted");
+    status(&host, &id);
+    run(tasks::sync_task_on_turn_start(&host, &child)).unwrap();
+    assert_eq!(status(&host, &id)["task"]["work_state"], "working");
+    for prefix in ["exec_claim", "exec_lease"] {
+        host.kv
+            .lock()
+            .unwrap()
+            .get_mut(&("orchestration_meta".into(), format!("{prefix}:{id}")))
+            .unwrap()["started_at_ms"] = json!(1);
+    }
+    let restored = status(&host, &id);
+    assert_eq!(restored["task"]["summary"], "Recovered");
+    assert_eq!(restored["task"]["delivered"], false);
+    assert!(host.run_turns.lock().unwrap().is_empty());
 }

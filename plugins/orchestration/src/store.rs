@@ -168,6 +168,7 @@ pub(crate) async fn descendants_of<H: Host>(
     Ok(descendants)
 }
 
+#[cfg(test)]
 pub(crate) async fn set_task_executing<H: Host>(
     host: &H,
     task_id: &str,
@@ -190,25 +191,8 @@ pub(crate) async fn set_task_executing<H: Host>(
     }
 }
 
-pub(crate) async fn claim_task_executing<H: Host>(
-    host: &H,
-    task_id: &str,
-) -> Result<bool, HostError> {
-    let request = KvComparePutReq {
-        write: KvPutReq {
-            namespace: NAMESPACE_META.to_owned(),
-            key: format!("executing:{task_id}"),
-            value: json!(true),
-        },
-        expected: None,
-    };
-    call_json(host, services::STORAGE, "kv_compare_put", &request).await
-}
-
-pub(crate) async fn is_task_executing<H: Host>(
-    host: &H,
-    task_id: &str,
-) -> Result<bool, HostError> {
+#[cfg(test)]
+pub(crate) async fn is_task_executing<H: Host>(host: &H, task_id: &str) -> Result<bool, HostError> {
     let req = KvGetReq {
         namespace: NAMESPACE_META.to_owned(),
         key: format!("executing:{task_id}"),
@@ -217,31 +201,81 @@ pub(crate) async fn is_task_executing<H: Host>(
     Ok(res.value.is_some())
 }
 
-pub(crate) async fn claim_task_execution<H: Host>(
-    host: &H,
-    task_id: &str,
-) -> Result<bool, HostError> {
-    let request = KvComparePutReq {
-        write: KvPutReq {
-            namespace: NAMESPACE_META.to_owned(),
-            key: format!("exec_claim:{task_id}"),
-            value: json!(true),
-        },
-        expected: None,
-    };
-    call_json(host, services::STORAGE, "kv_compare_put", &request).await
-}
-
-pub(crate) async fn is_task_claimed<H: Host>(
-    host: &H,
-    task_id: &str,
-) -> Result<bool, HostError> {
+pub(crate) async fn meta(host: &impl Host, key: &str) -> Result<Option<Value>, HostError> {
     let req = KvGetReq {
-        namespace: NAMESPACE_META.to_owned(),
-        key: format!("exec_claim:{task_id}"),
+        namespace: NAMESPACE_META.into(),
+        key: key.into(),
     };
     let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
-    Ok(res.value.is_some())
+    Ok(res.value)
+}
+
+pub(crate) async fn compare_meta(
+    host: &impl Host,
+    key: &str,
+    expected: Option<Value>,
+    value: Value,
+) -> Result<bool, HostError> {
+    let req = KvComparePutReq {
+        expected,
+        write: KvPutReq {
+            namespace: NAMESPACE_META.into(),
+            key: key.into(),
+            value,
+        },
+    };
+    call_json(host, services::STORAGE, "kv_compare_put", &req).await
+}
+
+pub(crate) async fn remove_meta(
+    host: &impl Host,
+    key: &str,
+    expected: Value,
+) -> Result<(), HostError> {
+    if compare_meta(
+        host,
+        key,
+        Some(expected),
+        json!({"releasing":true,"started_at_ms":host.now_ms()}),
+    )
+    .await?
+    {
+        let req = KvDeleteReq {
+            namespace: NAMESPACE_META.into(),
+            key: key.into(),
+        };
+        call_void(host, services::STORAGE, "kv_delete", &req).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn replace_task(
+    host: &impl Host,
+    old: &DelegatedTask,
+    new: &DelegatedTask,
+) -> Result<bool, HostError> {
+    let req = KvGetReq {
+        namespace: NAMESPACE_TASKS.into(),
+        key: old.task_id.clone(),
+    };
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
+    let Some(raw) = res.value else {
+        return Ok(false);
+    };
+    if raw["updated_seq"] != old.updated_seq
+        || raw["delivered"].as_bool().unwrap_or_default() != old.delivered
+    {
+        return Ok(false);
+    }
+    let req = KvComparePutReq {
+        expected: Some(raw),
+        write: KvPutReq {
+            namespace: NAMESPACE_TASKS.into(),
+            key: old.task_id.clone(),
+            value: encode(new)?,
+        },
+    };
+    call_json(host, services::STORAGE, "kv_compare_put", &req).await
 }
 
 fn wakeup_prefix(parent_session_id: &str) -> String {
@@ -378,17 +412,6 @@ pub(crate) async fn mark_delivered(
         key: task.task_id.clone(),
     };
     update_flag(host, key, task.updated_seq, "delivered", true).await
-}
-
-pub(crate) async fn unmark_delivered(
-    host: &impl Host,
-    task: &DelegatedTask,
-) -> Result<bool, HostError> {
-    let key = KvGetReq {
-        namespace: NAMESPACE_TASKS.to_owned(),
-        key: task.task_id.clone(),
-    };
-    update_flag(host, key, task.updated_seq, "delivered", false).await
 }
 
 pub(crate) async fn list_pending_parents<H: Host>(host: &H) -> Result<Vec<String>, HostError> {

@@ -742,13 +742,18 @@ pub(crate) async fn session_checkpoint<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Option<LoopCheckpoint> {
+    try_checkpoint(host, session_id).await.ok().flatten()
+}
+
+pub(crate) async fn try_checkpoint(
+    host: &impl Host,
+    session_id: &str,
+) -> Result<Option<LoopCheckpoint>, HostError> {
     let req = CheckpointGetReq {
-        session_id: session_id.to_owned(),
+        session_id: session_id.into(),
     };
-    let res: CheckpointGetRes = call_json(host, services::SESSION, "get_checkpoint", &req)
-        .await
-        .ok()?;
-    serde_json::from_value::<LoopCheckpoint>(res.checkpoint?).ok()
+    let res: CheckpointGetRes = call_json(host, services::SESSION, "get_checkpoint", &req).await?;
+    res.checkpoint.map(crate::host::decode).transpose()
 }
 
 pub(crate) async fn session_waiting_approval<H: Host>(host: &H, session_id: &str) -> bool {
@@ -1103,6 +1108,25 @@ pub(crate) async fn run_session_turn<H: Host>(
             call_json(host, services::LOOP, "run_turn", &request).await
         }
         Err(error) => Err(error),
+    }
+}
+
+pub(crate) async fn resume_session_turn(
+    host: &impl Host,
+    session_id: &str,
+) -> Result<TurnRes, HostError> {
+    let request = nacho_contracts::agent::ResumeReq {
+        session_id: session_id.to_owned(),
+        step_budget: None,
+    };
+    match call_json(host, services::RUNTIMES, "resume", &request).await {
+        Err(error) if service_unavailable(&error) => {
+            if let Some(future) = host.resume_local_turn(request.clone()) {
+                return future.await;
+            }
+            call_json(host, services::LOOP, "resume", &request).await
+        }
+        result => result,
     }
 }
 

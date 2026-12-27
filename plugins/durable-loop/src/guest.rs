@@ -59,6 +59,7 @@ impl NachoPlugin for DurableLoopPlugin {
         let _ = ctx.intercept(nacho_contracts::topics::AGENT_INPUT_DELIVERY, 0)?;
         let _ = ctx.subscribe(api::APPROVAL_RESUME_TOPIC);
         let _ = ctx.subscribe(api::FOLLOWUP_RESUME_TOPIC);
+        let _ = ctx.subscribe(api::EXTERNAL_RECOVERY_TOPIC)?;
         let _ = ctx.provide_service(services::LOOP)?;
         poll_once(api::mount(&host))?.map_err(plugin_error)?;
         Ok(())

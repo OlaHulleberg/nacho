@@ -100,6 +100,11 @@ pub(crate) async fn handle_event<H: Host>(
 ) -> Result<(), HostError> {
     if topic == APPROVAL_RESUME_TOPIC || topic == EXTERNAL_RECOVERY_TOPIC {
         let request: ResumeReq = decode(payload)?;
+        if topic == EXTERNAL_RECOVERY_TOPIC
+            && !store::is_recovering(host, &request.session_id).await
+        {
+            return Ok(());
+        }
         let _ = driver::resume(host, request).await?;
         return Ok(());
     }

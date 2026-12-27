@@ -1141,12 +1141,44 @@ impl NachoSessionDo {
                 if recover_orch {
                     self.orchestration_recovered.set(true);
                 }
-                self.state
-                    .wait_until(run_alarm_timers(kernel, timers, recover_orch));
+                self.dispatch_alarm_timers(kernel, timers, recover_orch);
             }
         }
         Ok(())
     }
+    fn dispatch_alarm_timers(
+        &self,
+        kernel: Kernel,
+        mut timers: Vec<ScheduleTimerReq>,
+        recover: bool,
+    ) {
+        timers.retain(|timer| {
+            if !matches!(
+                timer.topic.as_str(),
+                approval_resume::EXTERNAL_RECOVERY_TOPIC
+                    | "orchestration.wake_parent"
+                    | "orchestration.reconcile"
+            ) {
+                return true;
+            }
+            let kernel = kernel.clone();
+            let timer = timer.clone();
+            self.state.wait_until(async move {
+                emit_alarm_timer(&kernel, timer).await;
+            });
+            false
+        });
+        if recover {
+            let kernel = kernel.clone();
+            self.state.wait_until(async move {
+                recover_orchestration(&kernel).await;
+            });
+        }
+        if !timers.is_empty() {
+            self.state.wait_until(run_alarm_timers(kernel, timers));
+        }
+    }
+
     fn owns_name(&self, name: &str) -> bool {
         self.env
             .durable_object(SESSION_BINDING)
@@ -1805,26 +1837,23 @@ async fn process_approval_resume(task: ResumeTask) {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn run_alarm_timers(
-    kernel: Kernel,
-    timers: Vec<nacho_contracts::timer::ScheduleTimerReq>,
-    recovering: bool,
-) {
+async fn emit_alarm_timer(kernel: &Kernel, timer: ScheduleTimerReq) {
+    let active = kernel.status().plugins.into_iter().any(|plugin| {
+        plugin.id == timer.owner_plugin_id && plugin.state == nacho_kernel::PluginState::Active
+    });
+    if active && let Ok(data) = Payload::json(&timer.payload) {
+        let _ = kernel.emit(&timer.topic, data).await;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn run_alarm_timers(kernel: Kernel, timers: Vec<ScheduleTimerReq>) {
     let _ = crate::deadline::within(alarm::ALARM_BUDGET_MS, async {
         if timers.iter().any(|t| t.owner_plugin_id == "nacho.automations") {
             hydrate_session_providers(&kernel).await;
         }
         for timer in timers {
-            let active = kernel.status().plugins.into_iter().any(|plugin| {
-                plugin.id == timer.owner_plugin_id
-                    && plugin.state == nacho_kernel::PluginState::Active
-            });
-            if active && let Ok(data) = Payload::json(&timer.payload) {
-                let _ = kernel.emit(&timer.topic, data).await;
-            }
-        }
-        if recovering {
-            recover_orchestration(&kernel).await;
+            emit_alarm_timer(&kernel, timer).await;
         }
     })
     .await;

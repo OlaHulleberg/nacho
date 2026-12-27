@@ -571,7 +571,7 @@ async fn on_assistant_prelude<H: Host>(
     checkpoint: &LoopCheckpoint,
     content: String,
 ) -> Result<(), HostError> {
-    let event = json!({"role": "assistant", "content": &content});
+    let event = json!({"turn_id":checkpoint.turn_id,"role": "assistant", "content": &content});
     store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
     emit_ui(host, checkpoint).await;
     Ok(())
@@ -605,7 +605,7 @@ async fn on_done<H: Host>(
     answer: String,
 ) -> Result<(), HostError> {
     if !answer.trim().is_empty() {
-        let event = json!({"role": "assistant", "content": &answer});
+        let event = json!({"turn_id":checkpoint.turn_id,"role": "assistant", "content": &answer});
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
     }
     if !store::is_cancelled(host, &checkpoint.session_id).await

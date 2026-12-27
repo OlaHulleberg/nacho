@@ -783,3 +783,34 @@ fn model_notices_follow_the_last_message_or_tool_result_without_entering_history
     let saved = compact_tests::stored_checkpoint(&host);
     assert!(saved.messages.iter().all(|msg| !msg.content.contains("Notice")));
 }
+
+#[allow(clippy::unwrap_used)]
+fn assert_turn_events(host: &FakeHost, id: u64) {
+    let events = host.events.lock().unwrap();
+    let (_, payload) = events
+        .iter()
+        .find(|(kind, _)| kind == "assistant_message")
+        .unwrap();
+    assert_eq!(payload["turn_id"], id);
+    assert_eq!(host.done_events.lock().unwrap()[0]["turn_id"], id);
+}
+
+#[test]
+fn assistant_message_and_done_identify_the_same_turn() {
+    let host = FakeHost::default();
+    host.completions
+        .lock()
+        .unwrap()
+        .push_back(response("finished", vec![]));
+    let turn = block_on(driver::run_turn(&host, request(4, None))).unwrap();
+    assert_turn_events(&host, turn.turn_id);
+}
+
+#[test]
+fn orphaned_external_recovery_cannot_keep_a_finished_session_running() {
+    let host = FakeHost::default();
+    block_on(store::mark_external_recovering(&host, "orphan", 1, "retry"));
+    block_on(store::reset_stale_running(&host));
+    assert!(!block_on(store::is_recovering(&host, "orphan")));
+    assert!(block_on(store::status(&host, "orphan")).is_ok_and(|status| !status.running));
+}

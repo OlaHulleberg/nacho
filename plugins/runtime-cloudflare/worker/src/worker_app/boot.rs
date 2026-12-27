@@ -117,6 +117,21 @@ impl BackgroundExecutor for WorkerExecutor {
         js_sys::Date::now() as u64
     }
 
+    fn resume_local_turn(
+        &self,
+        request: nacho_contracts::agent::ResumeReq,
+    ) -> Option<BoxFuture<'static, Result<nacho_contracts::agent::TurnRes, KernelError>>> {
+        let turns = self.turns.clone();
+        let kernel = self.kernel.clone();
+        Some(Box::pin(async move {
+            let session_id = request.session_id.clone();
+            let payload = Payload::json(&request)?;
+            let output = turns
+                .run_logical_turn(&kernel, &session_id, "resume", payload)
+                .await?;
+            output.parse_json()
+        }))
+    }
     fn run_local_turn(
         &self,
         request: nacho_contracts::agent::RunTurnReq,

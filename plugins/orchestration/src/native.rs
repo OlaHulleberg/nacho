@@ -18,6 +18,12 @@ pub trait BackgroundExecutor: Send + Sync + 'static {
     fn spawn(&self, fut: BoxFuture<'static, ()>);
     fn sleep_ms(&self, ms: u64) -> BoxFuture<'static, ()>;
     fn now_ms(&self) -> u64;
+    fn resume_local_turn(
+        &self,
+        _request: nacho_contracts::agent::ResumeReq,
+    ) -> Option<BoxFuture<'static, Result<nacho_contracts::agent::TurnRes, KernelError>>> {
+        None
+    }
     fn run_local_turn(
         &self,
         _request: nacho_contracts::agent::RunTurnReq,
@@ -214,6 +220,14 @@ impl Host for ContextHost {
         }
     }
 
+    fn resume_local_turn<'a>(
+        &'a self,
+        request: nacho_contracts::agent::ResumeReq,
+    ) -> Option<HostFuture<'a, Result<nacho_contracts::agent::TurnRes, HostError>>> {
+        let fut = self.executor.as_ref()?.resume_local_turn(request)?;
+        Some(Box::pin(async move { fut.await.map_err(host_error) }))
+    }
+
     fn run_local_turn<'a>(
         &'a self,
         request: nacho_contracts::agent::RunTurnReq,
@@ -350,6 +364,8 @@ impl PluginInstance for OrchestrationNativePlugin {
             let _ = ctx.provide_service(services::ORCHESTRATION)?;
             let _ = ctx.intercept(topics::AGENT_MODEL_NOTICES, 0)?;
             let _ = ctx.subscribe(topics::AGENT_DONE)?;
+            let _ = ctx.subscribe(tasks::timers::WAKE)?;
+            let _ = ctx.subscribe(tasks::timers::RECONCILE)?;
             let _ = ctx.subscribe(topics::SESSION_EVENT)?;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx.clone());
             let host = self.host(ctx);
@@ -410,7 +426,13 @@ impl PluginInstance for OrchestrationNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         let ctx = self.context();
         Box::pin(async move {
-            if topic != topics::AGENT_DONE && topic != topics::SESSION_EVENT {
+            if !matches!(
+                topic,
+                topics::AGENT_DONE
+                    | topics::SESSION_EVENT
+                    | tasks::timers::WAKE
+                    | tasks::timers::RECONCILE
+            ) {
                 return Ok(());
             }
             let Ok(ctx) = ctx else {
@@ -420,7 +442,9 @@ impl PluginInstance for OrchestrationNativePlugin {
                 return Ok(());
             };
             let host = self.host(ctx);
-            handle_event(&host, topic, &value).await;
+            if !tasks::timers::handle(&host, topic, &value).await {
+                handle_event(&host, topic, &value).await;
+            }
             Ok(())
         })
     }

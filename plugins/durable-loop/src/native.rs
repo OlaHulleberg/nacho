@@ -185,6 +185,7 @@ impl PluginInstance for DurableLoopNativePlugin {
                 .intercept(nacho_contracts::topics::AGENT_INPUT_DELIVERY, 0)?;
             let _ = host.ctx.subscribe(api::APPROVAL_RESUME_TOPIC)?;
             let _ = host.ctx.subscribe(api::FOLLOWUP_RESUME_TOPIC)?;
+            let _ = host.ctx.subscribe(api::EXTERNAL_RECOVERY_TOPIC)?;
             let _ = host.ctx.provide_service(services::LOOP)?;
             api::mount(&host).await.map_err(kernel_error)
         })
