@@ -189,7 +189,7 @@ fn drawer_carries_layout_transition_without_lag_or_drift(cx: &mut TestAppContext
         {"type":"box","style":{
             "key":"sidebar-archived-count","layout_transition":{"duration_ms":160},
             "position":{"kind":"absolute","left":272,"top":12},
-            "width":24,"height":20,"colors":{"bg":"#0000ff"}
+            "width":24,"height":20,"colors":{"bg":"#ffff00"}
         }}
     ]);
     let (view, cx) = mount(cx, serde_json::from_value(tree).unwrap());
@@ -212,7 +212,7 @@ fn drawer_carries_layout_transition_without_lag_or_drift(cx: &mut TestAppContext
                     .unwrap()
             };
             let panel = quad(0xff0000);
-            let badge = quad(0x0000ff);
+            let badge = quad(0xffff00);
             let x = panel.bounds.origin.x.as_f32();
             assert_eq!(
                 badge.bounds.origin.x.as_f32() - x,
