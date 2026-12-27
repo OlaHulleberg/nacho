@@ -252,7 +252,13 @@ async fn paired_upgrade_retires_legacy_runtime_across_restarts() -> TestResult {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};
 
+    use std::fmt::Write;
+
     let bytes = common::build_wasm("crates/nacho-host-local/tests/fixtures/legacy-runtime")?;
+    let mut sha256 = String::new();
+    for byte in Sha256::digest(&bytes) {
+        write!(sha256, "{byte:02x}")?;
+    }
     for contracts in [Some("0.1.0"), None] {
         let label = contracts.unwrap_or("legacy");
         let dir = std::env::temp_dir().join(format!("upgrade-{label}-{}", std::process::id()));
@@ -261,7 +267,7 @@ async fn paired_upgrade_retires_legacy_runtime_across_restarts() -> TestResult {
         let token = format!("ndev_{}", "c".repeat(64));
         seed_profile(&db, "https://phone.invalid", &token)?;
         let mut record = json!({"plugin_id":RUNTIME,"wasm_base64":STANDARD.encode(&bytes),
-            "sha256":format!("{:x}", Sha256::digest(&bytes)), "size_bytes":bytes.len()});
+            "sha256":sha256, "size_bytes":bytes.len()});
         if let Some(version) = contracts {
             record["contracts_version"] = json!(version);
         }

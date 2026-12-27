@@ -333,3 +333,34 @@ fn warming_namespace_preserves_concurrent_writes() {
     assert_eq!(get(&storage, "lazy", "a"), Some(json!(3)));
     assert_eq!(get(&storage, "lazy", "b"), Some(json!(2)));
 }
+
+#[tokio::test]
+async fn first_ephemeral_writes_keep_the_caller_lease() {
+    use nacho_kernel::{Kernel, dispatch::in_plugin_scope};
+
+    let kernel = Kernel::new();
+    let storage = Arc::new(SqliteStoragePlugin::in_memory().unwrap());
+    kernel
+        .register_plugin(storage.clone(), Payload::empty())
+        .await
+        .unwrap();
+    let caller = Caller::Plugin("test.writer".into());
+    for method in ["kv_put", "kv_compare_put"] {
+        let query = Payload::json(&json!({"namespace":method,"key":"lease"})).unwrap();
+        let read = || async {
+            kernel
+                .call_service(services::STORAGE, "kv_get", query.clone())
+                .await
+                .unwrap()
+                .parse_json::<KvGetRes>()
+                .unwrap()
+                .value
+        };
+        in_plugin_scope("test.writer", async {
+            let req = json!({"namespace":method,"key":"lease","expected":null,"value":42,"ephemeral":true,"lease":{}});
+            kernel.forward_service(&caller,services::STORAGE,method,Payload::json(&req).unwrap()).await.unwrap();
+            assert_eq!(read().await,Some(json!(42)));
+        }).await;
+        assert_eq!(read().await, None);
+    }
+}

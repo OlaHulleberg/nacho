@@ -42,6 +42,13 @@ impl SqliteStoragePlugin {
                 }
             }
         }
+        if stage.is_none() && matches!(method, "kv_put" | "kv_compare_put") {
+            let req = input.parse_json::<WriteOptions>()?;
+            if req.ephemeral {
+                self.prepare_ephemeral(caller, req.namespace).await?;
+                return self.dispatch(caller, method, input);
+            }
+        }
         let io = self.needs_io(method, &input, stage.is_some())?;
         if !io || tokio::runtime::Handle::try_current().is_err() {
             return match stage {
@@ -58,6 +65,21 @@ impl SqliteStoragePlugin {
         })
         .await
         .map_err(|err| KernelError::plugin("storage", err.to_string()))?
+    }
+
+    async fn prepare_ephemeral(
+        &self,
+        caller: &Caller,
+        namespace: String,
+    ) -> Result<(), KernelError> {
+        if self.is_indexed(&namespace) || tokio::runtime::Handle::try_current().is_err() {
+            return Ok(());
+        }
+        let storage = self.clone();
+        let caller = caller.clone();
+        tokio::task::spawn_blocking(move || storage.authorize_namespace(&caller, &namespace))
+            .await
+            .map_err(|err| KernelError::plugin("storage", err.to_string()))?
     }
 
     fn is_indexed(&self, ns: &str) -> bool {
@@ -89,9 +111,10 @@ impl SqliteStoragePlugin {
                 !cache.indexed.contains(&ns)
                     || (method != "kv_list_keys" && cache.cold.contains_key(&ns))
             }
+            KvPut | KvComparePut if !staged => true,
             KvPut | KvComparePut => {
                 let req = input.parse_json::<WriteOptions>()?;
-                !self.is_indexed(&req.namespace) || !(req.ephemeral || staged && method == "kv_put")
+                !self.is_indexed(&req.namespace) || (!req.ephemeral && method == "kv_compare_put")
             }
             KvDelete => !staged || !self.is_indexed(&input.parse_json::<Namespace>()?.namespace),
             LogRead => !read()
