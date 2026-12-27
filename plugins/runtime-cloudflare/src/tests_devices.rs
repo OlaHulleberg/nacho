@@ -29,8 +29,29 @@ fn http(status: u16, data: Value) -> Value {
     json!({"status":status,"headers":{},"body":data.to_string()})
 }
 
+fn set_config(host: &FakeHost, c: &CloudflareConfig) {
+    host.store
+        .lock()
+        .unwrap()
+        .insert(("runtime_cf".into(), "config".into()), json!(c));
+}
+
+fn pairing_config() -> CloudflareConfig {
+    let mut c = config();
+    c.observe(crate::release::Observation {
+        capabilities: vec!["account_sync_v1".into()],
+        worker_api: 6,
+        release: None,
+        observed_at_ms: 1,
+        highest_sequence: 0,
+        manifest_digest: None,
+    });
+    c
+}
+
 fn fixture() -> FakeHost {
-    let host = with_config();
+    let host = FakeHost::default();
+    set_config(&host, &pairing_config());
     let worker = json!({
         "name":"nacho-host-cf", "url":worker_url(),
         "bindings":[
@@ -127,7 +148,7 @@ fn enrollment_and_stale_account_guards_precede_cli_and_http() {
         ("account_id", Value::Null, "does not match"),
         ("api_token", Value::Null, "enrollment"),
     ] {
-        let mut c = json!(config());
+        let mut c = json!(pairing_config());
         c[key] = value;
         host.store
             .lock()
@@ -281,6 +302,13 @@ fn decode_image(image: &Value) -> String {
     raw
 }
 
+fn nonce_digest(nonce: &str) -> String {
+    Sha256::digest(nonce)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn check_proof(host: &FakeHost, code: &Value, expires: i64) {
     let commands = host.shell_requests();
     assert_eq!(commands.len(), 4);
@@ -298,10 +326,7 @@ fn check_proof(host: &FakeHost, code: &Value, expires: i64) {
     )));
     let (account, body) = upload.stdin.as_deref().unwrap().split_once('\n').unwrap();
     assert_eq!(account, "a".repeat(32));
-    let digest: String = Sha256::digest(nonce)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = nonce_digest(nonce);
     let proof: Value = serde_json::from_str(body).unwrap();
     assert!(proof == json!({"nonce_sha256":digest,"expires_at_ms":expires}));
 }
@@ -633,4 +658,133 @@ fn identity_is_local_host_only_and_never_returns_a_token() {
         "forbidden_caller"
     );
     assert!(host.http_requests().is_empty());
+}
+
+fn enable_worker_pairing(host: &FakeHost) {
+    let mut c = pairing_config();
+    c.observed
+        .as_mut()
+        .unwrap()
+        .capabilities
+        .push("pairing_challenge_v1".into());
+    set_config(host, &c);
+}
+
+fn reply_challenge(host: &FakeHost) -> i64 {
+    let expires = crate::release::now_ms() + 280_000;
+    host.http_responses
+        .lock()
+        .unwrap()
+        .push_back(http(200, json!({"ok":true,"expires_at_ms":expires})));
+    expires
+}
+
+#[test]
+fn worker_pairing_uses_single_post_without_cli_or_health_probes() {
+    let host = FakeHost::default();
+    enable_worker_pairing(&host);
+    let expires = reply_challenge(&host);
+    let result = pair(&host, action(), true, LOCAL);
+    assert_eq!(result["ok"], true);
+    assert!(host.shell_requests().is_empty());
+    let requests = host.http_requests();
+    assert_eq!(requests.len(), 1);
+    let req = &requests[0];
+    assert_eq!(req["method"], "POST");
+    assert_eq!(
+        req["url"],
+        format!("{}/sync/enroll/challenge", worker_url())
+    );
+    assert_eq!(req["headers"]["authorization"], "Bearer ndev_test");
+    let image = &result["data"]["ephemeral_image"];
+    assert_eq!(image["expires_at_ms"], expires);
+    let code: Value = serde_json::from_str(&decode_image(image)).unwrap();
+    assert_eq!(code["origin"], worker_url());
+    let nonce = code["nonce"].as_str().unwrap();
+    assert!(!req.to_string().contains(nonce));
+    let digest = nonce_digest(nonce);
+    let body: Value = serde_json::from_str(req["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        body,
+        json!({"challenge_id":code["challenge_id"],"nonce_sha256":digest})
+    );
+}
+
+#[test]
+fn worker_pairing_handles_401_409_and_404_fallback() {
+    for (status, error, reason) in [
+        (401, PRIVATE, "active device"),
+        (409, "no_r2", "R2"),
+        (409, PRIVATE, "Try again"),
+        (500, PRIVATE, "Try again"),
+    ] {
+        let host = FakeHost::default();
+        enable_worker_pairing(&host);
+        host.http_responses
+            .lock()
+            .unwrap()
+            .push_back(http(status, json!({"error":error})));
+        denied(pair(&host, action(), true, LOCAL), reason);
+        assert!(host.shell_requests().is_empty());
+        let events = host.trace.lock().unwrap();
+        if status == 401 {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].0, crate::manifest::DEVICE_UNAUTHORIZED_TOPIC);
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+    let host = fixture();
+    enable_worker_pairing(&host);
+    host.http_responses
+        .lock()
+        .unwrap()
+        .push_front(http(404, json!(PRIVATE)));
+    assert_eq!(pair(&host, action(), true, LOCAL)["ok"], true);
+    assert_eq!(host.shell_requests().len(), 4);
+    assert_eq!(host.http_requests().len(), 3);
+}
+
+#[test]
+fn worker_pairing_rejects_malformed_or_unreasonable_expiry() {
+    let now = crate::release::now_ms();
+    for expiry in [json!(PRIVATE), json!(now), json!(now + 400_000)] {
+        let host = FakeHost::default();
+        enable_worker_pairing(&host);
+        host.http_responses
+            .lock()
+            .unwrap()
+            .push_back(http(200, json!({"expires_at_ms":expiry})));
+        denied(pair(&host, action(), true, LOCAL), "Try again");
+        assert!(host.shell_requests().is_empty());
+    }
+}
+
+#[test]
+fn worker_pairing_refreshes_missing_observed_capability() {
+    let host = with_config();
+    host.http_responses.lock().unwrap().push_back(http(
+        200,
+        json!({"ok":true,"worker_api":6,"capabilities":["account_sync_v1","pairing_challenge_v1"]}),
+    ));
+    reply_challenge(&host);
+    assert_eq!(pair(&host, action(), true, LOCAL)["ok"], true);
+    assert!(host.config().unwrap().pairing_challenge());
+    let requests = host.http_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["url"], format!("{}/health", worker_url()));
+    assert_eq!(requests[1]["method"], "POST");
+    assert!(host.shell_requests().is_empty());
+}
+
+#[test]
+fn worker_pairing_works_without_account_id_on_adopted_desktop() {
+    let host = FakeHost::default();
+    enable_worker_pairing(&host);
+    let mut c = host.config().unwrap();
+    c.account_id = None;
+    set_config(&host, &c);
+    reply_challenge(&host);
+    assert_eq!(pair(&host, action(), true, LOCAL)["ok"], true);
+    assert!(host.shell_requests().is_empty());
 }

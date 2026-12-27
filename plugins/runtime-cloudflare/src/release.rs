@@ -80,6 +80,14 @@ pub(crate) struct Observation {
 }
 
 impl Observation {
+    pub fn pairing_challenge(&self) -> bool {
+        self.compatible()
+            && self
+                .capabilities
+                .iter()
+                .any(|cap| cap == "pairing_challenge_v1")
+    }
+
     pub fn followups_push(&self) -> bool {
         self.compatible()
             && self
@@ -112,6 +120,12 @@ impl Observation {
 }
 
 impl CloudflareConfig {
+    pub fn pairing_challenge(&self) -> bool {
+        self.observed
+            .as_ref()
+            .is_some_and(Observation::pairing_challenge)
+    }
+
     pub fn followups_push(&self) -> bool {
         self.observed
             .as_ref()
