@@ -94,6 +94,20 @@ pub(super) async fn simulate_with(
 }
 
 #[tokio::test]
+async fn vibe_initialize_identifies_acp_entrypoint() {
+    let script = PEER.replace(
+        "    meth=m['method']",
+        r#"    meth=m['method']
+    if meth=='initialize':
+        entrypoint=m['params']['clientInfo'].get('entrypoint')
+    if meth=='session/start':
+        assert entrypoint=='acp', entrypoint"#,
+    );
+    let frames = simulate("vibe", &script).await;
+    assert_eq!(frames.last().unwrap()["answer"], "partial", "{frames:?}");
+}
+
+#[tokio::test]
 async fn four_wire_failures_are_not_successes() {
     for (name, reason, text) in [
         ("acp", "cancelled", ""),

@@ -363,7 +363,11 @@ async fn initialize(
         mode,
         "initialize",
         json!({
-            "clientInfo":{"name":"nacho","version":env!("CARGO_PKG_VERSION")},
+            "clientInfo": {
+                "name": "nacho",
+                "version": env!("CARGO_PKG_VERSION"),
+                "entrypoint": "acp"
+            },
             "capabilities":capabilities
         }),
     )
