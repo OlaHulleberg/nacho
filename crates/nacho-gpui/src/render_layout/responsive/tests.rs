@@ -181,6 +181,56 @@ fn mount(cx: &mut TestAppContext, root: UiNode) -> (Entity<NachoApp>, &mut Visua
 }
 
 #[gpui::test]
+fn drawer_carries_layout_transition_without_lag_or_drift(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    let mut tree = serde_json::to_value(layout("one")).unwrap();
+    tree["children"][0]["children"] = json!([
+        {"type":"box","style":{
+            "key":"sidebar-archived-count","layout_transition":{"duration_ms":160},
+            "position":{"kind":"absolute","left":272,"top":12},
+            "width":24,"height":20,"colors":{"bg":"#ffff00"}
+        }}
+    ]);
+    let (view, cx) = mount(cx, serde_json::from_value(tree).unwrap());
+    assert_eq!(widths(cx), [0., 360., 0.]);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    cx.simulate_click(point(px(20.), px(20.)), Default::default());
+
+    let [early, mid, open, settled] = [16, 60, 180, 260].map(|ms| {
+        cx.update(|window, cx| {
+            view.update(cx, |app, _| {
+                app.pane_state.opened = Some(Instant::now() - Duration::from_millis(ms));
+            });
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let quads = window.painted_quads();
+            let quad = |color| {
+                quads
+                    .iter()
+                    .find(|q| q.background.as_solid() == Some(rgb(color).into()))
+                    .unwrap()
+            };
+            let panel = quad(0xff0000);
+            let badge = quad(0xffff00);
+            let x = panel.bounds.origin.x.as_f32();
+            assert_eq!(
+                badge.bounds.origin.x.as_f32() - x,
+                272. * window.scale_factor()
+            );
+            assert_eq!(badge.content_mask.bounds.right(), panel.bounds.right());
+            x
+        })
+    });
+    assert!(early < mid && mid < open);
+    assert_eq!([open, settled], [0., 0.]);
+    cx.simulate_click(point(px(312.), px(20.)), Default::default());
+    assert_eq!(widths(cx), [313., 360., 0.]);
+    cx.simulate_click(point(px(314.), px(20.)), Default::default());
+    assert_primary(&view, cx);
+}
+
+#[gpui::test]
 fn taps_and_resizes_reflow_nested_panes_without_mutating_widths(cx: &mut TestAppContext) {
     let (view, cx) = mount(cx, layout("one"));
     assert_eq!(widths(cx), [0., 360., 0.]);
