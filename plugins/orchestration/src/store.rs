@@ -89,7 +89,9 @@ pub(crate) async fn list_tasks<H: Host>(host: &H) -> Result<Vec<DelegatedTask>, 
             tasks.push(task);
         }
     }
-    tasks.sort_by_key(|task| std::cmp::Reverse(task.created_seq));
+    tasks.sort_by(|left, right| {
+        (left.created_seq, left.task_id.as_str()).cmp(&(right.created_seq, right.task_id.as_str()))
+    });
     Ok(tasks)
 }
 

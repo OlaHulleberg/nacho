@@ -765,3 +765,38 @@ fn mailbox_wakeup_neither_switches_models_nor_offers_retry() {
     assert!(!render(&events, false).contains("arrow-right"));
     assert!(retry_source(&events, 3).is_none());
 }
+
+#[test]
+fn subagent_activity_updates_in_place_at_its_first_event() {
+    let update = |seq, id: &str, status: &str| {
+        event(
+            seq,
+            "agent_activity",
+            json!({"kind":"subagent","data":{"childSessionId":id,"title":id,"status":status}}),
+        )
+    };
+    let events = [
+        update(1, "z", "working"),
+        update(2, "a", "working"),
+        update(3, "z", "finished"),
+    ];
+    for len in [2, 3] {
+        let activity = activity::Activity::collect(&events[..len]);
+        let rows: Vec<_> = events[..len]
+            .iter()
+            .filter_map(|e| activity.node(e))
+            .collect();
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 2);
+        assert_eq!(rows[0]["id"], "activity-thread-1");
+        assert_eq!(rows[1]["id"], "activity-thread-2");
+        assert_eq!(
+            rows[0]["subtitle"],
+            if len == 2 {
+                "z · working"
+            } else {
+                "z · finished"
+            }
+        );
+    }
+}
