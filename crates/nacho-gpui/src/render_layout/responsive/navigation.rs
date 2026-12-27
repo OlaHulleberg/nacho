@@ -59,12 +59,16 @@ pub(crate) fn render_drawer(
         .absolute()
         .top_0()
         .bottom_0()
-        .left(px((offset - 1.) * width))
+        .left_0()
         .w(px(width))
         .overflow_hidden()
         .occlude()
         .bg(rctx.palette.panel)
         .child(content);
+    let panel = crate::render_anim::translate(
+        panel.into_any_element(),
+        gpui::point(rctx.window.pixel_snap(px((offset - 1.) * width)), px(0.)),
+    );
     let drawer = div()
         .absolute()
         .inset_0()
