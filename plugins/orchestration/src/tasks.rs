@@ -791,7 +791,7 @@ fn delegated_task_from_view(
         delivered: false,
         started_at_ms: view.started_at_ms,
         finished_at_ms: view.finished_at_ms,
-        created_seq: view.revision,
+        created_seq: view.created_seq,
         updated_seq: view.revision,
     }
 }
@@ -850,13 +850,7 @@ pub(crate) async fn list_task_views<H: Host>(
         let filtered = filter_views_by_root(host, &tasks, root).await;
         tasks = filtered;
     }
-    tasks.sort_by(|left, right| {
-        right
-            .started_at_ms
-            .unwrap_or(0)
-            .cmp(&left.started_at_ms.unwrap_or(0))
-            .then_with(|| left.task_id.cmp(&right.task_id))
-    });
+    tasks.sort_by(|left, right| creation_key(left).cmp(&creation_key(right)));
     Ok(ListTaskViewsRes { tasks })
 }
 
@@ -1220,6 +1214,15 @@ pub(crate) fn role_label(role: TaskRole) -> &'static str {
     }
 }
 
+fn creation_key(task: &TaskView) -> (bool, u64, u64, &str) {
+    (
+        task.created_seq == 0,
+        task.created_seq,
+        task.started_at_ms.unwrap_or(u64::MAX),
+        task.task_id.as_str(),
+    )
+}
+
 pub(crate) fn task_view(task: &DelegatedTask) -> TaskView {
     TaskView {
         task_id: task.task_id.clone(),
@@ -1234,6 +1237,7 @@ pub(crate) fn task_view(task: &DelegatedTask) -> TaskView {
         error: sanitize_excerpt(task.error.as_deref()),
         started_at_ms: task.started_at_ms,
         finished_at_ms: task.finished_at_ms,
+        created_seq: task.created_seq,
         revision: task.updated_seq,
     }
 }

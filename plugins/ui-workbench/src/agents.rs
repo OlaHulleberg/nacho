@@ -165,7 +165,8 @@ pub(crate) fn panel(view: &AgentsView, studio: &StudioState) -> Vec<UiNode> {
         children.push(lineage::section(&view.lineage, &view.icons, None));
     } else if !view.tasks.is_empty() {
         children.push(section_header("bot", "Subagents", view.tasks.len()));
-        for task in view.tasks.iter().take(TASK_LIMIT) {
+        let start = view.tasks.len().saturating_sub(TASK_LIMIT);
+        for task in &view.tasks[start..] {
             let icon = view.icons.for_session(&task.child_session_id);
             children.push(task_card(task, studio.selected_session_id.as_deref(), icon));
         }
