@@ -144,6 +144,8 @@ impl ShellState {
     fn finish(self) -> ShellRunOutcome {
         ShellRunOutcome {
             result: ExecResult {
+                workspace_epoch: None,
+                workspace_head_seq: None,
                 workspace_committed: false,
                 stdout: self.stdout.join("\n"),
                 stderr: self.stderr.join("\n"),

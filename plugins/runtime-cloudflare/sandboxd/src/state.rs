@@ -13,6 +13,8 @@ pub const SKIP_DIRS: [&str; 6] = ["target", ".git", "node_modules", ".wrangler",
 
 #[derive(Clone)]
 pub struct AppState {
+    pub engine: Arc<std::sync::Mutex<Option<nacho_workspace::WorkspaceEngine>>>,
+    pub ws_meta_dir: PathBuf,
     pub workspace_dir: PathBuf,
     pub cargo_home: PathBuf,
     pub persist_dir: PathBuf,
@@ -53,6 +55,8 @@ impl AppState {
         tmp_dir: PathBuf,
     ) -> Self {
         Self {
+            ws_meta_dir: persist_dir.join("ws").join("default"),
+            engine: Arc::default(),
             workspace_dir,
             cargo_home,
             persist_dir,

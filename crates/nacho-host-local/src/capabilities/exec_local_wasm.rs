@@ -123,6 +123,8 @@ fn run_wasm(code: &str, mode: WasmTargetMode) -> Result<ExecResult, KernelError>
         stderr_text.push_str(&message);
     }
     Ok(ExecResult {
+        workspace_epoch: None,
+        workspace_head_seq: None,
         workspace_committed: false,
         stdout: capture(&stdout),
         stderr: stderr_text,
@@ -178,6 +180,8 @@ fn run_script(request: &ExecRequest) -> ExecResult {
     };
     let (file_changes, deleted_files) = workspace.diff();
     ExecResult {
+        workspace_epoch: None,
+        workspace_head_seq: None,
         workspace_committed: false,
         stdout,
         stderr,
@@ -305,6 +309,8 @@ mod tests {
             code: code.to_owned(),
             language: language.to_owned(),
             workspace_files: BTreeMap::new(),
+            workspace_epoch: None,
+            workspace_head_seq: None,
             workspace_deferred: false,
             backend: ExecBackendHint::LocalWasm,
             compute_tier: None,

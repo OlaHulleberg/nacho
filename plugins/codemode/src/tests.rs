@@ -209,6 +209,8 @@ impl Host for FakeHost {
 
 fn empty_exec() -> ExecResult {
     ExecResult {
+        workspace_epoch: None,
+        workspace_head_seq: None,
         workspace_committed: false,
         stdout: String::new(),
         stderr: String::new(),

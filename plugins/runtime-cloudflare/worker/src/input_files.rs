@@ -151,6 +151,8 @@ fn sandbox_request(
         code: format!("python3 -I - {args} <<'NACHO_INPUT'\n{script}\nNACHO_INPUT"),
         language: "shell".to_owned(),
         backend: ExecBackendHint::Container,
+        workspace_epoch: None,
+        workspace_head_seq: None,
         workspace_deferred: true,
         timeout_ms: 300_000,
         workspace_files: Default::default(),

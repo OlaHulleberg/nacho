@@ -240,6 +240,8 @@ fn is_javascript(language: &str) -> bool {
 
 fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
     ExecResult {
+        workspace_epoch: None,
+        workspace_head_seq: None,
         workspace_committed: false,
         stdout: String::new(),
         stderr,
@@ -680,6 +682,8 @@ impl CfExecRouterPlugin {
                     return self.run_container(req, event_session_id).await;
                 }
                 return Ok(ExecResult {
+                    workspace_epoch: None,
+                    workspace_head_seq: None,
                     workspace_committed: false,
                     stdout: String::new(),
                     stderr: format!(

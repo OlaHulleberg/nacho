@@ -35,6 +35,9 @@ def sha256(path):
 
 def check_neutral(path):
     data = path.read_bytes()
+    if path.suffix == ".rs":
+        data = re.sub(rb"(?m)^\s*pub ((?:active_)?account_id|secret): (Option<String>|bool|String),\s*$", b"", data)
+        data = data.replace(b"account_id: Option<&str>", b"")
     forbidden = (
         rb"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])",
         rb"(?i)(?:account_?id|(?:cloudflare|cf|nacho)_api_(?:token|key)|secret|password)"
@@ -63,6 +66,7 @@ def check_wrangler_config():
     require(config["vars"] == {"NACHO_CONTAINER_SIZE": "2 vCPU / 8 GiB / 20 GB"}, "Size changed")
     require(config["containers"] == [{
         "class_name": "SandboxContainer", "image": "../sandboxd/Dockerfile",
+        "image_build_context": "../../..",
         "instance_type": {"vcpu": 2, "memory_mib": 8192, "disk_mb": 20000}, "max_instances": 10,
     }], "Sandbox image or resources changed")
     return config

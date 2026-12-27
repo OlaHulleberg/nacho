@@ -92,6 +92,8 @@ impl FakeHost {
                 let req: SandboxExecReq = serde_json::from_value(input).unwrap();
                 encode(&SandboxExecRes {
                     result: ExecResult {
+                        workspace_epoch: None,
+                        workspace_head_seq: None,
                         workspace_committed: false,
                         stdout: format!("ran on {service}: {}", req.exec.code),
                         stderr: String::new(),
@@ -229,6 +231,8 @@ fn exec_fails_over_on_quota_exhausted_and_records_usage() {
             code: "cargo test".to_owned(),
             language: "shell".to_owned(),
             workspace_files: BTreeMap::new(),
+            workspace_epoch: None,
+            workspace_head_seq: None,
             workspace_deferred: false,
             backend: ExecBackendHint::Container,
             compute_tier: None,

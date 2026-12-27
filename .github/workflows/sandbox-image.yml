@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - "plugins/runtime-cloudflare/sandboxd/**"
+      - "crates/nacho-workspace/**"
+      - "crates/nacho-contracts/**"
+      - "Cargo.toml"
       - ".github/workflows/sandbox-image.yml"
   workflow_dispatch:
 
@@ -31,7 +34,7 @@ jobs:
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:
-          context: plugins/runtime-cloudflare/sandboxd
+          context: .
           file: plugins/runtime-cloudflare/sandboxd/Dockerfile
           platforms: linux/amd64
           push: true

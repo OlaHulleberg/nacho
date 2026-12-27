@@ -43,15 +43,19 @@ def stage_project(project, env):
 def stage_container(project):
     source = WORKER.parent / "sandboxd"
     dest = project / "sandboxd"
-    (dest / "src").mkdir(parents=True)
-    files = [source / name for name in ("Dockerfile", "Cargo.toml", "clippy.toml")]
-    src_files = [
-        source / "src" / name
-        for name in sorted(path.name for path in (source / "src").iterdir() if path.is_file())
-    ]
-    for path in files + src_files:
+    root = source.parents[2]
+    dest.mkdir(parents=True)
+    check_neutral(source / "Dockerfile")
+    shutil.copyfile(source / "Dockerfile", dest / "Dockerfile")
+    files = [root / "Cargo.toml", source / "Cargo.lock"]
+    for crate in (source, root / "crates/nacho-contracts", root / "crates/nacho-workspace"):
+        files.append(crate / "Cargo.toml")
+        files.extend(path for path in (crate / "src").rglob("*") if path.is_file())
+    for path in files:
         check_neutral(path)
-        shutil.copyfile(path, dest / path.relative_to(source))
+        target = dest / path.relative_to(root)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
 
 
 def save_image(dist, tag, env):

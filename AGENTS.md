@@ -4,8 +4,9 @@ These rules are mandatory for all humans and coding agents working in this repos
 
 ## 1. Core (`crates/`) Is Primitives Only
 
-- `crates/` may ONLY contain these 8 crates:
+- `crates/` may ONLY contain these 9 crates:
   - `nacho-wit` — canonical WIT plugin interface definitions
+  - `nacho-workspace` — native filesystem, content store and commit journal primitives
   - `nacho-contracts` — generic zero-logic JSON contracts & UI primitives
   - `nacho-kernel` — pure Cordis microkernel (scopes, LIFO disposables, reactive DI, event bus, plugin lifecycle)
   - `nacho-sdk` — Rust plugin author SDK

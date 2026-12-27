@@ -1,3 +1,4 @@
+mod workspace;
 mod binary;
 mod changes;
 mod exec;
@@ -24,6 +25,8 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct HealthRes {
+    capabilities: [&'static str; 1],
+    workspace_info: Option<nacho_workspace::rpc::WorkspaceInfo>,
     ok: bool,
     boot_id: String,
     workspace: String,
@@ -34,6 +37,8 @@ struct HealthRes {
 
 async fn health(State(state): State<AppState>) -> Json<HealthRes> {
     Json(HealthRes {
+        capabilities: ["workspace_v2"],
+        workspace_info: workspace::info_for_health(state.clone()).await,
         ok: true,
         boot_id: state.boot_id.clone(),
         workspace: state.workspace_dir.to_string_lossy().into_owned(),
@@ -47,6 +52,7 @@ pub fn router(state: AppState) -> Router {
     let storage_import = post(storage::import_scope)
         .layer(DefaultBodyLimit::max(storage::MAX_ARCHIVE_BYTES));
     Router::new()
+        .merge(workspace::routes())
         .route("/health", get(health))
         .route("/hydrate", post(hydrate::hydrate))
         .route("/sync", post(hydrate::sync))
@@ -85,7 +91,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&persist_dir)?;
     std::fs::create_dir_all(&tmp_dir)?;
     gh_bridge::ensure_ready();
-    let app = router(AppState::new(workspace_dir, cargo_home, persist_dir, tmp_dir));
+    let mut state = AppState::new(workspace_dir, cargo_home, persist_dir, tmp_dir);
+    let mut args = std::env::args_os();
+    if args.any(|arg| arg == "--ws-meta-dir") {
+        state.ws_meta_dir = args.next().ok_or("missing metadata directory")?.into();
+    } else if let Ok(id) = std::env::var("NACHO_SESSION_ID") {
+        state.ws_meta_dir = state.persist_dir.join("ws").join(nacho_workspace::cas::hash(id.as_bytes()));
+    }
+    let app = router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
