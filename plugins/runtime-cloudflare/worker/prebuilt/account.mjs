@@ -17,6 +17,30 @@ async function r2Proof(mf, call, device_name) {
   return proof;
 }
 
+const challengePath = "/sync/enroll/challenge";
+
+async function issueChallenge(mf, call, token, r2) {
+  const challenge_id = randomUUID();
+  const nonce = randomUUID();
+  const nonce_sha256 = createHash("sha256").update(nonce).digest("hex");
+  const input = { challenge_id, nonce_sha256 };
+  await call(challengePath, null, input, 401);
+  await call(challengePath, token, { ...input, nonce }, 400);
+  if (!r2) {
+    assert.deepEqual(await call(challengePath, token, input, 409), { error: "no_r2" });
+    return;
+  }
+  const start = Date.now();
+  const result = await call(challengePath, token, input);
+  const { expires_at_ms } = result;
+  assert.deepEqual(result, { ok: true, expires_at_ms });
+  assert.ok(expires_at_ms >= start + 299_000 && expires_at_ms <= Date.now() + 301_000);
+  const bucket = await mf.getR2Bucket("NACHO_STORAGE");
+  const object = await bucket.get("nacho/enroll/" + challenge_id);
+  assert.deepEqual(await object.json(), { nonce_sha256, expires_at_ms });
+  return { device_name: "second", challenge_id, nonce };
+}
+
 async function exerciseIndex(call, token) {
   const id = "indexed";
   const session = (method, input) => call("/sessions/indexed/service/service.session/" + method, token, input);
@@ -270,7 +294,7 @@ export async function exerciseAccount(mf, options) {
   await call("/sync/enroll", null, proof, 401);
   const { capabilities } = await call("/health", token);
   for (const name of [
-    "account_watch_v1", "turn_watch_v1", "git_smart_http_v1",
+    "pairing_challenge_v1", "account_watch_v1", "turn_watch_v1", "git_smart_http_v1",
     "cloud_decisions_v1", "integration_settings_v1",
   ]) assert.ok(capabilities.includes(name), name);
   const batch = {
@@ -284,9 +308,8 @@ export async function exerciseAccount(mf, options) {
   await call("/sync/changes?after_rev=0", token);
   assert.equal((await call("/sync/push", token, batch)).rev, 2);
   assert.equal((await call("/sync/search?q=coffee", token)).items.length, 1);
-  const second = r2
-    ? await r2Proof(mf, call, "second")
-    : { device_name: "second", bootstrap_token: await rotateBootstrap(mf, options) };
+  const second = await issueChallenge(mf, call, token, r2)
+    ?? { device_name: "second", bootstrap_token: await rotateBootstrap(mf, options) };
   const other = await call("/sync/enroll", null, second);
   assert.notEqual(other.device_id, device_id);
   await call("/sync/enroll", null, second, 401);
@@ -342,6 +365,7 @@ export async function exerciseAccount(mf, options) {
     const closed = await bounded(sender.closed);
     assert.equal(closed.code, 4001);
     assert.equal(closed.reason, "device_revoked");
+    await call(challengePath, token, { challenge_id: randomUUID(), nonce_sha256: "a".repeat(64) }, 401);
     await upgrade(mf, token, 401);
   } finally {
     sender.socket.close();
