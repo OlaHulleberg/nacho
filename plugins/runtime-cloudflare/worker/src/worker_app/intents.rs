@@ -53,27 +53,24 @@ impl TurnHost {
         kind: &str,
     ) -> Result<(), KernelError> {
         let sql = self.sql();
-        if get(&sql, id)?.is_some() {
-            return Err(KernelError::plugin(
-                "turn_busy",
-                "Thread already has a pending turn",
-            ));
-        }
+        ensure(&sql)?;
         let mut value = payload.parse_json::<Value>()?;
         if let Some(config) = value["model_config"].as_object_mut() {
             config.remove("api_key");
         }
-        sql.exec(
-            crate::update_sql::PERSIST,
-            vec![
-                id.into(),
-                method.into(),
-                value.to_string().into(),
-                kind.into(),
-                (turn_id(&checkpoint(&sql, id)?) as i64).into(),
-            ],
-        )
-        .map_err(worker_failure)?;
+        let cursor = sql
+            .exec(
+                crate::update_sql::PERSIST,
+                vec![
+                    id.into(),
+                    method.into(),
+                    value.to_string().into(),
+                    kind.into(),
+                    (turn_id(&checkpoint(&sql, id)?) as i64).into(),
+                ],
+            )
+            .map_err(worker_failure)?;
+        crate::update_sql::check_persisted(cursor.rows_written())?;
         if let Err(e) = self.arm().await {
             clear(&sql, id)?;
             return Err(e);

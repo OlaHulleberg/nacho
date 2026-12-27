@@ -6,10 +6,24 @@ pub const QUEUE: &str = "INSERT OR REPLACE INTO paused_for_update(session_id,roo
 pub const LIST: &str = "SELECT session_id,root_id,kind,update_id FROM paused_for_update WHERE update_id=? ORDER BY paused_at_ms ASC";
 pub const UNQUEUE: &str = "DELETE FROM paused_for_update WHERE session_id=? AND update_id=?";
 pub const INTENTS: &str = "CREATE TABLE IF NOT EXISTS pending_turn_intents(session_id TEXT PRIMARY KEY,method TEXT NOT NULL,payload TEXT NOT NULL,kind TEXT NOT NULL,turn_id INTEGER NOT NULL,update_id TEXT NOT NULL DEFAULT '',resumed_id TEXT NOT NULL DEFAULT '')";
-pub const PERSIST: &str =
-    "INSERT INTO pending_turn_intents(session_id,method,payload,kind,turn_id) VALUES(?,?,?,?,?)";
+pub const PERSIST: &str = "INSERT INTO pending_turn_intents(session_id,method,payload,kind,turn_id)
+    VALUES(?,?,?,?,?)
+    ON CONFLICT(session_id) DO UPDATE SET method=excluded.method,payload=excluded.payload,
+        kind=excluded.kind,turn_id=excluded.turn_id,resumed_id=''
+    WHERE pending_turn_intents.update_id=''";
 pub const CLEAR: &str = "DELETE FROM pending_turn_intents WHERE session_id=?";
 pub const PAUSE: &str = "UPDATE pending_turn_intents SET method='resume',kind='paused_mid_turn',payload=? WHERE session_id=?";
+
+pub fn check_persisted(written: usize) -> Result<(), nacho_kernel::KernelError> {
+    if written == 0 {
+        return Err(nacho_kernel::KernelError::plugin(
+            "turn_busy",
+            "Thread already has a pending turn",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -48,6 +62,49 @@ mod tests {
             .unwrap();
         assert_eq!(row, (101, "codex".into()));
         assert_eq!(db.execute(FINISH, ["s"]).unwrap(), 1);
+    }
+    #[test]
+    fn restart_replaces_stale_intents_but_preserves_update_queues() {
+        for method in ["resume", "run_turn"] {
+            for kind in ["queued_turn", "queued_launch", "paused_mid_turn"] {
+                let db = database();
+                db.execute(PERSIST, params!["s", "run_turn", "old", kind, 1])
+                    .unwrap();
+                let persist = || {
+                    let written = db
+                        .execute(PERSIST, params!["s", method, "new", "queued_turn", 2])
+                        .unwrap();
+                    check_persisted(written)
+                };
+                let stored = || -> (String, String, String, i64, String, String) {
+                    db.query_row(
+                        "SELECT method,payload,kind,turn_id,update_id,resumed_id FROM pending_turn_intents",
+                        [],
+                        |row| row.try_into(),
+                    )
+                    .unwrap()
+                };
+                db.execute("UPDATE pending_turn_intents SET update_id='u'", [])
+                    .unwrap();
+                let queued = stored();
+                assert!(matches!(
+                    persist(),
+                    Err(nacho_kernel::KernelError::Plugin { code, .. }) if code == "turn_busy"
+                ));
+                assert_eq!(stored(), queued);
+
+                db.execute(
+                    "UPDATE pending_turn_intents SET resumed_id=update_id,update_id=''",
+                    [],
+                )
+                .unwrap();
+                persist().unwrap();
+                assert_eq!(
+                    json!(stored()),
+                    json!([method, "new", "queued_turn", 2, "", ""])
+                );
+            }
+        }
     }
     #[test]
     fn manual_stop_removes_both_intents_and_old_acks_are_fenced() {
