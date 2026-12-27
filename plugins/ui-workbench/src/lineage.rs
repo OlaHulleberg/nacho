@@ -5,13 +5,12 @@ use nacho_contracts::orchestration::{
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{SessionKind, SessionMeta};
-use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, DropdownItem, MenuDivider, NodeColors, NodeStyle, SurfaceBg,
     TextSize, UiNode, UiTone,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::agents::AgentIcons;
 use crate::clock;
@@ -49,7 +48,7 @@ struct LineageCtx<'a> {
     root_id: &'a str,
     selected: &'a str,
     now_ms: u64,
-    running_ids: &'a BTreeMap<String, u64>,
+    running_ids: &'a BTreeMap<String, bool>,
     active: &'a BTreeSet<String>,
     parents: &'a BTreeMap<String, String>,
 }
@@ -233,9 +232,10 @@ fn entry_for(session: SessionMeta, task: Option<TaskView>, ctx: &LineageCtx<'_>)
 }
 
 fn is_running(session_id: &str, task: Option<&TaskView>, ctx: &LineageCtx<'_>) -> bool {
-    task.is_some_and(|view| is_task_active(view.work_state))
-        || ctx.running_ids.contains_key(session_id)
-        || ctx.active.contains(session_id)
+    if let Some(&running) = ctx.running_ids.get(session_id) {
+        return running || task.is_some_and(|t| t.work_state == WorkState::WaitingForChildren);
+    }
+    task.is_some_and(|view| is_task_active(view.work_state)) || ctx.active.contains(session_id)
 }
 
 fn is_task_active(state: WorkState) -> bool {
@@ -253,7 +253,7 @@ fn duration_for(
 ) -> Option<u64> {
     if let Some(task) = task {
         let start = task.started_at_ms?;
-        return if running || is_task_active(task.work_state) {
+        return if running {
             Some(now_ms.saturating_sub(start))
         } else {
             task.finished_at_ms
@@ -306,47 +306,33 @@ async fn trim_previous_entries(
     }
 }
 
-async fn load_running<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeMap<String, u64> {
-    let list_req = KvListReq {
-        namespace: "loop_status".to_owned(),
-        prefix: String::new(),
-    };
-    if let Ok(res) =
-        call_json::<_, _, KvListRes>(host, services::STORAGE, "kv_list", &list_req).await
-    {
-        return res
-            .entries
-            .into_iter()
-            .filter(|entry| entry.value.get("running").and_then(Value::as_bool) == Some(true))
-            .map(|entry| (entry.key, entry.value["step"].as_u64().unwrap_or_default()))
-            .collect();
-    }
+async fn load_running<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeMap<String, bool> {
     let mut running = BTreeMap::new();
-    for session in sessions.iter().take(24) {
-        if turn_running(host, &session.id).await {
-            running.insert(session.id.clone(), 0);
+    for session in sessions {
+        if let Some(status) = verified_status(host, &session.id).await {
+            running.insert(session.id.clone(), status.running);
         }
     }
     running
 }
 
-pub(crate) async fn turn_running<H: Host>(host: &H, session_id: &str) -> bool {
-    turn_status(host, session_id).await.running
+pub(crate) async fn turn_status<H: Host>(host: &H, session_id: &str) -> TurnStatusRes {
+    verified_status(host, session_id).await.unwrap_or_default()
 }
 
-pub(crate) async fn turn_status<H: Host>(host: &H, session_id: &str) -> TurnStatusRes {
+async fn verified_status(host: &impl Host, session_id: &str) -> Option<TurnStatusRes> {
     let request = TurnStatusReq {
         session_id: session_id.to_owned(),
     };
     match call_json::<_, _, TurnStatusRes>(host, services::RUNTIMES, "turn_status", &request).await
     {
-        Ok(response) => response,
+        Ok(response) => Some(response),
         Err(error) if service_unavailable(&error) => {
             call_json::<_, _, TurnStatusRes>(host, services::LOOP, "turn_status", &request)
                 .await
-                .unwrap_or_default()
+                .ok()
         }
-        Err(_) => TurnStatusRes::default(),
+        Err(_) => None,
     }
 }
 

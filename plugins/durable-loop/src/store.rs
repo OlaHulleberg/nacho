@@ -457,12 +457,13 @@ pub(crate) async fn reset_stale_running<H: Host>(host: &H) {
         if let Ok(mut status) = serde_json::from_value::<LoopStatus>(entry.value)
             && status.running
         {
-            if status.recovery_attempt.is_some()
-                && external_recovery(host, &entry.key).await.is_some()
+            if (status.recovery_attempt.is_some() || status.external == Some(true))
+                && crate::external::rearm(host, &entry.key).await
             {
                 continue;
             }
-            if status.owner.as_deref() == Some("loop")
+            if status.recovery_attempt.is_some()
+                || status.owner.as_deref() == Some("loop")
                 || (status.detail.is_none() && !has_inline_claim)
                 || (status.external == Some(true)
                     && !has_inline_claim

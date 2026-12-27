@@ -264,6 +264,9 @@ pub(crate) async fn execute_thread_turn<H: Host>(
         mailbox::rearm_wake(host, &id).await?;
         return Ok(None);
     }
+    if outcome.is_ok() {
+        mailbox::complete(host, &id).await?;
+    }
     outcome
 }
 
@@ -271,57 +274,36 @@ async fn run_thread_turn<H: Host>(
     host: &H,
     request: ExecuteThreadTurnReq,
 ) -> Result<Option<String>, HostError> {
-    let resolved = match resolve_thread_model(host, &request).await {
-        Ok(resolved) => resolved,
-        Err(error) => {
-            if !is_busy_error(&error) {
-                tasks::sync_task_on_turn_error(host, &request.thread_id, &error).await;
-            }
-            return Err(error);
-        }
-    };
-    let task_id = acquire_thread_turn_execution(host, &request.thread_id).await?;
-    tasks::sync_task_on_turn_start(host, &request.thread_id).await;
+    let resolved = resolve_thread_model(host, &request).await?;
+    let revision = tasks::sync_task_on_turn_start(host, &request.thread_id).await?;
     let source = runtime::TurnSource {
         automation: request.automation,
         agent: agent_source(host, request.caller_session_id.as_deref(), &request.thread_id).await,
     };
     let outcome =
-        runtime::run_session_turn(host, &request.thread_id, request.message, resolved, source).await;
-    let turn = settle_thread_turn(host, &request.thread_id, task_id.as_deref(), outcome).await?;
+        runtime::run_session_turn(host, &request.thread_id, request.message, resolved, source)
+            .await;
+    let turn = settle_thread_turn(host, &request.thread_id, outcome, revision).await?;
     let _ = host
         .emit(topics::UI_UPDATED, json!({ "session_id": &request.thread_id }))
         .await;
     Ok(turn_answer(host, &request.thread_id, &turn).await)
 }
 
-async fn acquire_thread_turn_execution<H: Host>(
-    host: &H,
-    thread_id: &str,
-) -> Result<Option<String>, HostError> {
-    match tasks::begin_thread_turn_execution(host, thread_id).await {
-        tasks::ThreadTurnExecution::NotTask => Ok(None),
-        tasks::ThreadTurnExecution::Acquired(task_id) => Ok(Some(task_id)),
-        tasks::ThreadTurnExecution::Busy => Err(tasks::turn_busy_error(thread_id)),
-    }
-}
-
 async fn settle_thread_turn<H: Host>(
     host: &H,
     thread_id: &str,
-    task_id: Option<&str>,
     outcome: Result<TurnRes, HostError>,
+    revision: Option<u64>,
 ) -> Result<TurnRes, HostError> {
     match outcome {
         Ok(turn) => {
             tasks::sync_task_on_turn_done(host, thread_id, &turn).await;
-            tasks::end_thread_turn_execution(host, task_id).await;
             Ok(turn)
         }
         Err(error) => {
-            tasks::end_thread_turn_execution(host, task_id).await;
             if !is_busy_error(&error) {
-                tasks::sync_task_on_turn_error(host, thread_id, &error).await;
+                tasks::sync_task_on_turn_error(host, thread_id, &error, revision).await;
             }
             Err(error)
         }
@@ -402,6 +384,7 @@ pub(crate) async fn read_thread<H: Host>(
     {
         return result;
     }
+    tasks::recovery::reconcile_by_child_session(host, &request.thread_id, true).await;
     let (page, events) = limits::thread_page(&request, |query| async move {
         call_json(host, services::SESSION, "get_events", &query).await
     })
@@ -590,10 +573,12 @@ pub(crate) async fn wait_thread<H: Host>(
     let mut running = false;
     let mut active_children = 0_usize;
     for _ in 0..max_polls {
+        tasks::recovery::reconcile_by_child_session(host, &request.thread_id, true).await;
         running = host.has_scheduled_turn(&request.thread_id)
             || runtime::is_session_running(host, &request.thread_id).await
             || store::has_active_task_for_session(host, &request.thread_id).await?;
         active_children = if request.until_delegated_work_settled {
+            tasks::recovery::children(host, &request.thread_id).await;
             store::active_children_of(host, &request.thread_id).await?
         } else {
             0

@@ -55,6 +55,8 @@ impl NachoPlugin for OrchestrationPlugin {
         let _ = ctx.provide_service(services::ORCHESTRATION)?;
         let _ = ctx.intercept(topics::AGENT_MODEL_NOTICES, 0)?;
         let _ = ctx.subscribe(topics::AGENT_DONE)?;
+        let _ = ctx.subscribe(tasks::timers::WAKE)?;
+        let _ = ctx.subscribe(tasks::timers::RECONCILE)?;
         let _ = ctx.subscribe(topics::SESSION_EVENT)?;
         let host = WasmHost { ctx };
         poll_once(api::mount(&host))?.map_err(plugin_error)?;
@@ -94,13 +96,14 @@ impl NachoPlugin for OrchestrationPlugin {
         Ok(InterceptOutcome::Pass(data))
     }
 
-    fn on_event(
-        &self,
-        ctx: PluginCtx,
-        topic: &str,
-        data: Payload,
-    ) -> Result<(), PluginError> {
-        if topic != topics::AGENT_DONE && topic != topics::SESSION_EVENT {
+    fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
+        if !matches!(
+            topic,
+            topics::AGENT_DONE
+                | topics::SESSION_EVENT
+                | tasks::timers::WAKE
+                | tasks::timers::RECONCILE
+        ) {
             return Ok(());
         }
         let Ok(value) = request_json(&data) else {
@@ -108,6 +111,9 @@ impl NachoPlugin for OrchestrationPlugin {
         };
         let host = WasmHost { ctx };
         poll_once(async {
+            if tasks::timers::handle(&host, topic, &value).await {
+                return;
+            }
             if topic == topics::SESSION_EVENT {
                 tasks::ingest_session_event(&host, &value).await;
             } else if let Some(session_id) = value.get("session_id").and_then(Value::as_str) {

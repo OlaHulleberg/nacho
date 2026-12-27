@@ -313,17 +313,7 @@ async fn try_schedule_recovery<H: Host>(
     }
     let next_attempt = attempts + 1;
     let delay_ms = recovery_delay_ms(&checkpoint.session_id, attempts);
-    let req = ScheduleTimerReq {
-        timer_id: Some(recovery_timer_id(&checkpoint.session_id)),
-        delay_ms,
-        topic: crate::api::EXTERNAL_RECOVERY_TOPIC.to_owned(),
-        payload: json!({ "session_id": checkpoint.session_id }),
-        owner_plugin_id: crate::manifest::ID.to_owned(),
-    };
-    let Ok(payload) = encode(&req) else {
-        return false;
-    };
-    if host.call(services::TIMER, "schedule", payload).await.is_err() {
+    if !schedule(host, &checkpoint.session_id, delay_ms).await {
         return false;
     }
     let state = ExternalRecoveryState {
@@ -415,9 +405,9 @@ async fn complete<H: Host>(
     )
     .await;
     if has_answer {
-        let mut event = json!({ "role": "assistant", "content": &answer });
+        let mut event =
+            json!({ "turn_id":checkpoint.turn_id,"role": "assistant", "content": &answer });
         if checkpoint.stop.is_some() {
-            event["turn_id"] = json!(checkpoint.turn_id);
             event["stop"] = json!(&checkpoint.stop);
         }
         store::append(host, &checkpoint.session_id, "assistant_message", event).await?;
@@ -456,4 +446,43 @@ fn system_prompt(checkpoint: &LoopCheckpoint) -> Option<String> {
         .first()
         .filter(|message| message.role == "system" && !message.content.trim().is_empty())
         .map(|message| message.content.clone())
+}
+
+async fn schedule(host: &impl Host, session: &str, delay_ms: u64) -> bool {
+    let req = ScheduleTimerReq {
+        timer_id: Some(recovery_timer_id(session)),
+        delay_ms,
+        topic: crate::api::EXTERNAL_RECOVERY_TOPIC.into(),
+        payload: json!({"session_id":session}),
+        owner_plugin_id: crate::manifest::ID.into(),
+    };
+    let Ok(payload) = encode(&req) else {
+        return false;
+    };
+    host.call(services::TIMER, "schedule", payload)
+        .await
+        .is_ok()
+}
+
+pub(crate) async fn rearm(host: &impl Host, session: &str) -> bool {
+    let Some(state) = store::external_recovery(host, session).await else {
+        return false;
+    };
+    if let Ok(Some(cp)) = store::load(host, session).await
+        && cp.turn_id == state.turn_id
+        && matches!(
+            cp.phase,
+            nacho_contracts::agent::LoopPhase::PendingExternal { .. }
+        )
+        && schedule(host, session, 1000).await
+    {
+        let detail = format!(
+            "Reconnecting to agent (retry {}/{MAX_RECOVERY_ATTEMPTS})...",
+            state.attempts
+        );
+        store::mark_external_recovering(host, session, state.attempts, &detail).await;
+        return true;
+    }
+    store::clear_external_recovery(host, session).await;
+    false
 }

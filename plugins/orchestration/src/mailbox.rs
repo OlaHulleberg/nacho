@@ -18,6 +18,8 @@ pub(crate) struct Message {
 struct Inbox {
     messages: Vec<Message>,
     wake_pending: bool,
+    #[serde(default)]
+    claimed_at_ms: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +75,7 @@ pub(crate) async fn post(host: &impl Host, delivery: Delivery) -> Result<Option<
         inbox.messages.len()
     })
     .await?;
+    crate::tasks::timers::reconcile(host).await;
     if busy || crate::runtime::session_waiting_approval(host, id).await {
         return Ok(None);
     }
@@ -94,7 +97,10 @@ pub(crate) async fn rearm_wake(host: &impl Host, session_id: &str) -> Result<(),
 
 pub(crate) async fn claim_wake(host: &impl Host, session_id: &str) -> Result<Option<String>, HostError> {
     update(host, session_id, |inbox| {
-        std::mem::take(&mut inbox.wake_pending).then(|| reminder(inbox.messages.len()))
+        std::mem::take(&mut inbox.wake_pending).then(|| {
+            inbox.claimed_at_ms = Some(host.now_ms());
+            reminder(inbox.messages.len())
+        })
     })
     .await
 }
@@ -209,4 +215,42 @@ pub(crate) async fn add_notice(host: &impl Host, input: Value) -> Result<Value, 
         payload.notices.push(text);
     }
     encode(&payload)
+}
+
+pub(crate) async fn complete(host: &impl Host, id: &str) -> Result<(), HostError> {
+    update(host, id, |inbox| inbox.claimed_at_ms = None).await
+}
+
+pub(crate) async fn recover(host: &impl Host, id: &str) -> Result<bool, HostError> {
+    let Some(raw) = load(host, id).await? else {
+        return Ok(false);
+    };
+    let inbox: Inbox = decode(raw)?;
+    if inbox.messages.is_empty() || (!inbox.wake_pending && inbox.claimed_at_ms.is_none()) {
+        return Ok(false);
+    }
+    if inbox
+        .claimed_at_ms
+        .is_some_and(|start| host.now_ms().saturating_sub(start) < 10_000)
+        || !matches!(
+            crate::runtime::try_is_session_running(host, id).await,
+            Ok(false)
+        )
+        || crate::runtime::session_waiting_approval(host, id).await
+    {
+        return Ok(true);
+    }
+    if !inbox.wake_pending {
+        rearm_wake(host, id).await?;
+    }
+    host.spawn_call(
+        services::ORCHESTRATION.into(),
+        "_execute_thread_turn".into(),
+        encode(&crate::threads::ExecuteThreadTurnReq {
+            thread_id: id.into(),
+            mailbox_wake: true,
+            ..Default::default()
+        })?,
+    );
+    Ok(true)
 }

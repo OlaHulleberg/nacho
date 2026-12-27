@@ -1,4 +1,9 @@
+mod leases;
+pub(crate) mod recovery;
 mod reminders;
+mod settlement;
+pub(crate) mod timers;
+use settlement::{Completion, settle_task};
 
 pub(crate) use reminders::completion_reminder;
 
@@ -87,6 +92,7 @@ pub(crate) async fn delegate_task<H: Host>(
     let mut task = create_delegated_task(host, request).await?;
     store::save_task(host, &task).await?;
     emit_updated(host, &task).await;
+    timers::reconcile(host).await;
     if !spawn_task(host, &task.task_id) {
         let error = HostError::new("spawn_failed", "Could not schedule the subagent");
         task.work_state = WorkState::Failed;
@@ -239,14 +245,49 @@ pub(crate) async fn execute_task<H: Host>(
     host: &H,
     task_id: &str,
 ) -> Result<DelegatedTask, HostError> {
-    let mut task = load_required(host, task_id).await?;
-    if task.work_state != WorkState::Working {
+    let task = load_required(host, task_id).await?;
+    if task.work_state != WorkState::Working
+        || !matches!(
+            runtime::try_is_session_running(host, &task.child_session_id).await,
+            Ok(false)
+        )
+    {
         return Ok(task);
     }
-    persist_start_timestamp(host, &mut task).await;
-    if !store::claim_task_execution(host, task_id).await? {
+    let turn = leases::turn(host, task_id).await?;
+    let cp = runtime::try_checkpoint(host, &task.child_session_id)
+        .await?
+        .filter(|cp| !matches!(cp.phase, LoopPhase::Idle));
+    let kind = if turn.prior_result.is_some() {
+        leases::Kind::Followup
+    } else {
+        leases::Kind::Initial
+    };
+    if !leases::acquire_exec_claim(host, &task, kind, turn.baseline_turn_id).await? {
         return Ok(task);
     }
+    if let Some(cp) = cp {
+        if cp.turn_id <= turn.baseline_turn_id
+            || matches!(cp.phase, LoopPhase::PendingApproval { .. })
+        {
+            return Ok(task);
+        }
+        if matches!(
+            cp.phase,
+            LoopPhase::Completed { .. } | LoopPhase::Failed { .. }
+        ) {
+            return settle_task(host, task_id, Completion::checkpoint(cp), true).await;
+        }
+        let outcome = runtime::resume_session_turn(host, &task.child_session_id).await;
+        return finish_task(host, task, outcome).await;
+    }
+    if turn.prior_result.is_some() {
+        return Ok(task);
+    }
+    run_initial(host, task).await
+}
+
+async fn run_initial(host: &impl Host, task: DelegatedTask) -> Result<DelegatedTask, HostError> {
     let resolved = match runtime::resolve_target(
         host,
         Some(&task.parent_session_id),
@@ -263,7 +304,7 @@ pub(crate) async fn execute_task<H: Host>(
         Err(error) => return finish_task(host, task, Err(error)).await,
     };
     let prompt = format_subagent_prompt(&task);
-    let _ = store::set_task_executing(host, task_id, true).await;
+
     let source = runtime::TurnSource {
         automation: None,
         agent: threads::agent_source(host, Some(&task.parent_session_id), &task.child_session_id)
@@ -271,60 +312,20 @@ pub(crate) async fn execute_task<H: Host>(
     };
     let outcome =
         runtime::run_session_turn(host, &task.child_session_id, prompt, resolved, source).await;
-    let _ = store::set_task_executing(host, task_id, false).await;
-    let latest = store::load_task(host, task_id).await?.unwrap_or(task);
-    if latest.work_state == WorkState::Cancelled {
-        return Ok(latest);
-    }
-    if matches!(
-        latest.work_state,
-        WorkState::ResultAvailable | WorkState::Failed
-    ) {
-        return Ok(latest);
-    }
-    finish_task(host, latest, outcome).await
+    finish_task(host, task, outcome).await
 }
 
-async fn persist_start_timestamp<H: Host>(host: &H, task: &mut DelegatedTask) {
-    if task.started_at_ms.is_some() {
-        return;
-    }
-    let now = host.now_ms();
-    if now == 0 {
-        return;
-    }
-    task.started_at_ms = Some(now);
-    let _ = store::save_task(host, task).await;
-}
-
-async fn finish_task<H: Host>(
-    host: &H,
-    mut task: DelegatedTask,
+async fn finish_task(
+    host: &impl Host,
+    task: DelegatedTask,
     outcome: Result<nacho_contracts::agent::TurnRes, HostError>,
 ) -> Result<DelegatedTask, HostError> {
-    let active_children = store::active_children_of(host, &task.child_session_id)
-        .await
-        .unwrap_or(0);
-    match outcome {
-        Ok(turn) => {
-            if !apply_turn_outcome(&mut task, &turn, active_children) {
-                return Ok(task);
-            }
-        }
-        Err(error) => {
-            task.work_state = WorkState::Failed;
-            task.error = Some(error.message);
-        }
-    }
-    if task.summary.is_none() && task.work_state == WorkState::ResultAvailable {
-        task.summary = runtime::latest_summary(host, &task.child_session_id).await;
-    }
-    mark_finished(host, &mut task).await;
-    task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-    store::save_task(host, &task).await?;
-    emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task).await;
-    Ok(task)
+    let input = match outcome {
+        Ok(turn) => Completion::response(host, &turn).await,
+        Err(error) if threads::is_busy_error(&error) => return Ok(task),
+        Err(error) => return settlement::failed_dispatch(host, &task, &error).await,
+    };
+    settle_task(host, &task.task_id, input, true).await
 }
 
 pub(crate) async fn on_session_done<H: Host>(host: &H, session_id: &str) {
@@ -378,8 +379,11 @@ pub(crate) async fn retry_pending_wakeups<H: Host>(
     }
 }
 
-async fn notify_parent_of_settled(host: &impl Host, task: &DelegatedTask) {
-    if !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed) {
+async fn notify_parent_of_settled(host: &impl Host, task: &DelegatedTask, wake: bool) {
+    if !matches!(
+        task.work_state,
+        WorkState::ResultAvailable | WorkState::Failed
+    ) {
         return;
     }
     let _ = store::enqueue_pending_wakeup(
@@ -389,7 +393,11 @@ async fn notify_parent_of_settled(host: &impl Host, task: &DelegatedTask) {
         task.updated_seq,
     )
     .await;
-    try_wake_parent(host, &task.parent_session_id).await;
+    timers::wake(host, &task.parent_session_id, 0).await;
+    timers::reconcile(host).await;
+    if wake {
+        timers::spawn(host, &task.parent_session_id);
+    }
 }
 
 enum Wake {
@@ -407,6 +415,7 @@ pub(crate) async fn try_wake_parent(host: &impl Host, parent_session_id: &str) {
 }
 
 async fn try_wake_parent_attempt(host: &impl Host, parent_session_id: &str) -> Wake {
+    recovery::children(host, parent_session_id).await;
     let Ok(entries) = store::load_pending_wakeups(host, parent_session_id).await else {
         return Wake::Deferred;
     };
@@ -452,27 +461,23 @@ async fn dispatch_parent_wakeup(
     claimed: Vec<&store::PendingWakeup>,
     request: ExecuteThreadTurnReq,
 ) -> Wake {
-    if let Err(error) = threads::validate_thread_turn(host, &request).await {
+    let outcome = async {
+        threads::validate_thread_turn(host, &request).await?;
+        threads::execute_thread_turn(host, request).await
+    }
+    .await;
+    if let Err(error) = outcome {
         for entry in claimed {
             store::set_reminded(host, entry, false).await;
         }
+        timers::wake(host, parent_session_id, 0).await;
         return if threads::is_busy_error(&error) {
             Wake::Busy
         } else {
             Wake::Deferred
         };
     }
-    let committed = finalize_delivery(host, parent_session_id, prepared).await;
-    if committed.is_empty() {
-        return Wake::Deferred;
-    }
-    if let Err(error) = Box::pin(threads::execute_thread_turn(host, request)).await {
-        if threads::is_busy_error(&error) {
-            rearm_delivery(host, parent_session_id, &committed).await;
-            return Wake::Busy;
-        }
-        return Wake::Deferred;
-    }
+    finalize_delivery(host, parent_session_id, prepared).await;
     Wake::Delivered
 }
 
@@ -543,24 +548,6 @@ async fn finalize_delivery<H: Host>(
     committed
 }
 
-async fn rearm_delivery<H: Host>(
-    host: &H,
-    parent_session_id: &str,
-    committed: &[DelegatedTask],
-) {
-    for item in committed {
-        if store::unmark_delivered(host, item).await.unwrap_or(false) {
-            let _ = store::enqueue_pending_wakeup(
-                host,
-                parent_session_id,
-                &item.task_id,
-                item.updated_seq,
-            )
-            .await;
-        }
-    }
-}
-
 pub(crate) async fn acknowledge_result(host: &impl Host, caller: &str, task: &DelegatedTask) {
     if task.parent_session_id == caller && !task.delivered && !store::is_active(task.work_state) {
         let _ = finalize_delivery(host, caller, std::slice::from_ref(task)).await;
@@ -616,14 +603,6 @@ fn format_task_target(task: &DelegatedTask) -> String {
     }
 }
 
-fn apply_turn_outcome(
-    task: &mut DelegatedTask,
-    turn: &nacho_contracts::agent::TurnRes,
-    active_children: usize,
-) -> bool {
-    apply_phase(task, &turn.phase, active_children)
-}
-
 fn apply_phase(task: &mut DelegatedTask, phase: &LoopPhase, active_children: usize) -> bool {
     match phase {
         LoopPhase::Failed { error } => {
@@ -654,7 +633,7 @@ async fn mark_finished<H: Host>(host: &H, task: &mut DelegatedTask) {
         return;
     }
     let now = host.now_ms();
-    if now > 0 {
+    if now > 0 && task.finished_at_ms.is_none() {
         task.finished_at_ms = Some(now);
     }
     runtime::cleanup_sandbox(host, task.isolation, &task.child_session_id).await;
@@ -665,20 +644,11 @@ pub(crate) async fn task_status<H: Host>(
     request: TaskStatusReq,
     reader: Option<&str>,
 ) -> Result<TaskStatusRes, HostError> {
-    let mut task = load_required(host, &request.task_id).await?;
+    let mut task = recovery::reconcile_task(host, &request.task_id).await?;
+    recovery::children(host, &task.child_session_id).await;
     let active_children = store::active_children_of(host, &task.child_session_id).await?;
     if task.work_state == WorkState::WaitingForChildren && active_children == 0 {
-        task.work_state = WorkState::ResultAvailable;
-        if task.summary.is_none() {
-            task.summary = runtime::latest_summary(host, &task.child_session_id).await;
-        }
-        mark_finished(host, &mut task).await;
-        task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-        store::save_task(host, &task).await?;
-        emit_updated(host, &task).await;
-        if reader != Some(task.parent_session_id.as_str()) {
-            notify_parent_of_settled(host, &task).await;
-        }
+        task = recovery::reconcile_task(host, &task.task_id).await?;
     }
     if let Some(reader) = reader {
         acknowledge_result(host, reader, &task).await;
@@ -815,6 +785,7 @@ async fn cancel_task_record<H: Host>(
     mark_finished(host, task).await;
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     let _ = store::save_task(host, task).await;
+    leases::clear(host, task).await;
     emit_updated(host, task).await;
 }
 
@@ -833,7 +804,10 @@ pub(crate) async fn list_task_views<H: Host>(
     host: &H,
     request: ListTaskViewsReq,
 ) -> Result<ListTaskViewsRes, HostError> {
-    let local = store::list_tasks(host).await?;
+    let mut local = store::list_tasks(host).await?;
+    for task in &mut local {
+        recovery::read(host, task).await;
+    }
     let projected = store::list_projected_views(host).await?;
     let mut merged: BTreeMap<String, TaskView> = BTreeMap::new();
     for task in &local {
@@ -906,34 +880,40 @@ async fn filter_views_by_root<H: Host>(
 }
 
 pub(crate) async fn recover_pending<H: Host>(host: &H) -> Result<Value, HostError> {
-    let mut respawned = 0_usize;
-    for task in store::list_tasks(host).await? {
-        if task.work_state != WorkState::Working {
-            continue;
-        }
-        if store::is_task_claimed(host, &task.task_id).await? {
-            continue;
-        }
-        if host.can_spawn() && spawn_task(host, &task.task_id) {
-            respawned += 1;
-        }
-    }
-    let mut wakeups_retried = 0_usize;
+    let respawned = reconcile_pending(host).await?;
+    let mut wakeups_retried = 0;
     for parent in store::list_pending_parents(host).await? {
-        if host.can_spawn()
-            && host.spawn_call(
-                services::ORCHESTRATION.to_owned(),
-                "_wake_parent".to_owned(),
-                Value::String(parent),
-            )
-        {
-            wakeups_retried += 1;
+        if timers::spawn(host, &parent) {
+            wakeups_retried += 1
         }
     }
-    Ok(json!({
-        "respawned": respawned,
-        "wakeups_retried": wakeups_retried
-    }))
+    Ok(json!({"respawned":respawned,"wakeups_retried":wakeups_retried}))
+}
+
+async fn reconcile_pending(host: &impl Host) -> Result<usize, HostError> {
+    let mut respawned = 0;
+    let mut active = false;
+    for task in store::list_tasks(host).await? {
+        let Ok((updated, spawned)) = recovery::reconcile(host, &task.task_id).await else {
+            active = true;
+            continue;
+        };
+        if store::is_active(updated.work_state)
+            || (!updated.delivered && updated.work_state != WorkState::Cancelled)
+        {
+            active = true
+        }
+        respawned += usize::from(spawned);
+        if updated.work_state != WorkState::Cancelled
+            && mailbox::recover(host, &updated.child_session_id).await?
+        {
+            active = true
+        }
+    }
+    if active {
+        timers::reconcile(host).await;
+    }
+    Ok(respawned)
 }
 
 async fn load_required<H: Host>(host: &H, task_id: &str) -> Result<DelegatedTask, HostError> {
@@ -991,31 +971,24 @@ fn format_subagent_prompt(task: &DelegatedTask) -> String {
     )
 }
 
-pub(crate) async fn sync_task_on_turn_start<H: Host>(host: &H, session_id: &str) {
-    let Ok(Some(mut task)) = store::find_by_child_session(host, session_id).await else {
-        return;
+pub(crate) async fn sync_task_on_turn_start(
+    host: &impl Host,
+    session_id: &str,
+) -> Result<Option<u64>, HostError> {
+    let Some(task) = store::find_by_child_session(host, session_id).await? else {
+        return Ok(None);
     };
-    if task.work_state == WorkState::Cancelled {
-        return;
-    }
-    task.work_state = WorkState::Working;
-    task.delivered = false;
-    task.summary = None;
-    task.error = None;
-    task.finished_at_ms = None;
-    if task.started_at_ms.is_none() {
-        let now = host.now_ms();
-        task.started_at_ms = (now > 0).then_some(now);
-    }
-    task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-    let _ = store::save_task(host, &task).await;
-    emit_updated(host, &task).await;
+    let Some(seq) = recovery::start(host, task).await? else {
+        return Err(turn_busy_error(session_id));
+    };
+    Ok(Some(seq))
 }
 
 pub(crate) async fn followup_task_busy<H: Host>(
     host: &H,
     session_id: &str,
 ) -> Result<bool, HostError> {
+    recovery::reconcile_by_child_session(host, session_id, false).await;
     let Some(task) = store::find_by_child_session(host, session_id).await? else {
         return Ok(false);
     };
@@ -1025,35 +998,7 @@ pub(crate) async fn followup_task_busy<H: Host>(
             format!("thread {session_id} is cancelled and cannot accept follow-up messages"),
         ));
     }
-    Ok(task.work_state == WorkState::Working || store::is_task_executing(host, &task.task_id).await?)
-}
-
-pub(crate) enum ThreadTurnExecution {
-    NotTask,
-    Acquired(String),
-    Busy,
-}
-
-pub(crate) async fn begin_thread_turn_execution<H: Host>(
-    host: &H,
-    session_id: &str,
-) -> ThreadTurnExecution {
-    let Ok(Some(task)) = store::find_by_child_session(host, session_id).await else {
-        return ThreadTurnExecution::NotTask;
-    };
-    if task.work_state == WorkState::Cancelled {
-        return ThreadTurnExecution::NotTask;
-    }
-    match store::claim_task_executing(host, &task.task_id).await {
-        Ok(true) => ThreadTurnExecution::Acquired(task.task_id),
-        _ => ThreadTurnExecution::Busy,
-    }
-}
-
-pub(crate) async fn end_thread_turn_execution<H: Host>(host: &H, task_id: Option<&str>) {
-    if let Some(task_id) = task_id {
-        let _ = store::set_task_executing(host, task_id, false).await;
-    }
+    Ok(task.work_state == WorkState::Working || leases::leased(host, &task.task_id).await?)
 }
 
 pub(crate) fn turn_busy_error(session_id: &str) -> HostError {
@@ -1082,125 +1027,42 @@ pub(crate) async fn take_child_result(
     Some(summary)
 }
 
-pub(crate) async fn sync_task_on_turn_done<H: Host>(
-    host: &H,
+pub(crate) async fn sync_task_on_turn_done(
+    host: &impl Host,
     session_id: &str,
     turn: &nacho_contracts::agent::TurnRes,
 ) {
-    let Ok(Some(mut task)) = store::find_by_child_session(host, session_id).await else {
-        return;
-    };
-    if task.work_state == WorkState::Cancelled {
-        return;
+    if let Ok(Some(task)) = store::find_by_child_session(host, session_id).await {
+        let _ = settle_task(
+            host,
+            &task.task_id,
+            Completion::response(host, turn).await,
+            true,
+        )
+        .await;
     }
-    let active_children = store::active_children_of(host, session_id)
-        .await
-        .unwrap_or(0);
-    if !apply_turn_outcome(&mut task, turn, active_children) {
-        return;
-    }
-    if task.summary.is_none() && task.work_state == WorkState::ResultAvailable {
-        task.summary = runtime::latest_summary(host, session_id).await;
-    }
-    task.delivered = false;
-    mark_finished(host, &mut task).await;
-    task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-    let _ = store::save_task(host, &task).await;
-    emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task).await;
 }
 
-pub(crate) async fn sync_task_on_turn_error<H: Host>(
-    host: &H,
+pub(crate) async fn sync_task_on_turn_error(
+    host: &impl Host,
     session_id: &str,
     error: &HostError,
+    revision: Option<u64>,
 ) {
-    let Ok(Some(mut task)) = store::find_by_child_session(host, session_id).await else {
-        return;
-    };
-    if task.work_state != WorkState::Working {
-        return;
-    }
-    if store::is_task_executing(host, &task.task_id)
-        .await
-        .unwrap_or(false)
+    if let Ok(Some(task)) = store::find_by_child_session(host, session_id).await
+        && task.work_state == WorkState::Working
+        && revision == Some(task.updated_seq)
     {
-        return;
+        let _ = settlement::failed_dispatch(host, &task, error).await;
     }
-    task.work_state = WorkState::Failed;
-    task.summary = None;
-    task.error = Some(error.message.clone());
-    task.delivered = false;
-    mark_finished(host, &mut task).await;
-    task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-    if store::save_task(host, &task).await.is_err() {
-        return;
-    }
-    emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task).await;
 }
 
-pub(crate) async fn sync_task_on_session_done<H: Host>(
-    host: &H,
-    session_id: &str,
-    payload: &Value,
-) {
-    let Ok(Some(mut task)) = store::find_by_child_session(host, session_id).await else {
-        return;
-    };
-    if matches!(
-        task.work_state,
-        WorkState::Cancelled | WorkState::ResultAvailable | WorkState::Failed
-    ) {
-        return;
-    }
-    if store::is_task_executing(host, &task.task_id)
-        .await
-        .unwrap_or(false)
+pub(crate) async fn sync_task_on_session_done(host: &impl Host, session_id: &str, payload: &Value) {
+    if let Ok(Some(task)) = store::find_by_child_session(host, session_id).await
+        && let Some(input) = settlement::event(host, session_id, payload).await
     {
-        return;
+        let _ = settle_task(host, &task.task_id, input, true).await;
     }
-    let Some(phase) = session_done_phase(host, session_id, payload).await else {
-        return;
-    };
-    let active_children = store::active_children_of(host, session_id)
-        .await
-        .unwrap_or(0);
-    if !apply_phase(&mut task, &phase, active_children) {
-        return;
-    }
-    if task.summary.is_none() && task.work_state == WorkState::ResultAvailable {
-        task.summary = runtime::latest_summary(host, session_id).await;
-    }
-    task.delivered = false;
-    mark_finished(host, &mut task).await;
-    task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
-    if store::save_task(host, &task).await.is_err() {
-        return;
-    }
-    emit_updated(host, &task).await;
-    notify_parent_of_settled(host, &task).await;
-}
-
-async fn session_done_phase<H: Host>(
-    host: &H,
-    session_id: &str,
-    payload: &Value,
-) -> Option<LoopPhase> {
-    if let Some(checkpoint) = runtime::session_checkpoint(host, session_id).await {
-        return Some(checkpoint.phase);
-    }
-    if let Some(error) = payload.get("error").and_then(Value::as_str) {
-        return Some(LoopPhase::Failed {
-            error: error.to_owned(),
-        });
-    }
-    let answer = payload
-        .get("answer")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    Some(LoopPhase::Completed { answer })
 }
 
 pub(crate) fn role_label(role: TaskRole) -> &'static str {

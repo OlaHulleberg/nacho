@@ -57,6 +57,8 @@ struct FakeHost {
     provider_fail_sessions: Mutex<BTreeSet<String>>,
     pending_sessions: Mutex<BTreeSet<String>>,
     emitted: Mutex<Vec<(String, Value)>>,
+    timers: Mutex<Vec<Value>>,
+    resumes: Mutex<Vec<String>>,
     run_turns: Mutex<Vec<RunTurnReq>>,
     local_turns: Mutex<Vec<RunTurnReq>>,
     use_local_turn: Mutex<bool>,
@@ -397,8 +399,24 @@ impl FakeHost {
         None
     }
 
+    fn next_turn_id(&self, id: &str, seq: u64) -> u64 {
+        self.checkpoints
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|cp| cp["turn_id"].as_u64())
+            .map_or(seq, |id| id + 1)
+    }
+
     fn handle_loop(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
+            "resume" => {
+                let id = input["session_id"].as_str().unwrap();
+                self.resumes.lock().unwrap().push(id.to_owned());
+                Ok(
+                    json!({"session_id":id,"turn_id":1,"step":2,"steps_executed":1,"phase":{"phase":"completed","answer":"Resumed"}}),
+                )
+            }
             "run_turn" => {
                 let req: RunTurnReq = serde_json::from_value(input).unwrap();
                 self.run_turns.lock().unwrap().push(req.clone());
@@ -420,8 +438,8 @@ impl FakeHost {
                 });
                 let res = TurnRes {
                     stop: None,
-                    session_id: req.session_id,
-                    turn_id: 1,
+                    session_id: req.session_id.clone(),
+                    turn_id: self.next_turn_id(&req.session_id, seq),
                     step: 1,
                     steps_executed: 1,
                     phase: LoopPhase::Completed { answer },
@@ -473,6 +491,10 @@ impl Host for FakeHost {
                     .lock()
                     .unwrap()
                     .push((method.into(), input));
+                Ok(Value::Null)
+            }
+            services::TIMER if method == "schedule" => {
+                self.timers.lock().unwrap().push(input);
                 Ok(Value::Null)
             }
             services::STORAGE => self.handle_storage(method, input),
@@ -710,6 +732,15 @@ fn flush(host: &FakeHost) {
     let calls = std::mem::take(&mut *host.spawn_calls.lock().unwrap());
     assert!(!calls.is_empty());
     for (_, method, input) in calls {
+        let _: Value = call_orch(host, &method, input);
+    }
+    let mut calls = host.spawn_calls.lock().unwrap();
+    let (wakes, remaining): (Vec<_>, Vec<_>) = std::mem::take(&mut *calls)
+        .into_iter()
+        .partition(|(_, method, _)| method == "_wake_parent");
+    *calls = remaining;
+    drop(calls);
+    for (_, method, input) in wakes {
         let _: Value = call_orch(host, &method, input);
     }
 }

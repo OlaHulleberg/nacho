@@ -181,6 +181,7 @@ fn lineage_ignores_update_order_in_both_sections() {
     host.seed_studio(json!({"selected_session_id":"root"}));
     assert!(action(&host, "toggle_previous_agents", json!({})).ok);
     let studio = block_on(state::load(&host)).unwrap();
+    *host.remote_running.lock().unwrap() = vec!["z".into(), "b".into(), "a".into()];
     let active = ["z", "b", "a"].map(String::from).into();
     let mut sessions: Vec<nacho_contracts::session::SessionMeta> =
         [("z", 1), ("a", 2), ("b", 2), ("y", 1), ("d", 2), ("c", 2)]
@@ -300,4 +301,32 @@ fn fallback_panel_keeps_last_twelve_in_creation_order() {
             .map(|n| format!("agent-task-{n}"))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn finished_task_does_not_show_running_when_child_session_idle() {
+    let mut host = host();
+    host.seed_studio(json!({"selected_session_id":"root"}));
+    assert!(action(&host, "toggle_previous_agents", json!({})).ok);
+    let studio = block_on(state::load(&host)).unwrap();
+    host.responses.insert(
+        "service.storage.kv_list".into(),
+        json!({"entries":[{"key":"idle","value":{"running":true}}]}),
+    );
+    let sessions = [serde_json::from_value(
+        json!({"id":"idle","title":"Idle","parent_session_id":"root","kind":"subagent"}),
+    )
+    .unwrap()];
+    for work_state in ["working", "result_available"] {
+        host.responses.insert("service.orchestration.list_task_views".into(),json!({"tasks":[{"task_id":"old","parent_session_id":"root","child_session_id":"idle","title":"Idle","work_state":work_state,"created_seq":1}]}));
+        let view = block_on(crate::lineage::load(
+            &host,
+            &studio,
+            &sessions,
+            &["idle".into()].into(),
+            &[],
+        ));
+        assert!(view.running.is_empty());
+        assert_eq!(lineage_ids(&view.previous), ["idle"]);
+    }
 }

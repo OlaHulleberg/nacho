@@ -284,6 +284,7 @@ fn sandbox_sleeps_on_success_failure_and_cancellation() {
                 &host,
                 child,
                 &HostError::new("test", "failed"),
+                Some(task.updated_seq),
             )),
             _ => {
                 let _: Value = call_orch(&host, "task_cancel", json!({"task_id":task.task_id}));

@@ -14,6 +14,7 @@ use crate::tools;
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     tools::register_tools(host).await;
+    tasks::timers::restore(host).await;
     Ok(())
 }
 

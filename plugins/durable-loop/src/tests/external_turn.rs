@@ -260,6 +260,7 @@ fn recoverable_external_stall_schedules_alarm_and_recovers_without_duplicate_use
         status.detail.as_deref(),
         Some("Reconnecting to agent (retry 1/4)...")
     );
+    host.timers.lock().unwrap().clear();
     block_on(store::reset_stale_running(&host));
     assert!(block_on(store::status(&host, sid)).unwrap().running);
 
@@ -289,6 +290,7 @@ fn recoverable_external_stall_schedules_alarm_and_recovers_without_duplicate_use
     );
     assert!(!block_on(store::status(&host, sid)).unwrap().running);
     assert_eq!(user_messages(&host.inner), ["hello"]);
+    super::assert_turn_events(&host.inner.fake, first.turn_id);
 }
 
 #[test]
