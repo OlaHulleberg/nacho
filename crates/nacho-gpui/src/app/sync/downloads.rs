@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{Context, Image};
 use nacho_contracts::ui::{UiActionReq, UiClientContext};
 use nacho_host_local::client::{can_open_with_system, is_image_download, suggested_download_name};
 
-use super::{NachoApp, run_on_tokio};
+use super::{NachoApp, backend_downloads::expired, run_on_tokio};
 use crate::UiBackend;
 use crate::client::ClientError;
 use crate::media::{LightboxEntry, image_format_from_mime};
@@ -18,17 +17,6 @@ fn cache_key(req: &UiActionReq) -> String {
         "download:{:?}",
         (&req.service, &req.plugin_id, &req.payload)
     )
-}
-
-fn expired(req: &UiActionReq) -> bool {
-    req.payload["expires_at_ms"]
-        .as_u64()
-        .is_some_and(|deadline| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default();
-            now.as_millis() >= u128::from(deadline)
-        })
 }
 
 fn preview_image(mime: &str, bytes: Vec<u8>) -> Option<Arc<Image>> {

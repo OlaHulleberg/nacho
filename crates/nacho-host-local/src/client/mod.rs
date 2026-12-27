@@ -1,4 +1,4 @@
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 mod download;
 #[cfg(feature = "desktop")]
 mod endpoint;
@@ -11,7 +11,7 @@ mod transport;
 #[cfg(feature = "desktop")]
 mod watch;
 
-#[cfg(feature = "desktop")]
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 pub use download::*;
 #[cfg(feature = "desktop")]
 pub use endpoint::*;

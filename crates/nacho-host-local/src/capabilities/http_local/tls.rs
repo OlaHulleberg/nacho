@@ -27,7 +27,7 @@ pub(super) fn websocket() -> Result<Arc<ClientConfig>, String> {
     config(roots).map(Arc::new)
 }
 
-pub(super) fn http() -> Result<reqwest::ClientBuilder, String> {
+pub(crate) fn http() -> Result<reqwest::ClientBuilder, String> {
     let builder = reqwest::Client::builder();
     if cfg!(any(target_os = "android", feature = "mobile")) {
         let mut tls = config(RootCertStore::empty())?;

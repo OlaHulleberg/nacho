@@ -1,3 +1,4 @@
+mod backend_downloads;
 #[cfg(feature = "desktop")]
 mod downloads;
 
@@ -258,13 +259,17 @@ impl NachoApp {
         token
     }
 
+    fn clear_action_pending(&mut self, id: &str) {
+        self.pending_actions.remove(id);
+        self.pending_since.remove(id);
+        self.live_pending_actions.remove(id);
+        self.pending_widths.remove(id);
+    }
+
     fn finish_dispatched_action(&mut self, done: ActionCompletion, cx: &mut Context<Self>) {
         #[cfg(feature = "desktop")]
         self.voice.action_finished(&done.surface_id, done.accepted);
-        self.pending_actions.remove(&done.surface_id);
-        self.pending_since.remove(&done.surface_id);
-        self.live_pending_actions.remove(&done.surface_id);
-        self.pending_widths.remove(&done.surface_id);
+        self.clear_action_pending(&done.surface_id);
         if let Some((msg, is_danger)) = done.toast {
             self.push_toast(msg, is_danger, cx);
         }
@@ -418,6 +423,10 @@ impl NachoApp {
                 } else {
                     self.download_file(req.clone(), cx);
                 }
+                return true;
+            }
+            if let Some(client) = self.download_client() {
+                self.start_backend_download(client, req.clone(), cx);
                 return true;
             }
             self.push_toast("File downloads are unavailable on this device.", true, cx);

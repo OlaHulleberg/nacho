@@ -40,6 +40,6 @@ mod voice;
 
 pub use app::{BRAND_LOGO, NachoApp, ui_viewport_for_window};
 pub use assets::NachoAssets;
-pub use backend::{RefreshError, UiBackend, UiFuture};
+pub use backend::{RefreshError, SavedFile, UiBackend, UiFuture};
 #[cfg(feature = "desktop")]
 pub use desktop::run;
