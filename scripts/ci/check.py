@@ -1,4 +1,4 @@
-"""Run the bounded PR checks (--pr), affected suites (base ref), or everything (--all)."""
+"""Select CI jobs and run core checks from the same merge-base diff."""
 
 import os
 from pathlib import Path
@@ -8,10 +8,39 @@ import tomllib
 
 PROXY = "plugins/acp-remote/proxy"
 WORKER = "plugins/runtime-cloudflare/worker"
+MOBILE = "plugins/runtime-cloudflare/mobile"
 GPUI = "crates/nacho-gpui"
 MEMBERS = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["members"]
-SHARED = ("crates/nacho-contracts/", "crates/nacho-kernel/", "crates/nacho-sdk/", "crates/nacho-wit/")
-WORKSPACE = ("Cargo.lock", "crates/nacho-host-local/", "scripts/prebuild-test-wasm.sh", "scripts/ci/wasm-artifacts.txt")
+TOOLCHAIN = "rust-toolchain.toml"
+
+
+def worker_plugins():
+    deps = tomllib.loads(Path(WORKER, "Cargo.toml").read_text())["dependencies"]
+    directories = [(Path(WORKER) / d["path"]).resolve() for d in deps.values()
+                   if isinstance(d, dict) and "path" in d]
+    return tuple(f"plugins/{d.name}/" for d in directories if d.parent == Path("plugins").resolve())
+
+
+def classify(paths):
+    def under(*prefixes):
+        return any(p.startswith(prefixes) for p in paths)
+
+    shared = ("crates/nacho-contracts/", "crates/nacho-kernel/")
+    workspace = bool(paths & {"Cargo.toml", "Cargo.lock", "clippy.toml", TOOLCHAIN}) or under(
+        *shared, "crates/nacho-sdk/", "crates/nacho-wit/", "scripts/ci/")
+    return dict(
+        rust=workspace or under("plugins/", "assets/", "scripts/prebuild-test-wasm.sh")
+        or any(p.startswith("crates/") and not p.startswith("crates/nacho-web/web/") for p in paths),
+        workspace=workspace,
+        gpui=bool(paths & {"Cargo.toml", TOOLCHAIN}) or under(
+            GPUI + "/", "crates/nacho-host-local/", "crates/nacho-contracts/src/ui/", "plugins/ui-"),
+        android_apk=under("packaging/android/", MOBILE + "/"),
+        worker=TOOLCHAIN in paths or under(WORKER + "/", "plugins/runtime-cloudflare/isolate/",
+                                          *shared, *worker_plugins()),
+        web_js=under("crates/nacho-web/web/"),
+        site=under("docs/", "site/") or bool(paths & {"assets/nacho-logo.png", "assets/nacho-spinner.webp"}),
+        full=False,
+    )
 
 
 def run(*args, **kwargs):
@@ -19,29 +48,18 @@ def run(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
 
-def rust(*args):
-    run("cargo", "clippy", *args, "--all-targets", "--", "-D", "warnings")
-    run("cargo", "test", *args)
-
-
-def check_crate(directory, quick):
-    manifest = Path(directory) / "Cargo.toml"
+def check_plugin(directory):
+    manifest = Path(directory, "Cargo.toml")
     args = ["--manifest-path", str(manifest)]
-    if directory in MEMBERS or manifest.with_suffix(".lock").exists():
-        args.append("--locked")
+    if directory not in MEMBERS and not manifest.with_suffix(".lock").exists():
+        run("cargo", "generate-lockfile", *args)
+    args.append("--locked")
     if "native" in tomllib.loads(manifest.read_text()).get("features", {}):
         args.extend(["--features", "native"])
-    if quick:
-        run("cargo", "metadata", *args, "--format-version", "1", "--no-deps", "--offline",
-            stdout=subprocess.DEVNULL)
-    elif directory.endswith("/worker"):
-        run("cargo", "clippy", *args, "--target", "wasm32-unknown-unknown", "--", "-D", "warnings")
-        run("cargo", "test", *args)
-    else:
-        rust(*args)
-    if directory == WORKER:
-        run("node", "--test", f"{WORKER}/prebuilt/test_attachments.mjs")
-        run("node", "--test", f"{WORKER}/prebuilt/test_gh_proxy.mjs")
+    run("cargo", "metadata", *args, "--format-version", "1", "--no-deps", stdout=subprocess.DEVNULL)
+    targets = ["--target", "wasm32-unknown-unknown", "--lib"] if directory.endswith("/worker") else ["--all-targets"]
+    run("cargo", "clippy", *args, *targets, "--", "-D", "warnings")
+    run("cargo", "test", *args)
 
 
 def plugin_dirs(paths):
@@ -63,52 +81,54 @@ def plugin_dirs(paths):
     return selected & (plugins | nested)
 
 
-def checks(paths, *, quick=False):
-    def changed(*prefixes):
-        return paths is None or any(path.startswith(prefixes) for path in paths)
-
-    if changed("docs/", "site/", "assets/"):
+def checks(paths):
+    flags = classify(set(paths or []))
+    full = paths is None
+    if full or flags["site"]:
         run("node", "site/build.mjs")
-    if changed("crates/nacho-web/web/"):
+    if full or flags["web_js"]:
         web = Path("crates/nacho-web/web")
         run("node", "--test", *sorted(web.glob("tests/*.test.js")))
         run("npx", "--yes", "-p", "typescript@7.1.2", "tsc", "-p", web / "tsconfig.json", "--noEmit")
+    if not (full or flags["rust"]):
+        return
 
-    broad = changed(*SHARED, "Cargo.toml", "clippy.toml", "rust-toolchain.toml",
-                    ".github/workflows/ci.yml", "scripts/ci/")
-    if not quick and (broad or changed(*WORKSPACE)):
-        run("cargo", "clippy", "--workspace", "--locked", "--all-targets", "--", "-D", "warnings")
-        run("scripts/prebuild-test-wasm.sh")
-        run("cargo", "nextest", "run", "--workspace", "--locked", "-j", "2",
-            env=dict(os.environ, NACHO_TEST_WASM_PREBUILT="1"))
+    if full or flags["workspace"] or "scripts/prebuild-test-wasm.sh" in paths:
+        args = ["--workspace"]
     else:
-        args = ["--locked", "-p", "nacho-kernel"]
-        if changed("crates/nacho-web/", "assets/"):
-            args.extend(["-p", "nacho-web"])
-        if not quick and changed("crates/nacho-tui/"):
-            args.extend(["-p", "nacho-tui"])
-        run("cargo", "clippy", *args, "--all-targets", "--", "-D", "warnings")
-        run("cargo", "nextest", "run", *args)
+        args = ["-p", "nacho-kernel"]
+        for member in MEMBERS:
+            if not member.startswith("crates/"):
+                continue
+            if any(p.startswith(member + "/") or (member == "crates/nacho-web" and p.startswith("assets/"))
+                   for p in paths):
+                args.extend(["-p", Path(member).name])
+    run("cargo", "clippy", *args, "--locked", "--all-targets", "--", "-D", "warnings")
+    env = os.environ.copy()
+    if "--workspace" in args or "nacho-host-local" in args:
+        run("scripts/prebuild-test-wasm.sh")
+        env["NACHO_TEST_WASM_PREBUILT"] = "1"
+    run("cargo", "nextest", "run", *args, "--locked", "-j", "2", env=env)
 
-    for directory in sorted(plugin_dirs(None if broad else paths)):
-        check_crate(directory, quick)
+    # The Worker, GPUI and mobile client have dedicated jobs.
+    for directory in sorted(plugin_dirs(paths) - {WORKER, MOBILE}):
+        check_plugin(directory)
 
-    if broad or changed(f"{GPUI}/", "crates/nacho-host-local/src/", "crates/nacho-host-local/Cargo.toml"):
-        if not quick and os.environ.get("GITHUB_ACTIONS"):
-            run("sudo", "apt-get", "update")
-            run("sudo", "apt-get", "install", "-y", "--no-install-recommends", "pkg-config",
-                "libasound2-dev", "libfontconfig1-dev", "libvulkan-dev", "libwayland-dev", "libx11-dev",
-                "libxcb1-dev", "libxcb-render0-dev", "libxcb-shape0-dev", "libxcb-xfixes0-dev",
-                "libxkbcommon-dev", "libxkbcommon-x11-dev")
-        check_crate(GPUI, quick)
+
+def diff(base):
+    names = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...HEAD"])
+    return set(os.fsdecode(names).split("\0")) - {""}
 
 
 if __name__ == "__main__":
-    base, = sys.argv[1:]
-    if base == "--all":
+    mode, = sys.argv[1:]
+    if mode == "--all":
         checks(None)
     else:
-        quick = base == "--pr"
-        ref = "HEAD^1" if quick else base
-        diff = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", ref, "HEAD"])
-        checks(os.fsdecode(diff).split("\0"), quick=quick)
+        base = (os.getenv("BASE_SHA") or "HEAD^1") if mode.startswith("--") else mode
+        paths = diff(base)
+        if mode == "--changes":
+            for key, value in classify(paths).items():
+                print(f"{key}={str(value or (key == 'full' and os.getenv('FULL') == 'true')).lower()}")
+        else:
+            checks(paths)

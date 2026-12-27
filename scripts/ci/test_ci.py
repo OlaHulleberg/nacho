@@ -8,81 +8,78 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from check import checks, plugin_dirs
+from scripts.ci import check
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def commands(paths, *, quick=False):
-    with patch("check.run") as run:
-        checks(paths, quick=quick)
+def commands(paths):
+    with patch.object(check, "run") as run:
+        check.checks(paths)
     return [" ".join(map(str, call.args)) for call in run.call_args_list]
 
 
 class Selection(unittest.TestCase):
-    def test_docs_still_run_guardrails(self):
-        self.assertEqual(commands(["docs/index.md"]), [
-            "node site/build.mjs",
-            "cargo clippy --locked -p nacho-kernel --all-targets -- -D warnings",
-            "cargo nextest run --locked -p nacho-kernel",
-        ])
+    def test_site_and_web_without_rust(self):
+        self.assertEqual(commands(["docs/index.md"]), ["node site/build.mjs"])
+        self.assertEqual(commands(["README.md"]), [])
+        node, typescript = commands(["crates/nacho-web/web/app.js"])
+        self.assertTrue(node.startswith("node --test"))
+        self.assertIn("--noEmit", typescript)
+        self.assertTrue(check.classify({"assets/nacho-spinner.webp"})["site"])
+        self.assertFalse(check.classify({"assets/other"})["site"])
 
-    def test_proxy_only(self):
-        args = "--manifest-path plugins/acp-remote/proxy/Cargo.toml --locked"
-        self.assertEqual(commands(["plugins/acp-remote/proxy/tests/fixtures/print-path.sh"]),
-                         commands([]) + [f"cargo clippy {args} --all-targets -- -D warnings",
-                                         f"cargo test {args}"])
+    def test_worker_release_tracks_exact_dependencies(self):
+        workflow = (ROOT / ".github/workflows/deploy-cf-worker.yml").read_text()
+        paths = {line.strip()[3:-3] for line in workflow.splitlines()
+                 if line.strip().startswith('- "plugins/') and line.endswith('/**"')}
+        extra = {"plugins/runtime-cloudflare/" + part + "/" for part in ("worker", "isolate", "sandboxd")}
+        self.assertEqual(paths, set(check.worker_plugins()) | extra | {"plugins/github/sandbox/"})
 
-    def test_native_plugin_and_dependents(self):
-        self.assertEqual(plugin_dirs(["plugins/boat-client/src/lib.rs"]),
+    def test_worker_filter(self):
+        for path in ["plugins/accounts/src/lib.rs", "plugins/runtime-cloudflare/isolate/Cargo.toml",
+                     "crates/nacho-kernel/src/lib.rs", "rust-toolchain.toml"]:
+            self.assertTrue(check.classify({path})["worker"], path)
+        for path in ["plugins/voice-local/src/lib.rs", "plugins/runtime-cloudflare/src/lib.rs",
+                     "Cargo.toml", "crates/nacho-workspace/src/lib.rs"]:
+            self.assertFalse(check.classify({path})["worker"], path)
+
+    def test_android_and_gpui_separate(self):
+        for path in ["packaging/android/build.sh", check.MOBILE + "/src/lib.rs"]:
+            self.assertTrue(check.classify({path})["android_apk"])
+        for path in ["plugins/ui-shell/Cargo.toml", "crates/nacho-contracts/src/ui/button.rs"]:
+            flags = check.classify({path})
+            self.assertTrue(flags["gpui"])
+            self.assertFalse(flags["android_apk"])
+
+    def test_native_plugin_and_kernel(self):
+        self.assertEqual(check.plugin_dirs(["plugins/boat-client/src/lib.rs"]),
                          {"plugins/boat-client", "plugins/acp-host-boat", "plugins/sandbox-boat"})
-        self.assertEqual(plugin_dirs(["plugins/plugin-repos/publisher/Cargo.lock"]),
-                         {"plugins/plugin-repos/publisher"})
-        plan = commands(["plugins/ui-sidebar/src/lib.rs", "plugins/ui-sidebar/Cargo.toml"])
-        self.assertEqual(len(plan), 4)
-        self.assertIn("plugins/ui-sidebar/Cargo.toml --locked --features native", plan[-1])
+        plan = commands(["plugins/ui-sidebar/src/lib.rs"])
+        args = "--manifest-path plugins/ui-sidebar/Cargo.toml --locked --features native"
+        self.assertTrue(plan[0].startswith("cargo clippy -p nacho-kernel"))
+        self.assertTrue(plan[1].startswith("cargo nextest run -p nacho-kernel"))
+        self.assertTrue(plan[2].startswith("cargo metadata " + args))
+        self.assertEqual(plan[3:], [f"cargo clippy {args} --all-targets -- -D warnings", f"cargo test {args}"])
 
-    def test_worker_tests_include_host_and_attachments(self):
-        worker = "plugins/runtime-cloudflare/worker"
-        plan = commands([f"{worker}/src/alarm/schedule.rs"])
-        self.assertIn(f"cargo test --manifest-path {worker}/Cargo.toml --locked", plan)
-        self.assertIn(f"node --test {worker}/prebuilt/test_attachments.mjs", plan)
-        self.assertIn(f"node --test {worker}/prebuilt/test_gh_proxy.mjs", plan)
-        self.assertIn("--target wasm32-unknown-unknown", " ".join(plan))
+    def test_workspace_member(self):
+        for cmd in commands(["crates/nacho-workspace/src/lib.rs"]):
+            self.assertIn("-p nacho-workspace", cmd)
+            self.assertNotIn("--workspace", cmd)
 
-    def test_ci_edits_smoke_test_all_manifests(self):
-        for path in (".github/workflows/ci.yml", "scripts/ci/check.py"):
-            plan = commands([path], quick=True)
-            self.assertIn("cargo nextest run --locked -p nacho-kernel", plan)
-            self.assertEqual(sum(cmd.startswith("cargo metadata ") for cmd in plan),
-                             len(plugin_dirs(None)) + 1)
-            self.assertIn("node --test plugins/runtime-cloudflare/worker/prebuilt/test_attachments.mjs", plan)
-            self.assertIn("node --test plugins/runtime-cloudflare/worker/prebuilt/test_gh_proxy.mjs", plan)
-            self.assertFalse(any("--workspace" in cmd or cmd.startswith("sudo ") for cmd in plan))
-
-    def test_host_manifest_selects_gpui(self):
-        plan = commands(["crates/nacho-host-local/Cargo.toml"])
-        self.assertIn("cargo test --manifest-path crates/nacho-gpui/Cargo.toml --locked", plan)
-
-    def test_workspace_builds_wasm_once_and_runs_all_tests(self):
-        for path in ("Cargo.lock", "crates/nacho-host-local/tests/full_app_e2e.rs"):
-            plan = commands([path])
+    def test_workspace_sweep(self):
+        for paths in [["Cargo.lock"], ["scripts/ci/check.py"], ["crates/nacho-contracts/src/lib.rs"], None]:
+            plan = commands(paths)
             self.assertEqual(plan.count("scripts/prebuild-test-wasm.sh"), 1)
             self.assertIn("cargo nextest run --workspace --locked -j 2", plan)
-            self.assertFalse(any("--manifest-path" in cmd for cmd in plan))
-
-    def test_shared_contracts_and_manual_run(self):
-        for paths in (["crates/nacho-contracts/src/lib.rs"], [".github/workflows/ci.yml"], None):
-            plan = "\n".join(commands(paths))
-            for expected in ("--workspace", "nacho-gpui/", "acp-remote/proxy/", "ui-sidebar/",
-                             "plugin-repos/worker/", "runtime-cloudflare/worker/", "wasm32-unknown-unknown"):
-                self.assertIn(expected, plan)
-        self.assertIn("typescript@", " ".join(commands(None)))
+            self.assertIn("cargo clippy --workspace --locked --all-targets -- -D warnings", plan)
+        self.assertIn("plugins/acp-remote/proxy/", " ".join(plan))
+        self.assertNotIn(check.WORKER, " ".join(plan))
 
     def test_failure_stops_the_job(self):
-        with patch("check.subprocess.run", side_effect=subprocess.CalledProcessError(1, "cargo")) as run:
+        with patch.object(subprocess, "run", side_effect=subprocess.CalledProcessError(1, "cargo")) as run:
             with self.assertRaises(subprocess.CalledProcessError):
-                checks([])
+                check.checks(["Cargo.lock"])
             self.assertTrue(run.call_args.kwargs["check"])
 
 

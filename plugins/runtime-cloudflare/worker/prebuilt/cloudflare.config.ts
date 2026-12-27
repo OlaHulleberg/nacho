@@ -9,7 +9,9 @@ const worker = "nacho-host-cf";
 const container = variant === "container"
   ? defineContainer({
       name: "nacho-host-cf-sandboxcontainer",
-      image: { dockerfile: "./sandboxd/Dockerfile" },
+      image: process.env.NACHO_IMAGE_TAG
+        ? { reference: process.env.NACHO_IMAGE_TAG }
+        : { dockerfile: "./sandboxd/Dockerfile" },
       instanceType: { vcpu: 2, memoryMib: 8192, diskMb: 20000 },
       maxInstances: 10,
     })

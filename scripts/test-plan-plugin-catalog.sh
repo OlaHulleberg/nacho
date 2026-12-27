@@ -47,6 +47,13 @@ check_retry() {
   [[ ! -s changed && ! -s removed ]]
 }
 
+# The detection step must not invoke the Rust publisher, even for a stale catalog.
+(
+  cargo() { exit 1; }
+  export -f cargo
+  bash "$root/scripts/plan-plugin-catalog.sh" plugins-latest --plan-only
+  cmp release.json target/merge/existing-index.json
+)
 check_retry true
 cp release.json hosted.json
 check_retry false

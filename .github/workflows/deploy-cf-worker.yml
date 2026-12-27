@@ -11,8 +11,53 @@ on:
       - "plugins/github/sandbox/**"
       - "crates/nacho-contracts/**"
       - "crates/nacho-kernel/**"
-      - "plugins/*/src/**"
-      - "plugins/*/Cargo.toml"
+      - "crates/nacho-workspace/**"
+      - "plugins/accounts/**"
+      - "plugins/acp-harness-agy/**"
+      - "plugins/acp-harness-claude/**"
+      - "plugins/acp-harness-codex/**"
+      - "plugins/acp-harness-opencode/**"
+      - "plugins/acp-harness-vibe/**"
+      - "plugins/acp-host-boat/**"
+      - "plugins/acp-remote/**"
+      - "plugins/agents-md/**"
+      - "plugins/automations/**"
+      - "plugins/boat-client/**"
+      - "plugins/catalog-models-dev/**"
+      - "plugins/codemode/**"
+      - "plugins/commands/**"
+      - "plugins/decisions/**"
+      - "plugins/durable-loop/**"
+      - "plugins/github/**"
+      - "plugins/llm/**"
+      - "plugins/orchestration/**"
+      - "plugins/projects/**"
+      - "plugins/provider-alibaba-token-plan/**"
+      - "plugins/provider-anthropic/**"
+      - "plugins/provider-deepseek/**"
+      - "plugins/provider-gemini/**"
+      - "plugins/provider-openai/**"
+      - "plugins/provider-opencode-go/**"
+      - "plugins/provider-openrouter/**"
+      - "plugins/providers/**"
+      - "plugins/sandbox-boat/**"
+      - "plugins/sandbox-cloudflare/**"
+      - "plugins/sandbox-registry/**"
+      - "plugins/session-log/**"
+      - "plugins/swarm/**"
+      - "plugins/thread-titles/**"
+      - "plugins/tools-core/**"
+      - "plugins/ui-compute/**"
+      - "plugins/ui-conversation/**"
+      - "plugins/ui-registry/**"
+      - "plugins/ui-shell/**"
+      - "plugins/ui-sidebar/**"
+      - "plugins/ui-theme-obsidian/**"
+      - "plugins/ui-workbench/**"
+      - "plugins/usage/**"
+      - "plugins/web-search/**"
+      - "plugins/web-search-exa/**"
+      - "plugins/web-search-tavily/**"
       - ".github/workflows/deploy-cf-worker.yml"
   workflow_dispatch:
     inputs:
@@ -38,20 +83,43 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-node@v7
         with:
           node-version: "26.15.1"
 
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/cache@v4
         with:
-          toolchain: "1.100.1"
-          targets: wasm32-unknown-unknown
-
+          path: ~/.cargo/bin/worker-build
+          key: worker-build-0.10.0
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: plugins/runtime-cloudflare/worker
+          workspaces: plugins/runtime-cloudflare/worker -> target
           shared-key: cf-worker-v1
+
+      - id: image
+        name: Select verified sandbox archive or rebuild
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ $GITHUB_EVENT_NAME == push ]] && bash plugins/runtime-cloudflare/worker/prebuilt/reuse-image.sh; then
+            echo "reuse=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "NACHO_IMAGE_TAG=cloudflare-build/${GITHUB_SHA:0:12}/nacho-host-cf-sandboxcontainer:${GITHUB_SHA:0:12}" >> "$GITHUB_ENV"
+          fi
+      - uses: docker/setup-buildx-action@v3
+        if: steps.image.outputs.reuse != 'true'
+      - uses: docker/build-push-action@v7
+        if: steps.image.outputs.reuse != 'true'
+        with:
+          context: .
+          file: plugins/runtime-cloudflare/sandboxd/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: ${{ env.NACHO_IMAGE_TAG }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
       - name: Build, verify and dry-run Worker release assets
         env:

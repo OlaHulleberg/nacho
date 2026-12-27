@@ -21,17 +21,13 @@ Start with a behavior a user or plugin can observe. For example, after a dropped
 
 ## CI selection
 
-The required `workspace-and-guardrails` PR job has a **one-minute runner timeout**. Queue time is separate. A failed command or timeout blocks the PR. CI doesn't repeat on merge.
+The required `workspace-and-guardrails` check aggregates core, Worker and GPUI/Android jobs. Rust changes run kernel Clippy and tests plus affected packages. Shared changes run the workspace and prebuild WASM fixtures. Site and web changes select their own Node checks. Manual runs use the last commit unless **full** is checked.
 
-- Every PR runs the CI script tests, strict kernel Clippy and kernel tests (including the nine guardrails). Site, web and worker attachment tests run for their respective changes.
-- For affected standalone crates, the PR job checks Cargo manifests offline, not Rust builds. CI configuration changes exercise all manifests, including native plugins, both workers and GPUI, plus the worker attachment tests. The WASM prebuild test checks the script against the inventory using a stub compiler.
-- Use **Actions → CI → Run workflow** to opt into the longer builds. This runs the workspace and WASM suite, native plugins, standalone services, GPUI and web checks. Both workers get WASM Clippy **and** host Rust tests. Only manual runs on `main` save the Rust cache; PRs neither restore the large build cache nor upload their own.
-
-From the repo root, with the Rust toolchain, cargo-nextest, Node and Linux GUI development packages installed:
+From the repository root:
 
 ```bash
-python3 -B scripts/ci/test_ci.py           # selection and prebuild tests
-python3 -B scripts/ci/check.py --pr       # quick checks against HEAD^1 (PR merge commit)
-python3 -B scripts/ci/check.py origin/main # affected builds and tests against a local ref
-python3 -B scripts/ci/check.py --all       # full check
+python3 -m unittest scripts/ci/test_ci.py
+BASE_SHA=origin/main python3 scripts/ci/check.py --changes
+BASE_SHA=origin/main python3 scripts/ci/check.py --pr
+python3 scripts/ci/check.py --all  # full core job; see ci.yml for platform jobs
 ```

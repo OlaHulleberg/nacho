@@ -1,39 +1,154 @@
 name: CI
-
 on:
   pull_request:
   workflow_dispatch:
-permissions:
-  contents: read
+    inputs:
+      full:
+        description: Run every suite
+        type: boolean
+        default: false
 
+permissions: {contents: read}
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
-  workspace-and-guardrails:
+  changes:
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ github.event_name == 'pull_request' && 1 || 60 }}
+    outputs:
+      rust: ${{ steps.diff.outputs.rust }}
+      workspace: ${{ steps.diff.outputs.workspace }}
+      gpui: ${{ steps.diff.outputs.gpui }}
+      android_apk: ${{ steps.diff.outputs.android_apk }}
+      worker: ${{ steps.diff.outputs.worker }}
+      web_js: ${{ steps.diff.outputs.web_js }}
+      site: ${{ steps.diff.outputs.site }}
+      full: ${{ steps.diff.outputs.full }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0, persist-credentials: false}
+      - id: diff
+        env:
+          FULL: ${{ github.event_name == 'workflow_dispatch' && inputs.full }}
+        run: python3 scripts/ci/check.py --changes >> "$GITHUB_OUTPUT"
+
+  core:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.web_js == 'true' || needs.changes.outputs.site == 'true' || needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
     env:
-      CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
       RAYON_NUM_THREADS: 2
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - run: python3 -B scripts/ci/test_ci.py
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: mold,nextest
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "26.15.1"
+        with: {fetch-depth: 0, persist-credentials: false}
+      - run: python3 -m unittest scripts/ci/test_ci.py
       - uses: Swatinem/rust-cache@v2
-        if: github.event_name == 'workflow_dispatch'
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
+      - uses: taiki-e/install-action@v2
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.full == 'true'
+        with: {tool: 'mold,nextest'}
+      - uses: actions/setup-node@v7
+        if: needs.changes.outputs.web_js == 'true' || needs.changes.outputs.site == 'true' || needs.changes.outputs.full == 'true'
+        with: {node-version: '26.15.1'}
+      - run: python3 scripts/ci/check.py ${{ needs.changes.outputs.full == 'true' && '--all' || '--pr' }}
+
+  worker:
+    needs: changes
+    if: needs.changes.outputs.worker == 'true' || needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: python3 -B scripts/ci/check.py ${{ github.event_name == 'pull_request' && '--pr' || '--all' }}
+          workspaces: plugins/runtime-cloudflare/worker -> target
+          shared-key: cf-worker-v1
+      - run: cargo clippy --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --locked --target wasm32-unknown-unknown --lib -- -D warnings
+      - run: cargo test --manifest-path plugins/runtime-cloudflare/worker/Cargo.toml --locked
+      - run: node --test plugins/runtime-cloudflare/worker/prebuilt/test_attachments.mjs plugins/runtime-cloudflare/worker/prebuilt/test_gh_proxy.mjs
+
+  gpui-android:
+    needs: changes
+    if: needs.changes.outputs.gpui == 'true' || needs.changes.outputs.android_apk == 'true' || needs.changes.outputs.full == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: gpui-android-v1
+          workspaces: |
+            . -> target
+            crates/nacho-gpui -> ../../target
+            packaging/android -> ../../target
+      - name: Desktop and mobile renderer
+        if: needs.changes.outputs.gpui == 'true' || needs.changes.outputs.full == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev libfontconfig1-dev \
+            libvulkan-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev
+          for mode in desktop mobile; do
+            args=(--locked --manifest-path crates/nacho-gpui/Cargo.toml --all-targets)
+            if [[ $mode == mobile ]]; then args+=(--no-default-features --features mobile); fi
+            cargo clippy "${args[@]}" -- -D warnings
+            cargo test "${args[@]}"
+          done
+          for plugin in ui-registry ui-shell ui-sidebar ui-conversation ui-workbench ui-theme-obsidian; do
+            cargo test --manifest-path "plugins/$plugin/Cargo.toml" --locked --features native
+          done
+          host=(--locked -p nacho-host-local --no-default-features --features mobile --lib --test cloud_kernel)
+          cargo clippy "${host[@]}" -- -D warnings
+          cargo test "${host[@]}"
+      - name: Mobile protocol and Android host tests
+        if: needs.changes.outputs.android_apk == 'true' || needs.changes.outputs.full == 'true'
+        run: |
+          python3 -m unittest scripts/ci/test_android_publish.py
+          for dir in plugins/runtime-cloudflare/mobile packaging/android; do
+            (cd "$dir" && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked --lib)
+          done
+      - name: Check ARM64 dependency boundary
+        run: |
+          rustup target add aarch64-linux-android
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" "ndk;28.2.13676358"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_NDK_HOME" >> "$GITHUB_ENV"
+          source packaging/android/env.sh
+          args=(--locked --manifest-path packaging/android/Cargo.toml --target aarch64-linux-android)
+          cargo clippy "${args[@]}" --lib -- -D warnings
+          cargo tree "${args[@]}" --edges normal --prefix none > "$RUNNER_TEMP/android-dependencies"
+          for required in nacho-gpui nacho-host-local nacho-kernel wasmtime; do
+            grep -q "^$required " "$RUNNER_TEMP/android-dependencies"
+          done
+          # GPUI and Wasmtime require rustix transitively; reject direct desktop uses.
+          cargo tree "${args[@]}" --edges normal --prefix none --invert rustix --depth 1 > "$RUNNER_TEMP/rustix-users"
+          if grep -E '^(nacho-android|nacho-host-local|nacho-gpui) ' "$RUNNER_TEMP/rustix-users" ||
+             grep -E '^(cpal|gpui_platform|nacho-runtime-local|whisper-rs|cargo-packager-updater|agent-client-protocol|nacho-sandbox-.*|nacho-acp-harness-.*|nacho-acp-host-boat|nacho-voice-.*|nacho-plugin-devtools) ' "$RUNNER_TEMP/android-dependencies"; then
+            echo "Desktop-only dependencies must not ship in Android." >&2
+            exit 1
+          fi
+      - name: Build and verify debug APK
+        if: needs.changes.outputs.android_apk == 'true' || needs.changes.outputs.full == 'true'
+        run: |
+          bash packaging/android/build.sh debug
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -c -P 16 4 "$CARGO_TARGET_DIR/apk/debug/Nacho-debug.apk"
+
+  workspace-and-guardrails:
+    needs: [changes, core, worker, gpui-android]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          JOBS: ${{ toJSON(needs) }}
+        run: jq -e '.changes.result == "success" and all(.[]; .result == "success" or .result == "skipped")' <<< "$JOBS"

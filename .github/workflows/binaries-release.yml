@@ -1,0 +1,115 @@
+name: Static Linux binaries
+on:
+  push:
+    branches: [main]
+    paths:
+      - plugins/acp-remote/proxy/**
+      - crates/nacho-contracts/src/acp_remote.rs
+      - crates/nacho-contracts/src/agent.rs
+      - crates/nacho-contracts/src/decision.rs
+      - crates/nacho-contracts/src/file_store.rs
+      - crates/nacho-contracts/src/llm.rs
+      - crates/nacho-contracts/src/providers.rs
+      - crates/nacho-contracts/src/usage.rs
+  workflow_dispatch:
+
+permissions: {contents: read}
+concurrency:
+  group: binaries-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      binaries: ${{ steps.select.outputs.binaries }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0, persist-credentials: false}
+      - id: select
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          select_binary() {
+            local name=$1 dir=$2
+            shift 2
+            if [[ -z $BEFORE ]] || ! git diff --quiet "$BEFORE" HEAD -- "$dir" "$@"; then
+              jq -cn --arg name "$name" --arg dir "$dir" '{name:$name,dir:$dir}'
+            fi
+          }
+          {
+            select_binary acp-proxy plugins/acp-remote/proxy \
+              crates/nacho-contracts/src/{acp_remote,agent,decision,file_store,llm,providers,usage}.rs
+          } > selected
+          echo "binaries=$(jq -sc . selected)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: detect
+    if: needs.detect.outputs.binaries != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        binary: ${{ fromJSON(needs.detect.outputs.binaries) }}
+        arch: [x86_64, aarch64]
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
+    env:
+      DIR: ${{ matrix.binary.dir }}
+      BIN: nacho-${{ matrix.binary.name }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+      OUT: nacho-${{ matrix.binary.name }}-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update && sudo apt-get install -y musl-tools
+          rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.binary.dir }} -> target
+          shared-key: musl-${{ matrix.binary.name }}-${{ matrix.arch }}
+      - run: |
+          export NACHO_ACP_BUILD_ID="${GITHUB_SHA:0:12}"
+          cargo build --release --locked --manifest-path "$DIR/Cargo.toml" --target "$TARGET"
+          install -s "$DIR/target/$TARGET/release/$BIN" "$OUT"
+          file "$OUT" | grep -E 'statically linked|static-pie linked'
+      - if: matrix.binary.name == 'acp-proxy'
+        run: |
+          "./$OUT" --version | grep -F "build_id=${GITHUB_SHA:0:12})"
+          NACHO_E2E_PROXY_BIN="$PWD/$OUT" python3 -I plugins/acp-host-boat/tests/deployment.py
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.OUT }}
+          path: ${{ env.OUT }}
+
+  publish:
+    needs: [detect, build]
+    permissions: {contents: write}
+    strategy:
+      matrix:
+        binary: ${{ fromJSON(needs.detect.outputs.binaries) }}
+    runs-on: ubuntu-latest
+    env:
+      NAME: ${{ matrix.binary.name }}
+      DIR: ${{ matrix.binary.dir }}
+    steps:
+      - uses: actions/checkout@v7
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: nacho-${{ matrix.binary.name }}-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish immutable assets before the rolling channel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          export IMMUTABLE_TAG="$NAME-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          export RELEASE_TAG="$NAME-latest"
+          (cd dist && sha256sum nacho-"$NAME"-linux-{aarch64,x86_64} > SHA256SUMS && sha256sum -c SHA256SUMS)
+          python3 scripts/binary-manifest.py
+          gh release create "$IMMUTABLE_TAG" dist/* --target "$GITHUB_SHA" --latest=false --notes "Static Linux builds for $NAME"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            gh release create "$RELEASE_TAG" dist/* --target "$GITHUB_SHA" --latest=false --notes "Latest static Linux builds for $NAME"
+          fi
