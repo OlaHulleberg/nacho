@@ -77,6 +77,7 @@ async fn ui_action<H: Host>(
         | "confirm_workspace_removal"
         | "toggle_scope"
         | "reset_overrides"
+        | "request_runtime_disconnect" | "cancel_runtime_disconnect" | "confirm_runtime_disconnect"
         | "request_account_sign_out"
         | "cancel_account_sign_out"
         | "confirm_account_sign_out" => {

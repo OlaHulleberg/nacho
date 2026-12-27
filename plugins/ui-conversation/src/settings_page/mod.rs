@@ -107,7 +107,7 @@ pub(crate) async fn page<H: Host>(
         resolve_tab_with_extras(&studio.settings_tab, &extras)
     };
     let show_navigation = !compact || index;
-    let runtimes = if show_navigation || tab == "runtimes" {
+    let runtimes = if index || tab == "runtimes" {
         runtime::list(host).await
     } else {
         ListRuntimesRes::default()
@@ -189,7 +189,7 @@ async fn pane_content<H: Host>(
             "appearance" => appearance::section(view.studio, client_context),
             "attachments" => attachments::section(view.studio),
             "permissions" => permissions::section(host, view.studio).await,
-            _ => runtimes_section(view.runtimes),
+            _ => runtimes_section(host, view.runtimes).await,
         }]
     };
     if view.studio.settings_tab == "agents"
@@ -216,6 +216,9 @@ pub(crate) async fn action<H: Host>(
         }
         "toggle_scope" | "reset_overrides" => {
             permissions::apply(host, request, client_context).await
+        }
+        "request_runtime_disconnect" | "cancel_runtime_disconnect" | "confirm_runtime_disconnect" => {
+            runtimes::disconnect::apply(host, request, client_context).await
         }
         "request_account_sign_out" | "cancel_account_sign_out" | "confirm_account_sign_out" => {
             accounts::apply(host, request, client_context).await
@@ -351,7 +354,6 @@ fn settings_nav_panel(items: Vec<UiNode>) -> UiNode {
 
 fn builtin_nav_badge(id: &str, view: &NavView<'_>) -> Option<String> {
     match id {
-        "runtimes" => Some(view.runtimes.runtimes.len().to_string()),
         "workspaces" => Some(view.projects.projects.len().to_string()),
         "appearance" => Some(if view.studio.theme_mode == "light" {
             "Day".to_owned()
