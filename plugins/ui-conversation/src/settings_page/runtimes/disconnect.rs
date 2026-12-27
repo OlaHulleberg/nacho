@@ -49,7 +49,11 @@ pub(super) async fn modal(host: &impl Host, list: &ListRuntimesRes) -> Option<Ui
         .runtimes
         .iter()
         .find(|t| pending(t).as_ref() == Some(&value))?;
-    let payload = json!({"runtime_id":target.id});
+    Some(dialog(target))
+}
+
+fn dialog(target: &RuntimeTarget) -> UiNode {
+    let payload = json!({"runtime_id": target.id});
     let buttons = nodes::justify_row(
         8,
         Justify::End,
@@ -66,7 +70,7 @@ pub(super) async fn modal(host: &impl Host, list: &ListRuntimesRes) -> Option<Ui
                 .build(),
         ],
     );
-    Some(UiNode::Overlay {
+    UiNode::Overlay {
         id: "runtime-disconnect-dialog".into(),
         dim_backdrop: true,
         dismiss: Some(UiActionTarget {
@@ -100,7 +104,7 @@ pub(super) async fn modal(host: &impl Host, list: &ListRuntimesRes) -> Option<Ui
                 buttons,
             ],
         )],
-    })
+    }
 }
 
 async fn change_pending(host: &impl Host, value: Value, request: bool) -> Result<bool, HostError> {
