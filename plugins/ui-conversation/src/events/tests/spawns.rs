@@ -213,3 +213,35 @@ fn thread_logos_follow_each_launch_in_both_disclosure_states() {
         }
     }
 }
+
+#[test]
+fn reversed_task_views_do_not_reorder_spawns() {
+    let mut events = start();
+    let mut views = Vec::new();
+    for (seq, id) in [(3, "z"), (7, "a")] {
+        let task = json!({"task_id":id,"parent_session_id":"thread","child_session_id":id,
+            "title":id,"work_state":"working","created_seq":seq});
+        events.push(event(
+            seq,
+            "tool_call",
+            json!({"name":"delegate_task","call_id":id}),
+        ));
+        events.push(event(
+            seq + 1,
+            "tool_result",
+            json!({"call_id":id,"result":{"ok":true,
+            "output":json!({"task":task}).to_string()}}),
+        ));
+        events.extend(launch(seq + 2, &format!("launch-{id}"), true));
+        views.push(serde_json::from_value(task).unwrap());
+    }
+    views.reverse();
+    let tools = collect_tools(&events);
+    let plan = subagents::GroupPlan::build(&events, &views, &tools, &BTreeSet::new());
+    let tasks = &plan.groups[&3].tasks;
+    assert_eq!(tasks, &[views[1].clone(), views[0].clone()]);
+    assert_eq!(
+        plan.launches[&5].iter().map(|l| l.seq).collect::<Vec<_>>(),
+        [5, 9]
+    );
+}

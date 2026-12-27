@@ -161,6 +161,8 @@ pub struct ListTaskViewsReq {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskView {
+    #[serde(default)]
+    pub created_seq: u64,
     pub task_id: String,
     pub parent_session_id: String,
     pub child_session_id: String,

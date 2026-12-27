@@ -15,7 +15,15 @@ impl FastSql for Sessions {
             ("root".into(), json!({"id":"root","title":"Root"})),
             (
                 "child".into(),
-                json!({"id":"child","title":"Child","parent_session_id":"root"}),
+                json!({"id":"child","title":"Child","parent_session_id":"root","created_at_ms":2}),
+            ),
+            (
+                "z".into(),
+                json!({"id":"z","title":"Z","parent_session_id":"root","created_at_ms":1,"updated_at_ms":9}),
+            ),
+            (
+                "a".into(),
+                json!({"id":"a","title":"A","parent_session_id":"root","created_at_ms":1,"updated_at_ms":4}),
             ),
         ])
     }
@@ -140,7 +148,7 @@ fn only_short_root_pages_list_children() -> Result<(), KernelError> {
         assert_eq!(result.events[0].session_id, page.poll.id());
         assert_eq!(
             result.children.len(),
-            usize::from(page.poll.may_have_children)
+            3 * usize::from(page.poll.may_have_children)
         );
     }
     Ok(())
@@ -181,5 +189,15 @@ fn before_seq_returns_ascending_byte_bounded_window() -> Result<(), KernelError>
     assert!(page.has_more);
     let seqs: Vec<u64> = page.events.iter().map(|ev| ev.seq).collect();
     assert_eq!(seqs, [12, 13, 14]);
+    Ok(())
+}
+
+#[test]
+fn children_follow_creation_time_then_id() -> Result<(), KernelError> {
+    let sessions = children(&Sessions)?;
+    assert_eq!(
+        sessions.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["a", "z", "child"]
+    );
     Ok(())
 }
