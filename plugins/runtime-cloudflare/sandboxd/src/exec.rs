@@ -65,7 +65,10 @@ pub async fn exec_stream(
     validate_request(&req)?;
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(128);
     tokio::spawn(async move {
-        let res = run_command(&state, &req, Some(tx.clone())).await;
+        let res = tokio::select! {
+            _ = tx.closed() => return,
+            res = run_command(&state, &req, Some(tx.clone())) => res,
+        };
         let frame = json!({ "type": "done", "result": res });
         let _ = tx.send(Ok(Event::default().data(frame.to_string()))).await;
     });
@@ -87,7 +90,7 @@ fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
     let work_dir = resolve_work_dir(&state.workspace_dir, &req.cwd);
     let path_env = build_path_env(&state.cargo_home, &req.env);
     let mut cmd = Command::new("/bin/bash");
-    cmd.arg("-c")
+    cmd.process_group(0).kill_on_drop(true).arg("-c")
         .arg(&req.command)
         .current_dir(&work_dir)
         .env("CARGO_HOME", &state.cargo_home)
@@ -111,25 +114,14 @@ async fn run_command(
     );
     crate::gh_bridge::configure(&req.env);
     let mut cmd = build_shell_command(state, req);
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => return failed_exec(format!("failed to spawn shell: {err}"), &state.boot_id),
     };
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_task = tokio::spawn(pump_stream(stdout_pipe, "stdout", sse.clone()));
-    let err_task = tokio::spawn(pump_stream(stderr_pipe, "stderr", sse));
-    let status = tokio::time::timeout(timeout, child.wait()).await;
-    let (exit_code, timed_out, signal_note) = match status {
-        Ok(Ok(exit)) => interpret_exit(exit),
-        Ok(Err(err)) => (1, false, Some(format!("process wait failed: {err}"))),
-        Err(_) => {
-            let _ = child.kill().await;
-            (124, true, None)
-        }
-    };
-    let stdout = out_task.await.unwrap_or_default();
-    let mut stderr = err_task.await.unwrap_or_default();
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let (exit_code, timed_out, signal_note) =
+        supervise(child, timeout, sse, &mut stdout, &mut stderr).await;
     if let Some(note) = signal_note {
         append_stderr(&mut stderr, &note);
     }
@@ -152,15 +144,59 @@ async fn run_command(
     }
 }
 
+struct Group(Option<rustix::process::Pid>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0 {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+async fn supervise(
+    mut child: tokio::process::Child,
+    limit: Duration,
+    sse: Option<mpsc::Sender<Result<Event, Infallible>>>,
+    out: &mut String,
+    err: &mut String,
+) -> (i32, bool, Option<String>) {
+    let mut group = Group(child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32)));
+    let pipes = futures_util::future::join(
+        pump_stream(child.stdout.take(), "stdout", sse.clone(), out),
+        pump_stream(child.stderr.take(), "stderr", sse, err),
+    );
+    tokio::pin!(pipes);
+    let wait = tokio::time::timeout(limit, child.wait());
+    tokio::pin!(wait);
+    let (status, drained) = tokio::select! {
+        status = &mut wait => (status, false),
+        _ = &mut pipes => (wait.await, true),
+    };
+    let result = match status {
+        Ok(Ok(exit)) => {
+            group.0 = None;
+            interpret_exit(exit)
+        }
+        Ok(Err(e)) => (1, false, Some(format!("process wait failed: {e}"))),
+        Err(_) => (124, true, None),
+    };
+    drop(group);
+    if !drained {
+        let _ = tokio::time::timeout(Duration::from_millis(300), pipes).await;
+    }
+    result
+}
+
 async fn pump_stream<R: AsyncRead + Unpin>(
     pipe: Option<R>,
     stream_name: &'static str,
     sse: Option<mpsc::Sender<Result<Event, Infallible>>>,
-) -> String {
+    acc: &mut String,
+) {
     let Some(mut reader) = pipe else {
-        return String::new();
+        return;
     };
-    let mut acc = String::new();
     let mut buf = [0_u8; 4096];
     while let Ok(n) = reader.read(&mut buf).await {
         if n == 0 {
@@ -179,7 +215,6 @@ async fn pump_stream<R: AsyncRead + Unpin>(
                 .await;
         }
     }
-    acc
 }
 
 fn build_path_env(cargo_home: &Path, env: &BTreeMap<String, String>) -> String {

@@ -240,3 +240,6 @@ async fn hydrate_clone_restores_branch_fetches_pinned_commit_and_rejects_bad_che
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
     assert_eq!(res["ok"], json!(false));
 }
+
+#[path = "workspace_tests.rs"]
+mod workspace;

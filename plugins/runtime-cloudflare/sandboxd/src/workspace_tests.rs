@@ -1,0 +1,115 @@
+use super::{call_json, new_test_app};
+use crate::{router, state::AppState};
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tower::ServiceExt;
+
+async fn post(app: &Router, route: &str, body: Value) -> Value {
+    let (status, value) =
+        call_json(app, Method::POST, &format!("/ws/v2/{route}"), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    value
+}
+async fn blobs(app: &Router) -> Result<(), Box<dyn std::error::Error>> {
+    let key = nacho_workspace::cas::hash(b"blob");
+    let path = format!("/ws/v2/blob/{key}");
+    let req = Request::put(&path).body(Body::from("blob"))?;
+    assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::OK);
+    let (status, value) = call_json(app, Method::GET, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(value, "blob");
+    Ok(())
+}
+#[tokio::test]
+async fn workspace_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    let (dir, app) = new_test_app();
+    let (_, health) = call_json(&app, Method::GET, "/health", None).await;
+    assert_eq!(health["capabilities"][0], "workspace_v2");
+    assert_eq!(health["workspace_info"]["boot_id"], health["boot_id"]);
+    blobs(&app).await?;
+    assert_eq!(post(&app, "attach", json!({"epoch":7})).await["epoch"], 7);
+    post(&app, "fs/write", json!({"path":"p","content":"one"})).await;
+    post(&app, "fs/write", json!({"path":"p/q","content":"two"})).await;
+    assert_eq!(
+        post(&app, "fs/stat", json!({"path":"p"})).await["kind"],
+        "dir"
+    );
+    post(&app, "fs/write", json!({"path":"p","content":"three"})).await;
+    post(
+        &app,
+        "fs/edit",
+        json!({"path":"p","old_text":"three","new_text":"four"}),
+    )
+    .await;
+    assert_eq!(
+        post(&app, "fs/read", json!({"path":"p"})).await["content"],
+        "four"
+    );
+    assert_eq!(
+        post(&app, "fs/list", json!({})).await["paths"],
+        json!(["p"])
+    );
+    let c = post(&app, "commit", json!({"actor":"test","reason":"edit"})).await;
+    assert_eq!(c["head_seq"], 1);
+    assert_eq!(
+        post(&app, "changes", json!({"seq":0})).await["commits"][0],
+        c["commit"]
+    );
+    post(&app, "fs/delete", json!({"path":"p"})).await;
+    drop(app);
+    let d = dir.path();
+    let app = router(AppState::new(
+        d.join("workspace"),
+        d.join("cargo"),
+        d.join("persist"),
+        d.join("tmp"),
+    ));
+    let info = post(&app, "info", json!({})).await;
+    assert_eq!(info["epoch"], 7);
+    assert_eq!(info["head_seq"], 2);
+    assert_eq!(
+        post(&app, "changes", json!({"seq":1})).await["commits"][0]["reason"],
+        "recovered"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn exec_timeout_terminates_group_and_bounds_pipe_drain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, app) = new_test_app();
+    for (cmd, code) in [
+        ("(sleep 1.5; touch escaped) & echo ready; wait", 124),
+        ("sleep 5 & echo ready", 0),
+    ] {
+        let body = json!({"command":cmd,"timeout_ms":1000});
+        let (status, result) = tokio::time::timeout(
+            Duration::from_secs(3),
+            call_json(&app, Method::POST, "/exec", Some(body)),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["exit_code"], code);
+        assert_eq!(result["stdout"], "ready\n");
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!dir.path().join("workspace/escaped").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn binary_writes_and_missing_edits() {
+    let (_dir, app) = new_test_app();
+    post(&app, "fs/write", json!({"path":"raw","bytes":[255,0]})).await;
+    let result = post(&app, "fs/read", json!({"path":"raw"})).await;
+    assert_eq!(result["bytes"], json!([255,0]));
+    assert!(result["content"].is_null());
+    post(&app, "fs/write", json!({"path":"f","content":"text"})).await;
+    let result = post(&app, "fs/edit", json!({"path":"f","old_text":"missing","new_text":"x"})).await;
+    assert_eq!(result["error_code"], "old_text_not_found");
+}

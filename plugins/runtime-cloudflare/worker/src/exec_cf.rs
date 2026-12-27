@@ -240,6 +240,8 @@ fn is_javascript(language: &str) -> bool {
 
 fn error_exec_result(stderr: String, backend: &str) -> ExecResult {
     ExecResult {
+        workspace_epoch: None,
+        workspace_head_seq: None,
         workspace_committed: false,
         stdout: String::new(),
         stderr,
@@ -484,7 +486,7 @@ impl CfExecRouterPlugin {
             match self.try_pool(ctx, &req, &state).await {
                 Ok(Some(result)) => return Ok(result),
                 Ok(None) => {}
-                Err(error) => return Ok(error),
+                Err(message) => return Ok(error_exec_result(message, "sandbox-pool")),
             }
         }
         if !is_available(&self.env, &req.session_id).await {
@@ -535,7 +537,7 @@ impl CfExecRouterPlugin {
         ctx: &Context,
         req: &ExecRequest,
         state: &ContainerState,
-    ) -> Result<Option<ExecResult>, ExecResult> {
+    ) -> Result<Option<ExecResult>, String> {
         let sandbox_req = SandboxExecReq {
             exec: req.clone(),
             cwd: state.cwd.clone(),
@@ -559,7 +561,7 @@ impl CfExecRouterPlugin {
             Err(KernelError::Plugin { code, message })
                 if code != "no_sandboxes" && code != "service_not_found" =>
             {
-                Err(error_exec_result(message, "sandbox-pool"))
+                Err(message)
             }
             Err(_) => Ok(None),
         }
@@ -680,6 +682,8 @@ impl CfExecRouterPlugin {
                     return self.run_container(req, event_session_id).await;
                 }
                 return Ok(ExecResult {
+                    workspace_epoch: None,
+                    workspace_head_seq: None,
                     workspace_committed: false,
                     stdout: String::new(),
                     stderr: format!(

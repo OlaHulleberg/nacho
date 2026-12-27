@@ -1,8 +1,14 @@
 FROM rust:1.100.1-bookworm AS builder
 WORKDIR /src
-COPY Cargo.toml clippy.toml ./
-COPY src ./src
-RUN cargo build --release
+COPY Cargo.toml ./
+COPY crates/nacho-contracts/Cargo.toml crates/nacho-contracts/
+COPY crates/nacho-contracts/src crates/nacho-contracts/src
+COPY crates/nacho-workspace/Cargo.toml crates/nacho-workspace/
+COPY crates/nacho-workspace/src crates/nacho-workspace/src
+COPY plugins/runtime-cloudflare/sandboxd/Cargo.* plugins/runtime-cloudflare/sandboxd/
+COPY plugins/runtime-cloudflare/sandboxd/src plugins/runtime-cloudflare/sandboxd/src
+RUN sed -i '/^members = \[/,/^\]/c members = ["crates/nacho-contracts", "crates/nacho-workspace"]' Cargo.toml
+RUN cargo build --release --locked --target-dir target --manifest-path plugins/runtime-cloudflare/sandboxd/Cargo.toml
 
 FROM rust:1.100.1-bookworm
 RUN apt-get update && apt-get install -y --no-install-recommends \

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/nacho-wit",
+    "crates/nacho-workspace",
     "crates/nacho-contracts",
     "crates/nacho-kernel",
     "crates/nacho-sdk",

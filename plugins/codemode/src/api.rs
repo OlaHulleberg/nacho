@@ -351,6 +351,8 @@ async fn run<H: Host>(
         code: request.code,
         language: request.language,
         workspace_files,
+        workspace_epoch: None,
+        workspace_head_seq: None,
         workspace_deferred: defer_workspace,
         backend: request.backend,
         compute_tier: request.compute_tier,

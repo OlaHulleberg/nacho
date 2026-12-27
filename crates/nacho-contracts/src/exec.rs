@@ -41,6 +41,10 @@ pub struct RepoHydration {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_head_seq: Option<u64>,
     pub session_id: String,
     pub code: String,
     #[serde(default = "default_language")]
@@ -75,6 +79,10 @@ fn default_timeout_ms() -> u64 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_head_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub workspace_committed: bool,
     pub stdout: String,
@@ -223,4 +231,16 @@ impl ExecStreams {
             self.primary = self.others.pop().unwrap_or_default();
         }
     }
+}
+
+#[test]
+fn legacy_exec_roundtrip() -> serde_json::Result<()> {
+    use serde_json::{from_value, json, to_value};
+    let req: ExecRequest = from_value(json!({"session_id":"s","code":"true"}))?;
+    let res: ExecResult = from_value(json!({"stdout":"","stderr":"","exit_code":0,"backend_used":"local"}))?;
+    for value in [to_value(req)?, to_value(res)?] {
+        assert!(value.get("workspace_epoch").is_none());
+        assert!(value.get("workspace_head_seq").is_none());
+    }
+    Ok(())
 }

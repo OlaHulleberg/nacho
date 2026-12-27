@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const ALLOWED_CORE_CRATES: [&str; 8] = [
+const ALLOWED_CORE_CRATES: [&str; 9] = [
     "nacho-contracts",
     "nacho-gpui",
     "nacho-host-local",
@@ -13,6 +13,7 @@ const ALLOWED_CORE_CRATES: [&str; 8] = [
     "nacho-tui",
     "nacho-web",
     "nacho-wit",
+    "nacho-workspace",
 ];
 
 const FORBIDDEN_VENDOR_TOKENS: [&str; 11] = [
@@ -181,6 +182,7 @@ fn core_crates_and_capabilities_contain_no_vendor_or_marketplace_leakage() {
     let root = repo_root();
     let dirs = [
         "crates/nacho-wit/src",
+        "crates/nacho-workspace/src",
         "crates/nacho-contracts/src",
         "crates/nacho-kernel/src",
         "crates/nacho-sdk/src",
@@ -199,7 +201,7 @@ fn core_crates_and_capabilities_contain_no_vendor_or_marketplace_leakage() {
         &FORBIDDEN_VENDOR_TOKENS,
         false,
         |rel, line| {
-            rel == "crates/nacho-host-local/src/capabilities/workspace_local.rs"
+            matches!(rel, "crates/nacho-host-local/src/capabilities/workspace_local.rs" | "crates/nacho-workspace/src/policy.rs")
                 && line.contains("\".wrangler\"")
         },
     );

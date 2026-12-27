@@ -707,6 +707,8 @@ impl WorkspaceGitPlugin {
             code: spec.code,
             language: "shell".to_owned(),
             workspace_files: BTreeMap::new(),
+            workspace_epoch: None,
+            workspace_head_seq: None,
             workspace_deferred: true,
             backend: nacho_contracts::exec::ExecBackendHint::Container,
             compute_tier: None,

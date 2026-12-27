@@ -6,9 +6,10 @@ license = "MIT"
 description = "Container-side execution and workspace sync daemon for Nacho remote runtimes."
 
 [dependencies]
+nacho-workspace = { path = "../../../crates/nacho-workspace" }
 axum = "0.8"
 base64 = "0.23"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs","process"] }
 futures-util = "0.3"
 getrandom = "0.4"
 serde = { version = "1.0", features = ["derive"] }
