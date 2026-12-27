@@ -876,25 +876,35 @@ fn missing_baseline_keeps_existing_vm_edits() {
     host.check_baseline();
 }
 
+#[cfg(target_os = "linux")]
+fn workspaced_bin() -> std::path::PathBuf {
+    static BUILT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("helper/target/debug/nacho-workspaced");
+            if !bin.exists() {
+                assert!(
+                    Command::new("cargo")
+                        .args(["build", "--locked", "--target-dir", "target"])
+                        .current_dir("helper")
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            bin
+        })
+        .clone()
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn owner_boundary_adopts_disk_and_warm_commands_skip_python() {
     let f = Fixture::new();
     f.run("echo disk > log").unwrap();
     assert!(!f.py_envs.lock().unwrap().is_empty());
-    let bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("helper/target/debug/nacho-workspaced");
-    if !bin.exists() {
-        assert!(
-            Command::new("cargo")
-                .args(["build", "--locked", "--target-dir", "target"])
-                .current_dir("helper")
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    std::os::unix::fs::symlink(bin, f.dir.path().join("owner")).unwrap();
+    std::os::unix::fs::symlink(workspaced_bin(), f.dir.path().join("owner")).unwrap();
     f.py_envs.lock().unwrap().clear();
     f.edit("log", "stale");
     let mut writer = Command::new("sh")
@@ -922,6 +932,22 @@ fn owner_boundary_adopts_disk_and_warm_commands_skip_python() {
     }
     writer.wait().unwrap();
     assert!(f.py_envs.lock().unwrap().is_empty());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn owner_commit_ignores_dirs_and_symlinks_in_deleted_files() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.dir.path().join("workspace")).unwrap();
+    std::os::unix::fs::symlink(workspaced_bin(), f.dir.path().join("owner")).unwrap();
+    let first = f
+        .run("mkdir -p sub && echo hi > sub/a.txt && ln -s a.txt sub/link")
+        .unwrap();
+    let deleted = first["result"]["deleted_files"].as_array().unwrap();
+    assert!(deleted.is_empty(), "unexpected deleted_files: {deleted:?}");
+    assert_eq!(first["result"]["file_changes"]["sub/a.txt"], "hi\n");
+    let second = f.run("rm sub/a.txt").unwrap();
+    assert_eq!(second["result"]["deleted_files"], json!(["sub/a.txt"]));
 }
 
 #[test]

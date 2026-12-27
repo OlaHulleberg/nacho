@@ -22,6 +22,115 @@ async fn workspace_rpc_v2(
         .map_err(|e| HostError::new("workspace_rpc", e.to_string()))
 }
 
+async fn ensure_live_session(
+    host: &impl Host,
+    cfg: &mut BoatConfig,
+    id: &str,
+    compute_tier: Option<nacho_contracts::exec::ComputeTier>,
+    allow_create: bool,
+) -> Result<(BoatSessionState, bool), HostError> {
+    let policy = LeasePolicy::from_config(cfg);
+    let idle_secs = cfg.ttl_seconds.max(lease::DEFAULT_IDLE_TTL_SECS);
+    let op_ttl_secs = policy.active_ttl_secs(idle_secs);
+    let ready_req = SessionReadyReq {
+        session_id: id,
+        compute_tier,
+        policy: &policy,
+        op_ttl_secs,
+    };
+    if let Some(hot) = sizing::try_hot_session(host, cfg, &ready_req).await? {
+        return Ok((hot, true));
+    }
+    let ready = if allow_create {
+        sizing::ensure_session_ready(host, cfg, &ready_req).await?
+    } else {
+        sizing::ensure_existing_session_ready(host, cfg, &ready_req).await?
+    };
+    let lease_grant = lease::ensure_active_lease(
+        host,
+        cfg,
+        &EnsureLeaseReq {
+            sandbox_id: &ready.state.sandbox_id,
+            record: &ready.record,
+            op_ttl_secs,
+            force_extend: false,
+        },
+    )
+    .await?;
+    session::verify(host, id, &ready.state, &lease_grant).await?;
+    Ok((ready.state, false))
+}
+
+async fn run_live_rpc(
+    host: &impl Host,
+    cfg: &mut BoatConfig,
+    id: &str,
+    rpc: &str,
+    input: Value,
+) -> Result<(BoatSessionState, Value), HostError> {
+    let (session, hot) = ensure_live_session(host, cfg, id, None, false).await?;
+    match workspace_rpc_v2(host, cfg, &session.sandbox_id, rpc, input.clone()).await {
+        Ok(res) => Ok((session, res)),
+        Err(err) if hot && is_hot_retry_error(&err) => {
+            let _ = session::invalidate(host, id, &session).await;
+            let (session, _) = ensure_live_session(host, cfg, id, None, false).await?;
+            let res = workspace_rpc_v2(host, cfg, &session.sandbox_id, rpc, input).await?;
+            Ok((session, res))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError> {
+    let id = input["session_id"].as_str().unwrap_or_default();
+    let tier = input
+        .get("compute_tier")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .map(decode)
+        .transpose()?;
+    let mut cfg = require_config(host).await?;
+    let (mut session, hot) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
+    let legacy_hydrated = session.hydrated && !session.workspace_v2_ready;
+    if !session.workspace_v2_ready && session.workspaced_version.is_empty() {
+        let version = match crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await {
+            Some(v) => v,
+            None if hot => {
+                let _ = session::invalidate(host, id, &session).await;
+                (session, _) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
+                match crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await {
+                    Some(v) => v,
+                    None => return Ok(Value::Null),
+                }
+            }
+            None => return Ok(Value::Null),
+        };
+        session = session::update(host, id, &session, |cur| {
+            cur.workspaced_version.clone_from(&version);
+            Ok(())
+        })
+        .await?;
+    }
+    let info_val = match workspace_rpc_v2(host, &cfg, &session.sandbox_id, "info", json!({})).await {
+        Ok(val) => val,
+        Err(err) if hot && is_hot_retry_error(&err) => {
+            let _ = session::invalidate(host, id, &session).await;
+            (session, _) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
+            workspace_rpc_v2(host, &cfg, &session.sandbox_id, "info", json!({})).await?
+        }
+        Err(err) => return Err(err),
+    };
+    let info: WorkspaceInfo = decode(info_val)?;
+    Ok(json!({
+        "instance_id": session.sandbox_id,
+        "epoch": info.epoch,
+        "boot_id": info.boot_id,
+        "head_seq": info.head_seq,
+        "dirty_count": info.dirty_count,
+        "legacy_hydrated": legacy_hydrated,
+    }))
+}
+
 pub(super) async fn dispatch(
     host: &impl Host,
     method: &str,
@@ -30,9 +139,18 @@ pub(super) async fn dispatch(
     if method == "workspace_binding" {
         let id = input["session_id"].as_str().unwrap_or_default();
         let state = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, id).await?;
-        return Ok(state.filter(|s|s.workspace_v2_ready).map_or(Value::Null,|s|json!({
-            "instance_id":s.sandbox_id,"epoch":s.owner_epoch,"boot_id":s.owner_boot,"head_seq":s.owner_seq,"dirty_count":0
-        })));
+        return Ok(state.filter(|s| s.workspace_v2_ready).map_or(Value::Null, |s| {
+            json!({
+                "instance_id": s.sandbox_id,
+                "epoch": s.owner_epoch,
+                "boot_id": s.owner_boot,
+                "head_seq": s.owner_seq,
+                "dirty_count": 0
+            })
+        }));
+    }
+    if method == "workspace_ensure" {
+        return ensure_owner(host, input).await;
     }
     let rpc = match method {
         "workspace_info" => "info",
@@ -48,21 +166,21 @@ pub(super) async fn dispatch(
         "workspace_blob_put" => "blob/put",
         _ => return Err(unknown(SERVICE, method)),
     };
-    let id = input["session_id"].as_str().unwrap_or_default();
-    let cfg = require_config(host).await?;
-    let state = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, id)
+    let id = input["session_id"].as_str().unwrap_or_default().to_owned();
+    let mut cfg = require_config(host).await?;
+    store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &id)
         .await?
-        .filter(|s| s.generation == cfg.generation && s.workspace_v2_ready)
+        .filter(|s| {
+            s.generation == cfg.generation
+                && (s.workspace_v2_ready || !s.workspaced_version.is_empty())
+        })
         .ok_or_else(|| HostError::new("workspace_unavailable", "Owner not attached"))?;
-    inspect_session(host, &cfg, id, &state)
-        .await?
-        .ok_or_else(|| HostError::new("workspace_unavailable", "VM missing"))?;
-    let mut result = workspace_rpc_v2(host, &cfg, &state.sandbox_id, rpc, input.clone()).await?;
+    let (session, mut result) = run_live_rpc(host, &mut cfg, &id, rpc, input).await?;
     if rpc == "info" {
-        result["instance_id"] = json!(state.sandbox_id);
+        result["instance_id"] = json!(session.sandbox_id);
     }
     if rpc == "attach" {
-        save(host, id, &state, decode(result.clone())?).await?;
+        save(host, &id, &session, decode(result.clone())?).await?;
     }
     Ok(result)
 }
@@ -149,7 +267,8 @@ pub(super) async fn commit(
                         delta.file_changes.insert(change.path, text.into());
                     }
                 }
-                _ => delta.deleted_files.push(change.path),
+                Some(_) => {}
+                None => delta.deleted_files.push(change.path),
             }
         }
     }

@@ -25,6 +25,20 @@ fn hash(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+pub(crate) fn is_fencing_error(err: &str) -> bool {
+    matches!(
+        err,
+        "owner fenced"
+            | "stale_epoch"
+            | "stale commit"
+            | "stale boat"
+            | "boat owner mismatch"
+            | "stale or invalid commit"
+            | "journal fork"
+            | "stale adoption"
+    ) || err.contains("stale_epoch")
+}
+
 trait Database {
     fn query(&self, sql: &str, args: &[&str]) -> Result<Vec<String>>;
     fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T>;
@@ -101,13 +115,27 @@ impl<D: Database> Broker<'_, D> {
         }
         Ok(())
     }
-    fn reclaim_isolate(&self) -> Result<()> {
+    fn can_reclaim_isolate(&self) -> Result<()> {
         let state = self.ensure_state()?;
-        if state.owner_kind != "isolate" {
-            let sql = "UPDATE workspace_state SET owner_kind='isolate',owner_instance_id=NULL,boot_id=NULL,epoch=epoch+1,head_seq=0,mirror_seq=0,snapshot_seq=0,updated_at_ms=? WHERE session_id=?";
-            self.db.query(sql, &[&self.db.now().to_string(), self.id])?;
+        if state.owner_kind != "isolate" && state.head_seq != state.mirror_seq {
+            return Err("owner journal catch-up required before replacement".into());
         }
         Ok(())
+    }
+    fn reclaim_isolate_in_tx(&self) -> Result<()> {
+        let state = self.ensure_state()?;
+        if state.owner_kind == "isolate" {
+            return Ok(());
+        }
+        if state.head_seq != state.mirror_seq {
+            return Err("owner journal catch-up required before replacement".into());
+        }
+        let sql = "UPDATE workspace_state SET owner_kind='isolate',owner_instance_id=NULL,boot_id=NULL,epoch=epoch+1,head_seq=0,mirror_seq=0,snapshot_seq=0,updated_at_ms=? WHERE session_id=?";
+        self.db.query(sql, &[&self.db.now().to_string(), self.id])?;
+        Ok(())
+    }
+    fn reclaim_isolate(&self) -> Result<()> {
+        self.db.atomic(|| self.reclaim_isolate_in_tx())
     }
     fn freeze(&self) -> Result<()> {
         self.db.query(

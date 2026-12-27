@@ -225,10 +225,15 @@ pub(crate) async fn exec_via_pool(
         };
         let payload = if picked.provider.id == "boat" {
             let mut boat = req.clone();
-            crate::workspace_broker::prepare_boat(db, ctx, &mut boat.exec)
-                .await
-                .map_err(pool_error)?;
-            Payload::json(&boat)?
+            match crate::workspace_broker::prepare_boat(db, ctx, &mut boat.exec).await {
+                Ok(()) => Payload::json(&boat)?,
+                Err(err) if is_failover_err(&err) => {
+                    excluded.push(picked.provider.id);
+                    last_err = Some(err);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             Payload::json(req)?
         };

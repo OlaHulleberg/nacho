@@ -6,25 +6,39 @@ use serde_json::{Value, json};
 use worker::{Env, Storage, send::SendWrapper};
 
 pub(crate) type Store = SendWrapper<Storage>;
+fn query_sql(sql_store: &worker::SqlStorage, sql: &str, args: &[&str]) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Row {
+        data: String,
+    }
+    let cursor = sql_store
+        .exec(sql, args.iter().map(|s| (*s).into()).collect::<Vec<_>>())
+        .map_err(err)?;
+    if !sql.starts_with("SELECT") {
+        return Ok(vec![]);
+    }
+    let rows: Vec<Row> = cursor.to_array().map_err(err)?;
+    Ok(rows.into_iter().map(|r| r.data).collect())
+}
 impl Database for Store {
     fn query(&self, sql: &str, args: &[&str]) -> Result<Vec<String>> {
-        #[derive(Deserialize)]
-        struct Row {
-            data: String,
-        }
-        let cursor = self
-            .sql()
-            .exec(sql, args.iter().map(|s| (*s).into()).collect::<Vec<_>>())
-            .map_err(err)?;
-        if !sql.starts_with("SELECT") {
-            return Ok(vec![]);
-        }
-        let rows: Vec<Row> = cursor.to_array().map_err(err)?;
-        Ok(rows.into_iter().map(|r| r.data).collect())
+        query_sql(&self.sql(), sql, args)
     }
     fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.transaction_sync(|| f().map_err(worker::Error::RustError))
             .map_err(err)
+    }
+    fn now(&self) -> u64 {
+        js_sys::Date::now() as u64
+    }
+}
+struct SqlRef<'a>(&'a worker::SqlStorage);
+impl Database for SqlRef<'_> {
+    fn query(&self, sql: &str, args: &[&str]) -> Result<Vec<String>> {
+        query_sql(self.0, sql, args)
+    }
+    fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        f()
     }
     fn now(&self) -> u64 {
         js_sys::Date::now() as u64
@@ -249,6 +263,9 @@ pub(crate) async fn commit_container(
     out: &mut ExecResult,
 ) -> Result<()> {
     let b = Broker { db, id };
+    if b.status()?.epoch != epoch {
+        return Err("owner fenced".into());
+    }
     let res: WorkspaceCommitRes = workspace_call(
         env,
         id,
@@ -256,56 +273,130 @@ pub(crate) async fn commit_container(
         json!({"epoch":epoch,"actor":"container","reason":"exec"}),
     )
     .await?;
+    if b.status()?.epoch != epoch {
+        return Err("owner fenced".into());
+    }
     out.workspace_epoch = Some(epoch);
     out.workspace_head_seq = Some(res.head_seq);
     out.workspace_committed = true;
-    b.replay(&Remote::Container(env), epoch, &res, out).await?;
+    if let Err(e) = b.replay(&Remote::Container(env), epoch, &res, out).await {
+        if is_fencing_error(&e) {
+            out.workspace_committed = false;
+        }
+        return Err(e);
+    }
     if res.commit.is_some() || b.status()?.snapshot_seq < res.head_seq {
         b.snapshot(env).await?;
     }
     Ok(())
 }
-pub(crate) async fn prepare_boat(db: &Store, ctx: &Context, req: &mut ExecRequest) -> Result<()> {
+fn broker_err(msg: impl Into<String>) -> nacho_kernel::KernelError {
+    nacho_kernel::KernelError::plugin("workspace_owner", msg.into())
+}
+async fn boat_call<T: DeserializeOwned>(
+    ctx: &Context,
+    id: &str,
+    method: &str,
+    mut body: Value,
+) -> std::result::Result<T, nacho_kernel::KernelError> {
+    body["session_id"] = json!(id);
+    let op = format!("workspace_{}", method.replace('/', "_"));
+    ctx.call_service("service.sandbox.boat", &op, Payload::json(&body)?)
+        .await?
+        .parse_json()
+}
+pub(crate) async fn prepare_boat(
+    db: &Store,
+    ctx: &Context,
+    req: &mut ExecRequest,
+) -> std::result::Result<(), nacho_kernel::KernelError> {
     let id = &req.session_id;
     let b = Broker { db, id };
-    let state = b.ensure_state()?;
-    let remote = Remote::Boat(ctx);
-    let binding: Value = remote.call(id, "binding", json!({})).await?;
+    let state = b.ensure_state().map_err(broker_err)?;
+    let binding: Value = boat_call(ctx, id, "binding", json!({})).await?;
     req.workspace_head_seq = Some(state.mirror_seq);
-    let Some(instance) = binding["instance_id"].as_str() else {
-        req.workspace_epoch = Some(state.epoch + 1);
-        return Ok(());
-    };
-    let info: WorkspaceInfo = serde_json::from_value(binding.clone()).map_err(err)?;
-    if state.owner_kind == "boat"
+    if let Some(instance) = binding["instance_id"].as_str()
+        && let Ok(info) = serde_json::from_value::<WorkspaceInfo>(binding.clone())
+        && state.owner_kind == "boat"
         && state.owner_instance_id.as_deref() == Some(instance)
         && state.epoch == info.epoch
+        && info.head_seq >= state.head_seq
     {
         req.workspace_epoch = Some(info.epoch);
         return Ok(());
     }
+    if state.head_seq != state.mirror_seq {
+        return Err(broker_err(
+            "owner journal catch-up required before replacement",
+        ));
+    }
+    let ensured: Value =
+        boat_call(ctx, id, "ensure", json!({"compute_tier": req.compute_tier})).await?;
+    let Some(instance) = ensured["instance_id"].as_str() else {
+        return Ok(());
+    };
+    let info: WorkspaceInfo =
+        serde_json::from_value(ensured.clone()).map_err(|e| broker_err(e.to_string()))?;
+    let legacy_hydrated = ensured["legacy_hydrated"] == true;
+    let epoch = seed_boat(&b, ctx, id, (&state, instance, &info, legacy_hydrated)).await?;
+    req.workspace_epoch = Some(epoch);
+    Ok(())
+}
+
+async fn seed_boat(
+    b: &Broker<'_, Store>,
+    ctx: &Context,
+    id: &str,
+    target: (&Status, &str, &WorkspaceInfo, bool),
+) -> std::result::Result<u64, nacho_kernel::KernelError> {
+    let (state, instance, info, legacy_hydrated) = target;
     let owner = Owner {
         kind: "boat",
         instance,
-        info: &info,
+        info,
     };
-    if let Some(m) = b.attach_owner(owner)? {
+    let Some(m) = b.attach_owner(owner).map_err(broker_err)? else {
+        return Ok(info.epoch);
+    };
+    let epoch = m.epoch;
+    let migration =
+        legacy_hydrated && info.epoch == 0 && m.seq == 0 && state.epoch == 1 && state.owner_kind == "isolate";
+    let seed = if migration {
+        None
+    } else {
         for key in m
             .entries
             .values()
             .flat_map(keys)
             .collect::<std::collections::BTreeSet<_>>()
         {
-            let _: Value = remote
-                .call(id, "blob/put", json!({"hash":key,"bytes":b.blob(key)?}))
-                .await?;
+            let data = b.blob(key).map_err(broker_err)?;
+            let _: Value = boat_call(ctx, id, "blob/put", json!({"hash":key,"bytes":data})).await?;
         }
-        let _: WorkspaceInfo = remote
-            .call(id, "attach", json!({"epoch":m.epoch,"seed_manifest":m}))
-            .await?;
-        req.workspace_epoch = Some(m.epoch);
+        Some(m)
+    };
+    if b.status().map_err(broker_err)?.epoch != epoch {
+        return Err(broker_err("owner fenced"));
     }
-    Ok(())
+    let attached: WorkspaceInfo = boat_call(
+        ctx,
+        id,
+        "attach",
+        json!({"epoch":epoch,"seed_manifest":seed}),
+    )
+    .await?;
+    if attached.epoch != epoch || b.status().map_err(broker_err)?.epoch != epoch {
+        return Err(broker_err("owner fenced"));
+    }
+    if migration {
+        b.adopt(Owner {
+            kind: "boat",
+            instance,
+            info: &attached,
+        })
+        .map_err(broker_err)?;
+    }
+    Ok(epoch)
 }
 
 pub(crate) async fn record_boat(
@@ -347,7 +438,13 @@ pub(crate) async fn record_boat(
     };
     b.db.query("UPDATE workspace_state SET head_seq=max(head_seq,CAST(? AS INTEGER)),boot_id=?,updated_at_ms=? WHERE session_id=? AND epoch=?",
     &[&info.head_seq.to_string(),&info.boot_id,&db.now().to_string(),id,&info.epoch.to_string()])?;
-    b.replay(&remote, info.epoch, &res, out).await?;
+    out.workspace_committed = true;
+    if let Err(e) = b.replay(&remote, info.epoch, &res, out).await {
+        if is_fencing_error(&e) {
+            out.workspace_committed = false;
+        }
+        return Err(e);
+    }
     if b.status()?.snapshot_seq < info.head_seq {
         b.snapshot(env).await?;
     }
@@ -365,6 +462,18 @@ pub(crate) fn legacy_files(db: &Store, id: &str) -> Result<BTreeMap<String, Stri
     Ok(files)
 }
 
+pub(crate) fn can_reclaim_isolate(db: &Store, id: &str) -> Result<()> {
+    Broker { db, id }.can_reclaim_isolate()
+}
+
 pub(crate) fn reclaim_isolate(db: &Store, id: &str) -> Result<()> {
     Broker { db, id }.reclaim_isolate()
+}
+
+pub(crate) fn reclaim_isolate_sql(sql: &worker::SqlStorage, id: &str) -> Result<()> {
+    Broker {
+        db: &SqlRef(sql),
+        id,
+    }
+    .reclaim_isolate_in_tx()
 }

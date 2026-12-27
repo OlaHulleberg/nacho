@@ -800,7 +800,6 @@ mod wasm {
             (Ok(mut result), Ok(finished)) => {
                 if let Some(epoch) = epoch {
                     result.workspace_epoch = Some(epoch);
-                    result.workspace_committed = true;
                     if let Err(e) = crate::workspace_broker::commit_container(
                         ctx.broker,
                         env,
@@ -810,6 +809,11 @@ mod wasm {
                     )
                     .await
                     {
+                        if !result.workspace_committed
+                            || crate::workspace_broker::is_fencing_error(&e)
+                        {
+                            return Err(e);
+                        }
                         worker::console_warn!("workspace catch-up pending: {}", e);
                     }
                 }

@@ -76,6 +76,41 @@ impl<'a> Temp<'a> {
             name: format!(".nacho-tmp-{}-{seq}", std::process::id()),
         }
     }
+    fn create_file(parent: &'a File) -> io::Result<(Self, File)> {
+        let flags = OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY;
+        for _ in 0..64 {
+            let mut tmp = Self::new(parent);
+            match at::openat(parent, tmp.name.as_str(), flags, Mode::RUSR | Mode::WUSR) {
+                Ok(fd) => {
+                    tmp.owned = true;
+                    return Ok((tmp, File::from(fd)));
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary file collision",
+        ))
+    }
+    fn create_symlink(parent: &'a File, target: &std::ffi::OsStr) -> io::Result<Self> {
+        for _ in 0..64 {
+            let mut tmp = Self::new(parent);
+            match at::symlinkat(target, parent, tmp.name.as_str()) {
+                Ok(()) => {
+                    tmp.owned = true;
+                    return Ok(tmp);
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary symlink collision",
+        ))
+    }
     fn install(mut self, path: &Path) -> io::Result<()> {
         at::renameat(self.parent, self.name.as_str(), self.parent, path)?;
         self.owned = false;
@@ -159,15 +194,7 @@ impl Apply {
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
         let (dir, path) = self.resolve(rel, true)?;
-        let mut tmp = Temp::new(&dir);
-        let fd = at::openat(
-            &dir,
-            tmp.name.as_str(),
-            OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::WRONLY,
-            Mode::RUSR | Mode::WUSR,
-        );
-        let mut file = File::from(fd?);
-        tmp.owned = true;
+        let (tmp, mut file) = Temp::create_file(&dir)?;
         write(&mut file)?;
         let existing = stat(&dir, &path).ok();
         let mode = mode
@@ -260,9 +287,7 @@ impl Apply {
                 let mut bytes = Vec::new();
                 cas.restore(e, &mut bytes)?;
                 let (dir, path) = self.resolve(rel, true)?;
-                let mut tmp = Temp::new(&dir);
-                at::symlinkat(std::ffi::OsStr::from_bytes(&bytes), &dir, tmp.name.as_str())?;
-                tmp.owned = true;
+                let tmp = Temp::create_symlink(&dir, std::ffi::OsStr::from_bytes(&bytes))?;
                 if stat(&dir, &path).is_ok_and(|m| m.kind == EntryKind::Dir) {
                     self.trash(&dir, &path, rel)?;
                 }

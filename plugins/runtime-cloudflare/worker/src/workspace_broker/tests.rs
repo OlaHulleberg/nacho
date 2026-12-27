@@ -152,3 +152,35 @@ fn subsequent_isolate_edits_fence_the_former_owner() -> Result<()> {
     assert_eq!(b.blob(&seed.entries["log"].hash)?, b"edited");
     Ok(())
 }
+
+#[test]
+fn reclaim_isolate_blocks_while_unmirrored_commits_pending() -> Result<()> {
+    let db = setup()?;
+    let b = Broker { db: &db, id: "s" };
+    b.attach_owner(owner(&remote(0, 0)))?;
+    b.attach_owner(owner(&remote(2, 1)))?;
+    assert!(b.can_reclaim_isolate().is_err());
+    assert!(b.reclaim_isolate().is_err());
+    assert_eq!(b.status()?.owner_kind, "container");
+    assert_eq!(b.status()?.epoch, 2);
+    b.apply_commit(&commit(1, Some("synced")), &Blobs::from([(hash(b"synced"), b"synced".to_vec())]))?;
+    b.can_reclaim_isolate()?;
+    b.reclaim_isolate()?;
+    let st = b.status()?;
+    assert_eq!(st.owner_kind, "isolate");
+    assert_eq!(st.epoch, 3);
+    assert_eq!(st.head_seq, 0);
+    assert_eq!(st.mirror_seq, 0);
+    Ok(())
+}
+
+#[test]
+fn fencing_error_classification_matches_owner_and_epoch_errors() {
+    assert!(is_fencing_error("owner fenced"));
+    assert!(is_fencing_error("stale boat"));
+    assert!(is_fencing_error("boat owner mismatch"));
+    assert!(is_fencing_error("stale_epoch"));
+    assert!(is_fencing_error("rpc failed: stale_epoch"));
+    assert!(is_fencing_error("journal fork"));
+    assert!(!is_fencing_error("r2 timeout"));
+}

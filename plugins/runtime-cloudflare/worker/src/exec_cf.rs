@@ -277,6 +277,10 @@ impl CfExecRouterPlugin {
         }
     }
 
+    pub(crate) async fn lock_owner(&self) -> futures_util::lock::MutexGuard<'_, ()> {
+        self.owner_gate.lock().await
+    }
+
     fn mounted_ctx(&self) -> Option<Context> {
         self.ctx
             .lock()
@@ -557,9 +561,9 @@ impl CfExecRouterPlugin {
         };
         match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req, &self.broker).await {
             Ok(mut res) => {
-                if res.provider_id == "boat" && res.result.workspace_epoch.is_some() {
-                    res.result.workspace_committed = true;
-                    if let Err(e) = crate::workspace_broker::record_boat(
+                if res.provider_id == "boat"
+                    && res.result.workspace_epoch.is_some()
+                    && let Err(e) = crate::workspace_broker::record_boat(
                         &self.broker,
                         &self.env,
                         ctx,
@@ -567,9 +571,13 @@ impl CfExecRouterPlugin {
                         &mut res.result,
                     )
                     .await
+                {
+                    if !res.result.workspace_committed
+                        || crate::workspace_broker::is_fencing_error(&e)
                     {
-                        worker::console_warn!("workspace catch-up pending: {}", e);
+                        return Err(e);
                     }
+                    worker::console_warn!("workspace catch-up pending: {}", e);
                 }
                 self.record_container_sync(
                     &req.session_id,
