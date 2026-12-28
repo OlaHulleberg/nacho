@@ -156,7 +156,16 @@ impl<D: Database> Broker<'_, D> {
     }
     fn write_bytes(&self, path: &str, bytes: &[u8], base_mode: Option<u32>) -> Result<()> {
         let key = hash(bytes);
-        self.put(&key, bytes)?;
+        let mut chunks = Vec::new();
+        if bytes.len() > 2 * 1024 * 1024 {
+            for chunk in bytes.chunks(2 * 1024 * 1024) {
+                let part = hash(chunk);
+                self.put(&part, chunk)?;
+                chunks.push(part);
+            }
+        } else {
+            self.put(&key, bytes)?;
+        }
         let mode = self
             .lookup(path)?
             .map_or(base_mode.unwrap_or(0o644), |e| e.mode);
@@ -167,7 +176,7 @@ impl<D: Database> Broker<'_, D> {
                 hash: key,
                 size: bytes.len() as u64,
                 mode,
-                chunks: vec![],
+                chunks,
             },
         )
     }
@@ -343,10 +352,13 @@ impl<D: Database> Broker<'_, D> {
         }
     }
     fn demote(&self, epoch: u64) -> Result<()> {
-        self.db.atomic(||{
-            let state=self.status()?;
-            if state.epoch!=epoch || state.head_seq!=state.mirror_seq {return Err("owner fenced".into());}
-            self.db.query("UPDATE workspace_state SET owner_kind='isolate',epoch=epoch+1,owner_instance_id=NULL,boot_id=NULL,updated_at_ms=? WHERE session_id=? AND epoch=?", &[&self.db.now().to_string(), self.id, &epoch.to_string()])?;
+        self.db.atomic(|| {
+            let state = self.status()?;
+            if state.epoch != epoch || state.head_seq != state.mirror_seq || state.owner_kind=="isolate" {
+                return Err("owner fenced".into());
+            }
+            let sql = "UPDATE workspace_state SET owner_kind='isolate',epoch=epoch+1,owner_instance_id=NULL,boot_id=NULL,updated_at_ms=? WHERE session_id=? AND epoch=?";
+            self.db.query(sql, &[&self.db.now().to_string(),self.id,&epoch.to_string()])?;
             Ok(())
         })
     }
@@ -380,7 +392,9 @@ impl<D: Database> Broker<'_, D> {
         let mut skipped = Vec::new();
         let mut budget = 8 * 1024 * 1024usize;
         for (path, entry) in entries {
-            if path.starts_with(".nacho/") {
+            if path.starts_with(".nacho/")
+                && !(cursor.is_none() && path.starts_with(".nacho/conflicts/local/"))
+            {
                 continue;
             }
             match entry {

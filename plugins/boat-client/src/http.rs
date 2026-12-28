@@ -201,6 +201,7 @@ pub fn map_http_error(status: u16, body: &str) -> HostError {
         _ if status == 504 || parsed["code"] == "sandbox_unresponsive" => {
             "boat_sandbox_unresponsive"
         }
+        409 if body.to_ascii_lowercase().contains("vm is in use") => "boat_vm_in_use",
         409 if stopping(body) => "boat_sandbox_stopping",
         409 if body.to_ascii_lowercase().contains("does not fit") => "boat_tier_rejected",
         400 | 422 => "boat_invalid_request",
@@ -308,6 +309,11 @@ pub async fn resume_sandbox<H: Host>(
         ));
     }
     parse_optional_sandbox(id, &res)
+}
+
+pub fn is_vm_in_use_error(error: &HostError) -> bool {
+    error.code == "boat_vm_in_use"
+        || (matches!(error.code.as_str(), "busy" | "lease") && error.message == "VM is in use")
 }
 
 pub async fn stop_sandbox<H: Host>(

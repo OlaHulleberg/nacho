@@ -178,22 +178,6 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
     let seed = dir.path().join("seed");
     std::fs::create_dir_all(&bare)?;
     std::fs::create_dir_all(&seed)?;
-    let git = |cwd: &std::path::Path, args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
-        let out = std::process::Command::new("git")
-            .args(args)
-            .current_dir(cwd)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.test")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.test")
-            .output()?;
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        Ok(())
-    };
     git(&bare, &["init", "--bare", "--initial-branch=main"])?;
     git(&seed, &["init", "--initial-branch=main"])?;
     std::fs::write(seed.join("README.md"), "hello\n")?;
@@ -226,5 +210,46 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
     let changes = c["commit"]["changes"].as_array().ok_or("changes")?;
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0]["path"], "README.md");
+    let root = dir.path().join("workspace");
+    git(&root, &["checkout", "-b", "unpublished"])?;
+    git(&root, &["commit", "-am", "local"])?;
+    let state = post(&app, "fs/git_export", json!({"epoch":2})).await;
+    assert_eq!(state["git_ref"], "refs/heads/unpublished");
+    assert!(
+        state["bundle"]["size"]
+            .as_u64()
+            .is_some_and(|n| n > 0 && n <= 8 * 1024 * 1024)
+    );
+    std::fs::remove_dir_all(root.join(".git"))?;
+    git(&root, &["init", "--initial-branch=main"])?;
+    git(&root, &["fetch", bare.to_str().ok_or("bare")?, "main"])?;
+    git(&root, &["reset", "--hard", "FETCH_HEAD"])?;
+    let attached=post(&app,"attach",json!({"epoch":3,"overlay":true,"git":state,
+        "deleted_files":["other.txt"],"seed_manifest":{"epoch":3,"seq":1,"entries":{"README.md":changes[0]["entry"]}}})).await;
+    assert_eq!(attached["epoch"], 3);
+    assert!(!root.join("other.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(root.join("README.md"))?,
+        "changed\n"
+    );
+    git(&root, &["diff", "--quiet", "HEAD", "--", "README.md"])?;
+    git(&root, &["show-ref", "--verify", "refs/heads/unpublished"])?;
+    Ok(())
+}
+
+fn git(cwd: &std::path::Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.test")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.test")
+        .output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }

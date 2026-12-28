@@ -1,7 +1,9 @@
 use nacho_boat_client::{
     Connection,
     cloud::{Pool, ProbeMode},
-    http::{boat_json, is_stopping_conflict_error, resume_sandbox, stop_sandbox},
+    http::{
+        boat_json, is_stopping_conflict_error, is_vm_in_use_error, resume_sandbox, stop_sandbox,
+    },
     lease::now_epoch_ms,
     ownership::{ResumeBoundReq, Scope},
 };
@@ -610,10 +612,6 @@ async fn try_direct_resume<H: Host>(
         Err(err) => return Err(err),
     };
     finish_direct_resume(host, cfg, ctx, (rec, url, expected)).await
-}
-
-fn is_vm_in_use_error(err: &HostError) -> bool {
-    err.code == "lease" && err.message == "VM is in use"
 }
 
 async fn finish_direct_resume<H: Host>(

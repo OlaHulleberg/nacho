@@ -261,7 +261,7 @@ async fn stop_before_resize<H: Host>(
     record: &BoatSandboxRecord,
 ) -> Result<bool, HostError> {
     let stopped = match client::stop_sandbox(host, cfg, &record.id).await {
-        Err(error) if error.message.contains("VM is in use") => return Ok(false),
+        Err(error) if nacho_boat_client::http::is_vm_in_use_error(&error) => return Ok(false),
         other => other?,
     };
     let _ = session::invalidate(host, req.session_id, existing).await;

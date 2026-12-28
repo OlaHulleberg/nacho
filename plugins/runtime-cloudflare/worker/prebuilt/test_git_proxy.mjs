@@ -295,6 +295,22 @@ await withFetch(async (url, init) => {
   assert.equal(upstreamCalls[0].init.redirect, "manual");
 });
 
+const attempts = [];
+await withFetch(async (_, init) => {
+  attempts.push(init);
+  assert.equal(await new Response(init.body).text(), "0000");
+  if (attempts.length < 3) return new Response(null,{status: 523});
+  return new Response("0000", {headers:{"content-type":"application/x-git-upload-pack-result"}});
+}, async () => {
+  const response = await handleGitProxy(gitRequest(`/git/v1/${SESSION_ID}/octocat/demo.git/git-upload-pack`, {
+    method:"POST", headers:{"content-type":"application/x-git-upload-pack-request"}, body:"0000",
+  }), env);
+  assert.equal(response.status,200);
+  assert.equal(attempts.length,3);
+  assert.notEqual(attempts[0].headers,attempts[1].headers);
+  assert.notEqual(attempts[0].body,attempts[1].body);
+});
+
 for (const [status, expected] of [[302, 502], [401, 403], [403, 403], [404, 403], [500, 502]]) {
   await withFetch(async () => new Response("nope", { status, headers: { "www-authenticate": "Basic", "location": "https://evil" } }), async () => {
     const response = await handleGitProxy(
@@ -398,6 +414,18 @@ await withFetch(async (url, init) => {
   assert.equal(response.headers.get("cache-control"), "private, no-store");
 });
 assert.deepEqual(forwardedBody, received);
+
+let pushes = 0;
+await withFetch(async () => {
+  pushes++;
+  return new Response(null, {status:503});
+}, async () => {
+  const response=await handleGitProxy(gitRequest(`/git/v1/${SESSION_ID}/octocat/demo.git/git-receive-pack`, {
+    method:"POST", headers:{"content-type":"application/x-git-receive-pack-request"},body:streamFromChunks(receiveChunks),
+  }), env);
+  assert.equal(response.status,502);
+  assert.equal(pushes,1);
+});
 
 const intentResponse = await withFetch(async () => {
   throw new Error("intent must not call upstream");

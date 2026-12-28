@@ -24,6 +24,63 @@ impl Store {
         }
     }
 
+    fn migrate_overlay(&self) -> Result<()> {
+        let old =
+            "SELECT name AS data FROM sqlite_master WHERE type='table' AND name='vfs_versions'";
+        if self.query(old, &[])?.is_empty() {
+            return Ok(());
+        }
+        for drop_trigger in [
+            "DROP TRIGGER IF EXISTS vfs_ver_on_insert",
+            "DROP TRIGGER IF EXISTS vfs_ver_on_update",
+            "DROP TRIGGER IF EXISTS vfs_ver_on_delete",
+        ] {
+            self.query(drop_trigger, &[])?;
+        }
+        let sessions =
+            "SELECT DISTINCT substr(namespace,5) AS data FROM kv WHERE namespace GLOB 'vfs:*'";
+        for id in self.query(sessions, &[])? {
+            let broker = Broker { db: self, id: &id };
+            let namespace = format!("vfs:{id}");
+            if broker.ensure_row()?.owner_kind == "isolate" {
+                self.import_text(&broker, &namespace)?;
+            }
+            self.query("DELETE FROM kv WHERE namespace=?", &[&namespace])?;
+        }
+        self.query("DROP TABLE vfs_versions", &[])?;
+        Ok(())
+    }
+
+    fn import_text(&self, broker: &Broker<'_, Store>, namespace: &str) -> Result<()> {
+        let sql = "SELECT key AS data FROM kv WHERE namespace=? AND key>? ORDER BY key LIMIT 128";
+        let mut cursor = String::new();
+        loop {
+            let keys = self.query(sql, &[namespace, &cursor])?;
+            if keys.is_empty() {
+                return Ok(());
+            }
+            for key in keys {
+                cursor = key;
+                let Some(path) = normalize_workspace_path(&cursor) else {
+                    continue;
+                };
+                if broker.lookup(path)?.is_some() {
+                    continue;
+                }
+                let Some(raw) = self
+                    .query(
+                        "SELECT value AS data FROM kv WHERE namespace=? AND key=?",
+                        &[namespace, &cursor],
+                    )?
+                    .pop()
+                else {
+                    continue;
+                };
+                broker.write(path, &parse::<String>(&raw)?)?;
+            }
+        }
+    }
+
     pub(crate) fn sql(&self) -> worker::SqlStorage {
         self.storage.sql()
     }
@@ -63,6 +120,7 @@ impl Database for Store {
         for sql in SCHEMA_SQL {
             self.query(sql, &[])?;
         }
+        self.migrate_overlay()?;
         self.tables_ready.store(true, Ordering::Relaxed);
         Ok(())
     }

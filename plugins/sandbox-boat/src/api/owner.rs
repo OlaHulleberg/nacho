@@ -1,12 +1,12 @@
 use super::*;
 use nacho_contracts::workspace::{EntryKind, WorkspaceCommitRes, WorkspaceInfo};
 
-async fn workspace_rpc_once(
+pub(super) async fn workspace_rpc_v2(
     host: &impl Host,
     cfg: &BoatConfig,
     vm: &str,
     method: &str,
-    input: &Value,
+    input: Value,
 ) -> Result<Value, HostError> {
     let rpc = format!(
         "\"${{NACHO_WORKSPACED_BIN:-/home/user/.nacho/bin/nacho-workspaced}}\" --workspace {WORKSPACE_ROOT} --meta /home/user/.nacho rpc {method}"
@@ -42,25 +42,6 @@ async fn workspace_rpc_once(
     .await?;
     serde_json::from_str(&hydrate::checked_output(out)?)
         .map_err(|e| HostError::new("workspace_rpc", e.to_string()))
-}
-
-pub(super) async fn workspace_rpc_v2(
-    host: &impl Host,
-    cfg: &BoatConfig,
-    vm: &str,
-    method: &str,
-    input: Value,
-) -> Result<Value, HostError> {
-    match workspace_rpc_once(host, cfg, vm, method, &input).await {
-        Ok(val) => Ok(val),
-        Err(err) if err.message.contains("owner unavailable") => {
-            if crate::bootstrap::owner_version(host, cfg, vm).await.is_ok() {
-                return workspace_rpc_once(host, cfg, vm, method, &input).await;
-            }
-            Err(err)
-        }
-        Err(err) => Err(err),
-    }
 }
 
 async fn run_live_rpc(
