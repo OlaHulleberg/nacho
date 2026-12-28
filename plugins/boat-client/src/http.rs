@@ -108,7 +108,7 @@ fn stopping(body: &str) -> bool {
 fn transient(res: &Result<HttpResponse, HostError>) -> bool {
     match res {
         Ok(r) if r.status == 409 => stopping(&r.body),
-        Ok(r) => matches!(r.status, 408 | 429 | 500 | 502..=504 | 520..=524),
+        Ok(r) => matches!(r.status, 429 | 504 | 520..=524),
         Err(e) => matches!(
             e.code.as_str(),
             "http"
