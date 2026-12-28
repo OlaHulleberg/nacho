@@ -20,6 +20,49 @@ fn service_absent(error: &HostError) -> bool {
     )
 }
 
+pub(crate) struct HandleBegin<'a> {
+    pub session_id: &'a str,
+    pub logical_session_id: Option<String>,
+    pub handle: &'a str,
+    pub sandbox_id: &'a str,
+    pub generation: u64,
+}
+
+pub(crate) async fn begin_handle<H: Host>(
+    host: &H,
+    req: HandleBegin<'_>,
+) -> Result<Option<GitAccess>, HostError> {
+    let trimmed = req.handle.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let request = WorkspaceGitAccessReq {
+        session_id: req.session_id.to_owned(),
+        root_session_id: String::new(),
+        handle: trimmed.to_owned(),
+        logical_session_id: req.logical_session_id,
+        invocation: None,
+        target: SandboxTarget {
+            provider_id: PROVIDER_ID.to_owned(),
+            provider_service: SERVICE.to_owned(),
+            instance_id: req.sandbox_id.to_owned(),
+            instance_generation: req.generation,
+            boot_id: None,
+        },
+    };
+    let input = encode(&request)?;
+    let value = match host.call(services::WORKSPACE_GIT, "begin_git", input).await {
+        Ok(value) => value,
+        Err(error) if service_absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let res: WorkspaceGitAccessRes = decode(value)?;
+    Ok(Some(GitAccess {
+        handle: trimmed.to_owned(),
+        res,
+    }))
+}
+
 pub(crate) async fn begin<H: Host>(
     host: &H,
     req: &SandboxExecReq,

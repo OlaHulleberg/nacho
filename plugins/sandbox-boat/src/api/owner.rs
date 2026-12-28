@@ -1,12 +1,12 @@
 use super::*;
 use nacho_contracts::workspace::{EntryKind, WorkspaceCommitRes, WorkspaceInfo};
 
-pub(super) async fn workspace_rpc_v2(
+async fn workspace_rpc_once(
     host: &impl Host,
     cfg: &BoatConfig,
     vm: &str,
     method: &str,
-    input: Value,
+    input: &Value,
 ) -> Result<Value, HostError> {
     let rpc = format!(
         "\"${{NACHO_WORKSPACED_BIN:-/home/user/.nacho/bin/nacho-workspaced}}\" --workspace {WORKSPACE_ROOT} --meta /home/user/.nacho rpc {method}"
@@ -42,6 +42,25 @@ pub(super) async fn workspace_rpc_v2(
     .await?;
     serde_json::from_str(&hydrate::checked_output(out)?)
         .map_err(|e| HostError::new("workspace_rpc", e.to_string()))
+}
+
+pub(super) async fn workspace_rpc_v2(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    vm: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
+    match workspace_rpc_once(host, cfg, vm, method, &input).await {
+        Ok(val) => Ok(val),
+        Err(err) if err.message.contains("owner unavailable") => {
+            if crate::bootstrap::owner_version(host, cfg, vm).await.is_ok() {
+                return workspace_rpc_once(host, cfg, vm, method, &input).await;
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn ensure_live_session(
@@ -103,6 +122,11 @@ async fn run_live_rpc(
     }
 }
 
+fn needs_owner_upgrade(s: &BoatSessionState) -> bool {
+    s.workspaced_version.is_empty()
+        || !s.workspaced_capabilities.iter().any(|c| c == "direct_rpc_v1")
+}
+
 async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError> {
     let id = input["session_id"].as_str().unwrap_or_default();
     let tier = input
@@ -113,8 +137,8 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
         .transpose()?;
     let mut cfg = require_config(host).await?;
     let (mut session, hot) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
-    if !session.workspace_v2_ready && session.workspaced_version.is_empty() {
-        let version = match crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await {
+    if needs_owner_upgrade(&session) {
+        let bin = match crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await {
             Ok(v) => v,
             Err(err) if hot && is_hot_retry_error(&err) => {
                 let _ = session::invalidate(host, id, &session).await;
@@ -124,7 +148,8 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
             Err(err) => return Err(err),
         };
         session = session::update(host, id, &session, |cur| {
-            cur.workspaced_version.clone_from(&version);
+            cur.workspaced_version.clone_from(&bin.version);
+            cur.workspaced_capabilities.clone_from(&bin.capabilities);
             Ok(())
         })
         .await?;
@@ -146,8 +171,73 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
         "boot_id": info.boot_id,
         "head_seq": info.head_seq,
         "dirty_count": info.dirty_count,
+        "capabilities": session.workspaced_capabilities,
         "legacy_hydrated": session.hydrated && !session.workspace_v2_ready,
     }))
+}
+
+async fn hydrate_repo(host: &impl Host, input: Value) -> Result<Value, HostError> {
+    let id = input["session_id"].as_str().unwrap_or_default().to_owned();
+    let logical = input["logical_session_id"].as_str().map(str::to_owned);
+    let handle = input["git_handle"].as_str().unwrap_or_default().to_owned();
+    let hydration: Option<nacho_contracts::exec::RepoHydration> = input
+        .get("hydration")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .map(decode)
+        .transpose()?;
+    let mut cfg = require_config(host).await?;
+    let (mut session, _) = ensure_live_session(host, &mut cfg, &id, None, false).await?;
+    let git = git_access::begin_handle(
+        host,
+        git_access::HandleBegin {
+            session_id: &id,
+            logical_session_id: logical,
+            handle: &handle,
+            sandbox_id: &session.sandbox_id,
+            generation: session.generation,
+        },
+    )
+    .await?;
+    let access = git.as_ref().map(|item| &item.res);
+    let inner = run_repo_hydration(host, &cfg, &mut session, hydration.as_ref(), access).await;
+    if let Some(ref g) = git {
+        let _ = git_access::finish(host, g).await;
+    }
+    let hydrated = inner?;
+    let _ = session::update(host, &id, &session, |cur| {
+        cur.helper_signature.clone_from(&session.helper_signature);
+        cur.helper_version.clone_from(&session.helper_version);
+        cur.gh_bridge_revision
+            .clone_from(&session.gh_bridge_revision);
+        cur.hydrated_repo.clone_from(&session.hydrated_repo);
+        Ok(())
+    })
+    .await?;
+    Ok(json!({"hydrated": hydrated}))
+}
+
+async fn run_repo_hydration(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    session: &mut BoatSessionState,
+    hydration: Option<&nacho_contracts::exec::RepoHydration>,
+    access: Option<&nacho_contracts::workspace_git::WorkspaceGitAccessRes>,
+) -> Result<bool, HostError> {
+    let sandbox_id = session.sandbox_id.clone();
+    let env = hydrate::merged_env(&BTreeMap::new(), access);
+    let inputs = crate::bootstrap::BootstrapInputs {
+        sandbox_id: &sandbox_id,
+        access,
+        env: &env,
+    };
+    crate::bootstrap::install_if_needed(host, cfg, &inputs, session).await?;
+    let Some(key) = crate::repo::repo_key(hydration, access) else {
+        return Ok(false);
+    };
+    let did = crate::repo::ensure_hydrated(host, cfg, &sandbox_id, hydration, &env).await?;
+    session.hydrated_repo = key;
+    Ok(did)
 }
 
 async fn owner_status(host: &impl Host, id: &str, restore: bool) -> Result<Value, HostError> {
@@ -198,6 +288,9 @@ pub(super) async fn dispatch(
     }
     if method == "workspace_ensure" {
         return ensure_owner(host, input).await;
+    }
+    if method == "workspace_hydrate_repo" {
+        return hydrate_repo(host, input).await;
     }
     let rpc = rpc_method(method)?;
     let id = input["session_id"].as_str().unwrap_or_default().to_owned();
@@ -252,6 +345,9 @@ async fn save(
         cur.workspace_v2_ready = true;
         cur.hydrated = false;
         cur.workspaced_version.clone_from(&s.workspaced_version);
+        cur.workspaced_capabilities
+            .clone_from(&s.workspaced_capabilities);
+        cur.hydrated_repo.clone_from(&s.hydrated_repo);
         cur.owner_epoch = info.epoch;
         cur.owner_seq = info.head_seq;
         cur.owner_boot.clone_from(&info.boot_id);
@@ -278,10 +374,26 @@ pub(super) async fn prepare(
             "Owner unavailable after attach",
         ));
     }
-    if s.workspaced_version.is_empty() {
-        s.workspaced_version = crate::bootstrap::owner_version(host, cfg, &s.sandbox_id).await?;
+    if needs_owner_upgrade(s) {
+        let bin = crate::bootstrap::owner_version(host, cfg, &s.sandbox_id).await?;
+        s.workspaced_version = bin.version;
+        s.workspaced_capabilities = bin.capabilities;
     }
     crate::bootstrap::install_if_needed(host, cfg, inputs, s).await?;
+    let mut repo_hydrated_now = false;
+    if let Some(key) = crate::repo::repo_key(req.exec.hydration.as_ref(), inputs.access)
+        && s.hydrated_repo != key
+    {
+        repo_hydrated_now = crate::repo::ensure_hydrated(
+            host,
+            cfg,
+            &s.sandbox_id,
+            req.exec.hydration.as_ref(),
+            inputs.env,
+        )
+        .await?;
+        s.hydrated_repo = key;
+    }
     let mut info: WorkspaceInfo =
         decode(workspace_rpc_v2(host, cfg, &s.sandbox_id, "info", json!({})).await?)?;
     let epoch = req
@@ -289,8 +401,19 @@ pub(super) async fn prepare(
         .workspace_epoch
         .unwrap_or_else(|| s.owner_epoch.max(info.epoch).max(1));
     if info.epoch != epoch {
+        let overlay = repo_hydrated_now
+            && s.workspaced_capabilities
+                .iter()
+                .any(|c| c == "baseline_overlay_v1");
         info = decode(
-            workspace_rpc_v2(host, cfg, &s.sandbox_id, "attach", json!({"epoch":epoch})).await?,
+            workspace_rpc_v2(
+                host,
+                cfg,
+                &s.sandbox_id,
+                "attach",
+                json!({"epoch":epoch,"overlay":overlay}),
+            )
+            .await?,
         )?;
     } else if s.owner_epoch == epoch && info.head_seq < s.owner_seq {
         return Err(HostError::new("stale_epoch", "Owner journal rolled back"));

@@ -481,7 +481,15 @@ impl CfExecRouterPlugin {
         if let Some(reply) = self.mirror_read(&ctx, &session, &request.op).await {
             return reply;
         }
-        let _owner = self.lock_owner().await;
+        let mutating = matches!(
+            request.op.as_str(),
+            "write_file" | "edit_file" | "delete_file" | "commit"
+        );
+        let _owner = if mutating {
+            Some(self.lock_session(&session).await)
+        } else {
+            None
+        };
         if crate::workspace_broker::status(&self.broker, &session)
             .map_err(|e| plugin_err("workspace_owner", e))?
             .owner_kind
@@ -489,18 +497,26 @@ impl CfExecRouterPlugin {
         {
             return self.remote_files(&ctx, &session, &request).await;
         }
-        match request.op.as_str() {
-            "write_file" => workspace_write_file(&ctx, &session, &request).await,
-            "edit_file" => workspace_edit_file(&ctx, &session, &request).await,
-            "delete_file" => workspace_delete_file(&ctx, &session, &request).await,
-            "stat" => workspace_stat(&ctx, &session, &request).await,
-            "read_file" => workspace_read_file(&ctx, &session, &request).await,
-            "read_files" => workspace_read_files(&ctx, &session, &request).await,
-            "list_files" => workspace_list_files(&ctx, &session, &request).await,
-            "commit" => workspace_commit(&ctx, &session, &request).await,
-            other => Err(plugin_err("unknown_method", other)),
-        }
+        Self::dispatch_isolate_workspace(&ctx, &session, &request).await
     }
+
+async fn dispatch_isolate_workspace(
+    ctx: &Context,
+    session: &str,
+    request: &ExecWorkspaceReq,
+) -> Result<ExecWorkspaceRes, KernelError> {
+    match request.op.as_str() {
+        "write_file" => workspace_write_file(ctx, session, request).await,
+        "edit_file" => workspace_edit_file(ctx, session, request).await,
+        "delete_file" => workspace_delete_file(ctx, session, request).await,
+        "stat" => workspace_stat(ctx, session, request).await,
+        "read_file" => workspace_read_file(ctx, session, request).await,
+        "read_files" => workspace_read_files(ctx, session, request).await,
+        "list_files" => workspace_list_files(ctx, session, request).await,
+        "commit" => workspace_commit(ctx, session, request).await,
+        other => Err(plugin_err("unknown_method", other)),
+    }
+}
 
     async fn mirror_read(
         &self,

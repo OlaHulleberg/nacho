@@ -22,15 +22,22 @@ const MAX_FAILOVER_ATTEMPTS: usize = 4;
 
 pub struct CfContainerBackendPlugin {
     broker: crate::workspace_broker::Store,
+    gates: crate::exec_cf::SessionGates,
     env: Env,
     hub: StreamHub,
     ctx: std::sync::Mutex<Option<Context>>,
 }
 
 impl CfContainerBackendPlugin {
-    pub fn new(storage: worker::Storage, env: Env, hub: StreamHub) -> Self {
+    pub fn new(
+        storage: worker::Storage,
+        env: Env,
+        hub: StreamHub,
+        gates: crate::exec_cf::SessionGates,
+    ) -> Self {
         Self {
-            broker: worker::send::SendWrapper::new(storage),
+            broker: crate::workspace_broker::Store::new(storage),
+            gates,
             env,
             hub,
             ctx: std::sync::Mutex::new(None),
@@ -66,6 +73,7 @@ impl CfContainerBackendPlugin {
         });
         let exec_ctx = ExecContext {
             broker: &self.broker,
+            gates: &self.gates,
             cwd: &req.cwd,
             env_vars: &req.env_vars,
             git,
@@ -248,19 +256,43 @@ async fn run_pick(
     req: &SandboxExecReq,
     provider: &nacho_contracts::sandbox::SandboxProvider,
 ) -> Result<SandboxExecRes, KernelError> {
-    let _owner = router.lock_owner().await;
-    let payload = if provider.id == "boat" {
-        let mut boat = req.clone();
-        boat.exec.workspace_epoch = None;
-        crate::workspace_broker::prepare_boat(&router.broker, ctx, &mut boat.exec).await?;
-        Payload::json(&boat)?
+    let mut dispatch_req = req.clone();
+    if provider.id == "boat" {
+        dispatch_req.exec.workspace_epoch = None;
+        let _gate = router.lock_session(&dispatch_req.exec.session_id).await;
+        crate::workspace_broker::prepare_boat(&router.broker, ctx, &mut dispatch_req.exec).await?;
+    }
+    let logical_id = dispatch_req
+        .exec
+        .logical_session_id
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| dispatch_req.exec.session_id.clone());
+    let minted = if dispatch_req.git_handle.is_none() && dispatch_req.exec.git_handle.is_none() {
+        router
+            .mint_git_handle(&dispatch_req.exec, &logical_id, &dispatch_req.exec.session_id)
+            .await
     } else {
-        Payload::json(req)?
+        None
     };
-    let output = ctx.call_service(&provider.service, "exec", payload).await?;
-    let mut res: SandboxExecRes = output.parse_json()?;
-    if provider.id == "boat"
-        && let Err(e) = crate::workspace_broker::record_boat(
+    if let Some(ref handle) = minted {
+        dispatch_req.git_handle = Some(handle.clone());
+        dispatch_req.exec.git_handle = Some(handle.clone());
+    }
+    let output = ctx
+        .call_service(&provider.service, "exec", Payload::json(&dispatch_req)?)
+        .await;
+    let pending = match minted.as_deref() {
+        Some(handle) => router.finish_git_handle(handle).await,
+        None => None,
+    };
+    let mut res: SandboxExecRes = output?.parse_json()?;
+    if minted.is_some() {
+        res.result.pending = pending;
+    }
+    if provider.id == "boat" {
+        let _gate = router.lock_session(&req.exec.session_id).await;
+        if let Err(e) = crate::workspace_broker::record_boat(
             &router.broker,
             env,
             ctx,
@@ -268,11 +300,12 @@ async fn run_pick(
             &mut res.result,
         )
         .await
-    {
-        if !res.result.workspace_committed || crate::workspace_broker::is_fencing_error(&e) {
-            return Err(KernelError::plugin("workspace_owner", e));
+        {
+            if !res.result.workspace_committed || crate::workspace_broker::is_fencing_error(&e) {
+                return Err(KernelError::plugin("workspace_owner", e));
+            }
+            worker::console_warn!("workspace catch-up pending: {}", e);
         }
-        worker::console_warn!("workspace catch-up pending: {}", e);
     }
     Ok(res)
 }

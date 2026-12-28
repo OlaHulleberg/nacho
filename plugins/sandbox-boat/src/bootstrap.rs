@@ -121,20 +121,31 @@ pub(crate) async fn install_if_needed<H: Host>(
     Ok(())
 }
 
+pub(crate) struct OwnerBinary {
+    pub version: String,
+    pub capabilities: Vec<String>,
+}
+
 const INSTALL_OWNER: &str = r#"set -eu
+mkdir -p /home/user/workspace /home/user/.nacho/bin
 bin=/home/user/.nacho/bin/nacho-workspaced
 if [ -n "${NACHO_WORKSPACED_BIN:-}" ]; then exec "$NACHO_WORKSPACED_BIN" --version; fi
-if [ ! -x "$bin" ]; then
-  mkdir -p /home/user/.nacho/bin
+need_install=1
+if [ -x "$bin" ]; then
+  if "$bin" --version 2>/dev/null | grep -q '"direct_rpc_v1"'; then
+    need_install=0
+  fi
+fi
+if [ "$need_install" -eq 1 ]; then
   tmp=$(mktemp -d /home/user/.nacho/bin/install.XXXXXX)
   trap 'rm -rf "$tmp"' EXIT
-  cd "$tmp"
   asset=nacho-workspaced-linux-$(uname -m)
   url=https://github.com/OlaHulleberg/nacho/releases/download/workspaced-latest
-  for f in SHA256SUMS "$asset"; do curl --proto '=https' --proto-redir '=https' -fsSL --max-time 8 "$url/$f" -o "$f"; done
-  awk -v f="$asset" '$2==f {print $1 "  " f}' SHA256SUMS | sha256sum --status -c -
-  chmod 755 "$asset"
-  mv "$asset" "$bin"
+  if (cd "$tmp" && for f in SHA256SUMS "$asset"; do curl --proto '=https' --proto-redir '=https' -fsSL --max-time 8 "$url/$f" -o "$f"; done && awk -v f="$asset" '$2==f {print $1 "  " f}' SHA256SUMS | sha256sum --status -c - && chmod 755 "$asset" && mv "$asset" "$bin"); then
+    :
+  elif [ ! -x "$bin" ]; then
+    exit 1
+  fi
 fi
 "$bin" --version"#;
 
@@ -142,24 +153,37 @@ pub(crate) async fn owner_version(
     host: &impl Host,
     cfg: &BoatConfig,
     vm: &str,
-) -> Result<String, HostError> {
+) -> Result<OwnerBinary, HostError> {
     let out = client::run_command(
         host,
         cfg,
         vm,
-        json!({"command":INSTALL_OWNER,"timeoutSeconds":20}),
+        json!({"command":INSTALL_OWNER,"timeoutSeconds":25}),
     )
     .await?;
     let v: serde_json::Value = serde_json::from_str(&checked_output(out)?)
         .map_err(|e| HostError::new("workspace_unavailable", e.to_string()))?;
-    v["version"]
+    let version = v["version"]
         .as_str()
-        .filter(|version| {
-            !version.is_empty()
-                && v["capabilities"]
-                    .as_array()
-                    .is_some_and(|caps| caps.iter().any(|cap| cap == "workspace_v2"))
+        .filter(|version| !version.is_empty())
+        .ok_or_else(|| HostError::new("workspace_unavailable", "Workspace v2 required"))?;
+    let capabilities: Vec<String> = v["capabilities"]
+        .as_array()
+        .map(|caps| {
+            caps.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
         })
-        .map(str::to_owned)
-        .ok_or_else(|| HostError::new("workspace_unavailable", "Workspace v2 required"))
+        .unwrap_or_default();
+    if !capabilities.iter().any(|cap| cap == "workspace_v2") {
+        return Err(HostError::new(
+            "workspace_unavailable",
+            "Workspace v2 required",
+        ));
+    }
+    Ok(OwnerBinary {
+        version: version.to_owned(),
+        capabilities,
+    })
 }

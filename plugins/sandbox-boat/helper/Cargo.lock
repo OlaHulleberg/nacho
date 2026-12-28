@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-workspace"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "ignore",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-workspaced"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nacho-contracts",
  "nacho-workspace",

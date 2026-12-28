@@ -13,3 +13,4 @@ pub(crate) const SESSIONS_NAMESPACE: &str = "sandbox_boat_sessions";
 pub(crate) const DEFAULT_MACHINE_TYPE: &str = "small";
 pub(crate) const DEFAULT_TTL_SECONDS: u64 = 60;
 pub(crate) const WORKSPACE_ROOT: &str = "/home/user/workspace";
+pub(crate) const BOAT_HOME: &str = "/home/user";

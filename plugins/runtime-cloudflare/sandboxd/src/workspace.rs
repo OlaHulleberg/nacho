@@ -55,7 +55,11 @@ async fn attach(
     State(s): State<AppState>,
     Json(q): Json<WorkspaceAttachReq>,
 ) -> Reply<WorkspaceAttachRes> {
-    run(s, move |e| e.attach(q.epoch, q.seed_manifest).map(Json)).await
+    run(s, move |e| {
+        e.attach_with_mode(q.epoch, q.seed_manifest, q.overlay)
+            .map(Json)
+    })
+    .await
 }
 #[derive(serde::Deserialize)]
 struct CommitRequest {
@@ -111,6 +115,7 @@ pub fn routes() -> Router<AppState> {
             .route("/restore", post(restore))
             .route("/info", get(info).post(info))
             .route("/attach", post(attach))
+            .route("/hydrate-repo", post(crate::repo::hydrate_repo))
             .route("/commit", post(commit))
             .route("/changes", get(query_changes).post(changes))
             .route("/fs/{method}", post(file))

@@ -116,6 +116,8 @@ pub struct WorkspaceInfo {
 pub struct WorkspaceAttachReq {
     pub epoch: u64,
     pub seed_manifest: Option<Manifest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overlay: bool,
 }
 pub type WorkspaceAttachRes = WorkspaceInfo;
 

@@ -167,3 +167,50 @@ async fn checkpoint_restores_journal_after_destroy() -> Result<(), Box<dyn std::
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, app) = new_test_app();
+    let bare = dir.path().join("bare.git");
+    let seed = dir.path().join("seed");
+    std::fs::create_dir_all(&bare)?;
+    std::fs::create_dir_all(&seed)?;
+    let git = |cwd: &std::path::Path, args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .output()?;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        Ok(())
+    };
+    git(&bare, &["init", "--bare", "--initial-branch=main"])?;
+    git(&seed, &["init", "--initial-branch=main"])?;
+    std::fs::write(seed.join("README.md"), "hello\n")?;
+    std::fs::write(seed.join("other.txt"), "keep\n")?;
+    git(&seed, &["add", "."])?;
+    git(&seed, &["commit", "-m", "init"])?;
+    git(&seed, &["remote", "add", "origin", bare.to_str().ok_or("path")?])?;
+    git(&seed, &["push", "origin", "main"])?;
+    let res = post(
+        &app,
+        "hydrate-repo",
+        json!({"remote_url": bare.to_str(), "branch": "main"}),
+    )
+    .await;
+    assert_eq!(res["hydrated"], true);
+    let info = post(&app, "attach", json!({"epoch": 2, "overlay": true})).await;
+    assert_eq!(info["head_seq"], 0);
+    assert!(dir.path().join("workspace/.git").is_dir());
+    std::fs::write(dir.path().join("workspace/README.md"), "changed\n")?;
+    let c = post(&app, "commit", json!({"epoch": 2, "actor": "test", "reason": "exec"})).await;
+    assert_eq!(c["head_seq"], 1);
+    let changes = c["commit"]["changes"].as_array().ok_or("changes")?;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["path"], "README.md");
+    Ok(())
+}

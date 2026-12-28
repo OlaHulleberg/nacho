@@ -173,3 +173,83 @@ fn attach_rejects_epoch_zero() -> io::Result<()> {
     assert_eq!(e.attach(1, None)?.epoch, 1);
     Ok(())
 }
+
+#[test]
+fn direct_mode_skips_non_utf8_and_unreadable_entries() -> io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    let d = tempdir()?;
+    let ws = d.path().join("ws");
+    let meta = d.path().join(".nacho");
+    fs::create_dir_all(&ws)?;
+    fs::write(ws.join("ok.txt"), b"hello")?;
+    let bad_name = ws.join(OsStr::from_bytes(b"bad\xffname"));
+    fs::write(&bad_name, b"raw")?;
+    let locked_file = ws.join("secret.txt");
+    fs::write(&locked_file, b"nope")?;
+    fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000))?;
+    let locked_dir = ws.join("secret_dir");
+    fs::create_dir(&locked_dir)?;
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000))?;
+    let res = (|| -> io::Result<()> {
+        let mut e = WorkspaceEngine::open_direct(&ws, &meta, "boot".into())?;
+        assert_eq!(e.attach(1, None)?.epoch, 1);
+        assert!(e.manifest().entries.contains_key("ok.txt"));
+        assert_eq!(e.info().dirty_count, 0);
+        fs::write(ws.join("ok.txt"), b"updated")?;
+        assert_eq!(e.info().dirty_count, 1);
+        let c = e.commit("exec", "test", vec![])?;
+        assert!(c.commit.is_some());
+        assert_eq!(e.info().dirty_count, 0);
+        Ok(())
+    })();
+    let _ = fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o600));
+    let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700));
+    res
+}
+
+#[test]
+fn overlay_attach_preserves_git_and_baselines_cloned_files() -> io::Result<()> {
+    let d = tempdir()?;
+    let ws = d.path().join("ws");
+    let meta = d.path().join(".nacho");
+    fs::create_dir_all(ws.join(".git"))?;
+    fs::write(ws.join(".git/HEAD"), b"ref: refs/heads/main\n")?;
+    fs::write(ws.join("README.md"), b"repo readme\n")?;
+    fs::create_dir_all(ws.join("src"))?;
+    fs::write(ws.join("src/main.rs"), b"fn main() {}\n")?;
+    let mut e = WorkspaceEngine::open_direct(&ws, &meta, "boot".into())?;
+    let overlay_hash = hash(b"local override\n");
+    e.cas.put(&overlay_hash, b"local override\n")?;
+    let mut seed = nacho_workspace::rpc::Manifest {
+        epoch: 2,
+        seq: 0,
+        entries: Default::default(),
+    };
+    seed.entries.insert(
+        "notes.txt".into(),
+        nacho_workspace::rpc::ManifestEntry {
+            kind: nacho_workspace::rpc::EntryKind::File,
+            hash: overlay_hash,
+            size: 15,
+            mode: 0o644,
+            chunks: vec![],
+        },
+    );
+    let info = e.attach_with_mode(2, Some(seed), true)?;
+    assert_eq!(info.epoch, 2);
+    assert_eq!(info.head_seq, 0);
+    assert_eq!(info.dirty_count, 0);
+    assert_eq!(fs::read(ws.join(".git/HEAD"))?, b"ref: refs/heads/main\n");
+    assert_eq!(fs::read(ws.join("README.md"))?, b"repo readme\n");
+    assert_eq!(fs::read(ws.join("notes.txt"))?, b"local override\n");
+    fs::write(ws.join("README.md"), b"edited readme\n")?;
+    let commit = e.commit("exec", "boat", vec![])?;
+    let changes = &commit.commit.as_ref().expect("commit").changes;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, "README.md");
+    let replace = e.attach_with_mode(3, Some(nacho_workspace::rpc::Manifest::default()), false)?;
+    assert_eq!(replace.epoch, 3);
+    assert_eq!(fs::read(ws.join(".git/HEAD"))?, b"ref: refs/heads/main\n");
+    Ok(())
+}

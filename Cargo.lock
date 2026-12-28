@@ -3053,7 +3053,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -3312,7 +3312,7 @@ version = "0.1.0"
 
 [[package]]
 name = "nacho-workspace"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "ignore",
