@@ -147,7 +147,19 @@ async function exerciseWorkspace(headers) {
   assert.deepEqual(await stage(first.revision, {a:"abc"}), {revision:first.revision, staged:{a:stamp("abc")}});
   await commit(first, 409);
   assert.deepEqual(await snapshot(), {});
-  assert.deepEqual(await request("workspace/manifest"), {committed:null,pending:{revision:first.revision,staged:{a:stamp("abc")}}});
+  assert.deepEqual(await request("workspace/manifest"), {
+    committed: null,
+    pending: { revision: first.revision, staged: { a: stamp("abc") } },
+    owner: {
+      owner_kind: "isolate",
+      owner_instance_id: null,
+      boot_id: null,
+      epoch: 1,
+      head_seq: 0,
+      mirror_seq: 0,
+      snapshot_seq: 0,
+    },
+  });
   await stage(first.revision, {b:"invalid"});
   await commit(first, 409);
   await stage(first.revision, {b:"ü"});
@@ -210,10 +222,14 @@ async function exerciseWorkspace(headers) {
   await request("service/service.storage/kv_put", {namespace:"vfs:manifest",key:"a",value:"remote"});
   const third = manifest({a:stamp("local")}, second.revision);
   await stage(third.revision, {a:"local"});
-  await commit(third, 409);
-  assert.deepEqual(await snapshot(), {a:"remote"});
   assert.deepEqual((await request("changes")).files, {a:"remote"});
-  assert.deepEqual((await request("workspace/manifest")).committed, second);
+  assert.deepEqual(await commit(third), {committed:third});
+  const files = await snapshot();
+  const conflict = Object.keys(files).find(path => /^\.nacho\/conflicts\/local\/\d+\/a$/.test(path));
+  assert.ok(conflict, "Expected a conflict copy of the displaced file");
+  assert.deepEqual(files, {a:"local", [conflict]:"remote"});
+  assert.deepEqual((await request("changes")).files, {[conflict]:"remote"});
+  assert.deepEqual((await request("workspace/manifest")).committed, third);
   await request("service/service.session/fork_session", {
     source_session_id: session, new_session_id: "copy", up_to_seq: copies[0].seq,
   });
