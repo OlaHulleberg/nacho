@@ -140,6 +140,48 @@ async fn defer_alarm<D: AlarmDriver>(
     })
 }
 
+pub(crate) async fn demote_due(
+    due: Vec<(String, u64)>,
+    mut retire: impl AsyncFnMut(&str, u64, u64) -> Option<Result<(), KernelError>>,
+    mut warn: impl FnMut(&str, String),
+) {
+    let slice = (ALARM_BUDGET_MS / 2)
+        .checked_div(due.len() as u64)
+        .unwrap_or_default();
+    for (vm, generation) in due {
+        match retire(&vm, generation, slice).await {
+            Some(Ok(())) => {}
+            Some(Err(error)) => warn(&vm, error.to_string()),
+            None => warn(&vm, "timeout".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_and_timed_out_retirements_leave_budget_for_other_work() {
+    use futures_util::FutureExt;
+    let due = vec![("failed".into(), 1), ("stuck".into(), 2), ("ok".into(), 3)];
+    let mut failures = Vec::new();
+    let mut elapsed = 0;
+    let result = demote_due(
+        due,
+        async |_, generation, slice| {
+            elapsed += slice;
+            match generation {
+                1 => Some(Err(KernelError::plugin("workspace", "unreachable"))),
+                2 => None,
+                _ => Some(Ok(())),
+            }
+        },
+        |vm, _| failures.push(vm.to_owned()),
+    )
+    .now_or_never();
+    assert_eq!(result, Some(()));
+    assert_eq!(failures, ["failed", "stuck"]);
+    assert_eq!(elapsed, (ALARM_BUDGET_MS / 6) * 3);
+}
+
 pub(crate) async fn fire_with_driver<D: AlarmDriver, F: Fn(&str) -> IdleAction>(
     driver: &D,
     due: &[(String, u64)],
@@ -184,6 +226,7 @@ pub(crate) async fn fire_with_driver<D: AlarmDriver, F: Fn(&str) -> IdleAction>(
 pub(crate) struct Owner {
     storage: SendWrapper<Storage>,
     transition: LeaseLock,
+    retiring: crate::workspace_broker::SessionGates,
     env: Env,
     pool: bool,
     last_turn: Arc<AtomicU64>,
@@ -191,7 +234,7 @@ pub(crate) struct Owner {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Command {
     Acquire {
         vm: String,
@@ -285,15 +328,11 @@ impl AlarmDriver for Owner {
 
 #[cfg(target_arch = "wasm32")]
 impl Owner {
-    pub fn new(
-        state: &State,
-        env: &Env,
-        pool: bool,
-        last_turn: Arc<AtomicU64>,
-    ) -> Self {
+    pub fn new(state: &State, env: &Env, pool: bool, last_turn: Arc<AtomicU64>) -> Self {
         Self {
             storage: SendWrapper::new(state.storage()),
             transition: LeaseLock::default(),
+            retiring: Default::default(),
             env: env.clone(),
             pool,
             last_turn,
@@ -347,7 +386,10 @@ impl Owner {
                 let mut schedule = self.load().await?;
                 let key = format!("{}/{timer_id}", request.owner_plugin_id);
                 if request.topic == "runtime.update.watchdog"
-                    && schedule.timers.get(&key).is_some_and(|timer| timer.at <= now() + delay_ms)
+                    && schedule
+                        .timers
+                        .get(&key)
+                        .is_some_and(|timer| timer.at <= now() + delay_ms)
                 {
                     return Ok(());
                 }
@@ -428,8 +470,8 @@ impl Owner {
         if state["sandbox_id"].as_str() != Some(vm) {
             return;
         }
-        state["archive_after_ms"] = expires
-            .map_or(serde_json::Value::Null, serde_json::Value::from);
+        state["archive_after_ms"] =
+            expires.map_or(serde_json::Value::Null, serde_json::Value::from);
         if expires.is_none() {
             state["verified_at_ms"] = serde_json::Value::from(0);
         }
@@ -489,6 +531,17 @@ impl Owner {
     }
 
     pub async fn apply(&self, command: Command) -> Result<Reply, KernelError> {
+        for attempt in 0..3 {
+            let result = self
+                .transition
+                .run(TRANSITION_LEASE_MS, self.apply_locked(command.clone()))
+                .await;
+            if !matches!(&result,Err(KernelError::Plugin{code,message}) if code=="lease" && matches!(message.as_str(),"VM is in use"|"VM stop is still pending"))
+            {
+                return result;
+            }
+            nacho_boat_client::lease::sleep_ms(150 << attempt).await;
+        }
         self.transition
             .run(TRANSITION_LEASE_MS, self.apply_locked(command))
             .await
@@ -499,7 +552,7 @@ impl Owner {
         if let Command::Acquire { vm, .. }
         | Command::Stop { vm, .. }
         | Command::Invalidate { vm, .. } = &command
-            && schedule.stopping.contains_key(vm)
+            && (schedule.stopping.contains_key(vm) || self.retiring.try_lock(vm).is_none())
         {
             return Err(failure("VM stop is still pending"));
         }
@@ -584,8 +637,56 @@ impl Owner {
         Ok(Reply::Acquired(ticket, grant))
     }
 
+    pub(crate) async fn reserve_retirement(
+        &self,
+        vm: &str,
+        epoch: u64,
+    ) -> Result<Option<futures_util::lock::OwnedMutexGuard<()>>, KernelError> {
+        self.transition
+            .run(TRANSITION_LEASE_MS, async {
+                let schedule = self.load().await?;
+                let at = now();
+                if self.is_turn_active(at).await {
+                    return Ok(None);
+                }
+                Ok(schedule.reserve_retirement(&self.retiring, vm, epoch, at))
+            })
+            .await
+    }
+
+    pub(crate) async fn stop_idle_generation(
+        &self,
+        vm: &str,
+        epoch: u64,
+    ) -> Result<(), KernelError> {
+        self.transition
+            .run(TRANSITION_LEASE_MS, self.check(vm, epoch, IdleAction::Stop))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn idle_workspaces(&self) -> Result<Vec<(String, u64)>, KernelError> {
+        let at = now();
+        if self.pool || self.is_turn_active(at).await {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .load()
+            .await?
+            .leases
+            .into_iter()
+            .filter_map(|(vm, lease)| {
+                lease
+                    .idle_at
+                    .is_some_and(|idle| idle <= at)
+                    .then_some((vm, lease.owner_epoch))
+            })
+            .collect())
+    }
+
     pub async fn fire_with_idle_hook<F>(
         &self,
+        budget_ms: u64,
         idle_action_for_vm: F,
     ) -> Result<FireOutcome, KernelError>
     where
@@ -600,13 +701,7 @@ impl Owner {
                 .map(|(vm, lease)| (vm, lease.owner_epoch))
                 .collect::<Vec<_>>()
         };
-        let outcome = fire_with_driver(
-            self,
-            &due,
-            ALARM_BUDGET_MS,
-            idle_action_for_vm,
-        )
-        .await?;
+        let outcome = fire_with_driver(self, &due, budget_ms, idle_action_for_vm).await?;
         if let Some(delay_ms) = outcome.reschedule_delay_ms {
             worker::console_warn!(
                 "Alarm budget exhausted after {} lease(s) ({} deferred); rescheduled in {}ms",

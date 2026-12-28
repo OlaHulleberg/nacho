@@ -75,7 +75,7 @@ impl Db {
         self.sql
             .exec(include_str!("schema.sql"), Vec::new())
             .map_err(|_| storage_failure())?;
-        Ok(())
+        self.migrate_invocations()
     }
 
     pub(crate) fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
@@ -104,7 +104,8 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| storage_failure())?;
         conn.execute_batch(include_str!("schema.sql"))
             .map_err(|_| storage_failure())?;
-        Ok(())
+        drop(conn);
+        self.migrate_invocations()
     }
 
     pub(crate) fn rows(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Value>> {
@@ -218,13 +219,28 @@ impl Db {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn purge_expired(&self, now: i64) -> Result<()> {
         self.exec(
-            "DELETE FROM git_invocation WHERE invocation_id IN (SELECT invocation_id FROM git_invocation WHERE state != 'active' AND deadline_ms < ? LIMIT 64)",
+            "DELETE FROM git_invocation WHERE invocation_id IN (SELECT invocation_id FROM git_invocation WHERE deadline_ms <= ? LIMIT 64)",
             vec![now.into()],
         )?;
         self.exec(
             "UPDATE git_permit SET state='expired', updated_at_ms=? WHERE permit_id IN (SELECT permit_id FROM git_permit WHERE state='issued' AND expires_at_ms <= ? LIMIT 64)",
             vec![now.into(), now.into()],
         )?;
+        Ok(())
+    }
+}
+
+impl Db {
+    fn migrate_invocations(&self) -> Result<()> {
+        let columns = self.rows("PRAGMA table_info(git_invocation)", vec![])?;
+        for name in ["credential_generation", "policy_revision"] {
+            if !columns.iter().any(|row| row["name"] == name) {
+                self.exec(
+                    &format!("ALTER TABLE git_invocation ADD COLUMN {name} INTEGER"),
+                    vec![],
+                )?;
+            }
+        }
         Ok(())
     }
 }

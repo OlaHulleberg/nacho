@@ -256,6 +256,9 @@ impl LocalHttpPlugin {
         let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(header_err)?;
         let mut builder = client.request(method, url);
         for (name, value) in headers {
+            if name.eq_ignore_ascii_case("x-nacho-idle-handoff") {
+                continue;
+            }
             let name =
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(header_err)?;
             let value = reqwest::header::HeaderValue::from_str(value).map_err(header_err)?;

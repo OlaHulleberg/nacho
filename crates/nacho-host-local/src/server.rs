@@ -38,7 +38,13 @@ const UI_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(15);
 const INTERACTIVE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn default_host_dispatch_policy() -> DispatchPolicy {
-    let mut policy = DispatchPolicy::default()
+    let policy = DispatchPolicy::default()
+        .with_class_timeout(
+            CallClass::LongRunning,
+            Some(Duration::from_millis(
+                nacho_contracts::exec::MAX_COMMAND_TIMEOUT_MS + 60_000,
+            )),
+        )
         .with_class_timeout(CallClass::Interactive, Some(INTERACTIVE_CALL_TIMEOUT))
         .with_default_method_class("render_ui", CallClass::Interactive)
         .with_default_method_class("list_extensions", CallClass::Interactive)
@@ -60,12 +66,24 @@ pub fn default_host_dispatch_policy() -> DispatchPolicy {
         .with_method_class(services::RUNTIMES, "resume", CallClass::Stream)
         .with_method_class(services::SANDBOXES, "exec", CallClass::Stream)
         .with_method_class(services::ACP_REMOTE, "run_external_turn", CallClass::Stream)
-        .with_method_class(services::PROVIDERS, "refresh_models", CallClass::LongRunning)
-        .with_method_class(services::PROVIDERS, "sync_stale_models", CallClass::LongRunning)
+        .with_method_class(
+            services::PROVIDERS,
+            "refresh_models",
+            CallClass::LongRunning,
+        )
+        .with_method_class(
+            services::PROVIDERS,
+            "sync_stale_models",
+            CallClass::LongRunning,
+        )
         .with_method_class(services::PROVIDERS, "save_provider", CallClass::LongRunning)
         .with_method_class(services::PROVIDERS, "test_provider", CallClass::LongRunning)
         .with_method_class(services::RPC, "handle", CallClass::Stream);
 
+    service_policy(policy)
+}
+
+fn service_policy(mut policy: DispatchPolicy) -> DispatchPolicy {
     for service in [services::LLM, services::ORCHESTRATION, services::SWARM] {
         policy = policy.with_service_class(service, CallClass::Stream);
     }
@@ -149,7 +167,12 @@ fn update_policy(policy: DispatchPolicy) -> DispatchPolicy {
 }
 
 fn protect_turns(policy: DispatchPolicy) -> DispatchPolicy {
-    let actions = &["send_prompt", "send_quick_prompt", "resume", "install_update"];
+    let actions = &[
+        "send_prompt",
+        "send_quick_prompt",
+        "resume",
+        "install_update",
+    ];
     policy
         .with_stream_selector("ui_action", "action_id", actions)
         .with_stream_selector("dispatch_action", "action_id", actions)
@@ -405,9 +428,8 @@ async fn mount_app_update(
 ) -> Result<(), KernelError> {
     #[cfg(feature = "desktop")]
     let plugin = plugin.or_else(|| {
-        _desktop.then(|| {
-            Arc::new(LocalAppUpdatePlugin::new()) as Arc<dyn nacho_kernel::PluginInstance>
-        })
+        _desktop
+            .then(|| Arc::new(LocalAppUpdatePlugin::new()) as Arc<dyn nacho_kernel::PluginInstance>)
     });
     if let Some(plugin) = plugin {
         kernel.register_plugin(plugin, Payload::empty()).await?;
@@ -516,12 +538,7 @@ pub fn build_router_with_token(
     rpc: Arc<RpcAcpPlugin>,
     token: Option<String>,
 ) -> Router {
-    build_router_with_staging_dir(
-        kernel,
-        rpc,
-        token,
-        crate::files::default_file_staging_dir(),
-    )
+    build_router_with_staging_dir(kernel, rpc, token, crate::files::default_file_staging_dir())
 }
 
 pub fn build_router_with_staging_dir(
@@ -530,9 +547,7 @@ pub fn build_router_with_staging_dir(
     token: Option<String>,
     file_staging_dir: PathBuf,
 ) -> Router {
-    let token = token
-        .filter(|value| !value.trim().is_empty())
-        .map(Arc::new);
+    let token = token.filter(|value| !value.trim().is_empty()).map(Arc::new);
     let state = AppState {
         kernel,
         rpc,
@@ -542,7 +557,12 @@ pub fn build_router_with_staging_dir(
     };
     Router::new()
         .route("/status", get(status))
-        .route("/rpc", post(rpc_dispatch).layer(axum::extract::DefaultBodyLimit::max(crate::remote_http::MAX_ACTION_BYTES)))
+        .route(
+            "/rpc",
+            post(rpc_dispatch).layer(axum::extract::DefaultBodyLimit::max(
+                crate::remote_http::MAX_ACTION_BYTES,
+            )),
+        )
         .route("/ws", get(upgrade))
         .route("/auth/ws-ticket", post(crate::auth::issue_ws_ticket))
         .merge(crate::remote_http::routes())
@@ -601,9 +621,16 @@ pub(crate) async fn dispatch_client_action(
             .call_service(services::UI, "dispatch_action", input)
             .await;
     }
-    let output = kernel.call_service(&req.service, "ui_action", input).await?;
+    let output = kernel
+        .call_service(&req.service, "ui_action", input)
+        .await?;
     let response: UiActionRes = output.parse_json()?;
-    if response.data.get("changed").and_then(serde_json::Value::as_bool) == Some(false) {
+    if response
+        .data
+        .get("changed")
+        .and_then(serde_json::Value::as_bool)
+        == Some(false)
+    {
         return Ok(output);
     }
     if let Ok(payload) = Payload::json(&serde_json::json!({

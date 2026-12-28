@@ -9,15 +9,13 @@ use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
 use nacho_contracts::storage::{KvGetReq, KvGetRes};
 use nacho_contracts::tools::PendingToolCall;
-use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
+use nacho_contracts::workspace::SnapshotReq;
 use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::json;
 use wasm_bindgen::JsValue;
 use wasm_bindgen::closure::Closure;
-use worker::{Env, Headers, Method, Request, RequestInit};
+use worker::Env;
 
 use crate::container_cf::{
     self, CONTAINER_BACKEND, ExecContext, GitExecContext, await_js, call_js, is_available,
@@ -33,7 +31,7 @@ mod javascript;
 mod outputs;
 mod transfer;
 
-use isolate_cf::{ShellIsolateOutcome, ShellOutcome, ShellRunFlags};
+use isolate_cf::{ShellIsolateOutcome, ShellRunFlags};
 
 const PLUGIN_ID: &str = "nacho.cf.exec";
 const VERSION: &str = "0.2.0";
@@ -43,70 +41,6 @@ const COMPATIBILITY_DATE: &str = "2026-11-01";
 const MAIN_MODULE: &str = "nacho-exec.js";
 const USER_MODULE: &str = "user-code.js";
 const EXEC_URL: &str = "https://nacho.internal/exec";
-
-const ISOLATE_MAIN_JS: &str = r#"import runUser from "./user-code.js";
-export default {
-  async fetch(request) {
-    const body = await request.json();
-    const files = Object.assign({}, body.files || {});
-    const stdout = [];
-    const stderr = [];
-    const fileChanges = {};
-    const deletedFiles = [];
-    const capture = (sink) => (...items) => sink.push(items.map((item) => String(item)).join(" "));
-    const outConsole = { log: capture(stdout), info: capture(stdout), error: capture(stderr), warn: capture(stderr) };
-    const fs = {
-      read: (path) => files[path] ?? "",
-      exists: (path) => Object.prototype.hasOwnProperty.call(files, path),
-      write: (path, content) => {
-        const text = String(content);
-        files[path] = text;
-        fileChanges[path] = text;
-      },
-      remove: (path) => {
-        delete files[path];
-        delete fileChanges[path];
-        deletedFiles.push(path);
-      },
-      list: (prefix = "") => Object.keys(files).filter((k) => !prefix || k.startsWith(prefix)).sort(),
-    };
-    let exitCode = 0;
-    try {
-      const value = await runUser(fs, files, outConsole);
-      if (value !== undefined) stdout.push(String(value));
-    } catch (error) {
-      exitCode = 1;
-      stderr.push(String(error && error.stack ? error.stack : error));
-    }
-    return Response.json({
-      stdout: stdout.join("\n"),
-      stderr: stderr.join("\n"),
-      exit_code: exitCode,
-      file_changes: fileChanges,
-      deleted_files: deletedFiles,
-      backend_used: "cf-isolate",
-    });
-  },
-};
-"#;
-
-async fn workspace_call<Req: Serialize, Res: DeserializeOwned>(
-    ctx: &Context,
-    method: &str,
-    request: &Req,
-) -> Result<Res, KernelError> {
-    let payload = Payload::json(request)?;
-    let output = ctx
-        .call_service(services::WORKSPACE, method, payload)
-        .await?;
-    output.parse_json()
-}
-
-#[derive(Clone, Default)]
-struct SessionShellCtx {
-    cwd: String,
-    env: BTreeMap<String, String>,
-}
 
 pub(crate) use crate::workspace_broker::SessionGates;
 
@@ -119,13 +53,6 @@ pub struct CfExecRouterPlugin {
     gates: SessionGates,
     sql: worker::SqlStorage,
     ctx: Mutex<Option<Context>>,
-    sessions: Mutex<BTreeMap<String, SessionShellCtx>>,
-    fingerprints: Mutex<workspace_ops::FingerprintCache>,
-}
-
-#[derive(Serialize)]
-struct IsolateBody<'a> {
-    files: &'a BTreeMap<String, String>,
 }
 
 fn json_failure(error: serde_json::Error) -> KernelError {
@@ -168,39 +95,6 @@ fn entrypoint_options(timeout_ms: u64) -> Result<JsValue, KernelError> {
     let options = Object::new();
     set(&options, "limits", &limits)?;
     Ok(options.into())
-}
-
-fn js_worker_id(user: &str) -> String {
-    workspace_ops::dynamic_worker_id(
-        "nacho-js",
-        &[
-            COMPATIBILITY_DATE.as_bytes(),
-            ISOLATE_MAIN_JS.as_bytes(),
-            user.as_bytes(),
-        ],
-    )
-}
-
-fn js_loader_callback(user: String) -> Closure<dyn FnMut() -> JsValue> {
-    Closure::wrap(Box::new(move || -> JsValue {
-        match loader_options(ISOLATE_MAIN_JS, &user) {
-            Ok(options) => Promise::resolve(&options).into(),
-            Err(err) => Promise::reject(&JsValue::from_str(&err.to_string())).into(),
-        }
-    }) as Box<dyn FnMut() -> JsValue>)
-}
-
-fn isolate_post_request(files: &BTreeMap<String, String>) -> Result<Request, KernelError> {
-    let body = serde_json::to_string(&IsolateBody { files }).map_err(json_failure)?;
-    let headers = Headers::new();
-    headers
-        .set("content-type", "application/json")
-        .map_err(|e| plugin_err("exec_worker", e.to_string()))?;
-    let mut init = RequestInit::new();
-    init.with_method(Method::Post);
-    init.with_headers(headers);
-    init.with_body(Some(JsValue::from_str(&body)));
-    Request::new_with_init(EXEC_URL, &init).map_err(|e| plugin_err("exec_worker", e.to_string()))
 }
 
 fn parse_result(text: &str, backend: &str) -> Result<ExecResult, KernelError> {
@@ -252,7 +146,7 @@ impl CfExecRouterPlugin {
         env: Env,
         hub: StreamHub,
         tickets: crate::output_ticket::Tickets,
-        storage: worker::Storage,
+        state: &worker::State,
         peers: std::sync::Arc<crate::peer_threads::CfPeerThreads>,
     ) -> Self {
         Self {
@@ -260,12 +154,11 @@ impl CfExecRouterPlugin {
             tickets,
             env,
             hub,
-            sql: storage.sql(),
-            broker: crate::workspace_broker::Store::new(storage),
+            sql: state.storage().sql(),
+            broker: crate::workspace_broker::Store::new(state.storage())
+                .with_owner(state.id().to_string()),
             gates: SessionGates::default(),
             ctx: Mutex::new(None),
-            sessions: Mutex::new(BTreeMap::new()),
-            fingerprints: Mutex::new(workspace_ops::FingerprintCache::default()),
         }
     }
 
@@ -292,107 +185,9 @@ impl CfExecRouterPlugin {
             .clone()
     }
 
-    fn session_ctx(&self, session_id: &str) -> SessionShellCtx {
-        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
-            .get(session_id).cloned().unwrap_or_default()
-    }
-
-    fn save_session_ctx(&self, session_id: &str, outcome: &ShellOutcome) {
-        let mut guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(session_id.to_owned()).or_default();
-        entry.cwd = outcome.cwd.clone();
-        entry.env = outcome.env.clone();
-    }
-
-    async fn workspace_files(
-        &self,
-        session_id: &str,
-    ) -> Result<BTreeMap<String, String>, KernelError> {
-        let ctx = self.mounted_ctx().ok_or_else(|| {
-            plugin_err(
-                "workspace_unavailable",
-                "Workspace service is not available on this runtime.",
-            )
-        })?;
-        let request = SnapshotReq {
-            session_id: session_id.to_owned(),
-        };
-        let response: SnapshotRes = workspace_call(&ctx, "snapshot", &request).await?;
-        Ok(response.files)
-    }
-
-    async fn materialize_workspace(&self, req: &mut ExecRequest) -> Result<(), KernelError> {
-        if req.workspace_deferred {
-            let status = crate::workspace_broker::status(&self.broker, &req.session_id)
-                .map_err(|e| plugin_err("workspace_owner", e))?;
-            if status.owner_kind == "isolate" {
-                req.workspace_files = self.workspace_files(&req.session_id).await?;
-            }
-            req.workspace_deferred = false;
-        }
-        Ok(())
-    }
-
-    async fn run_isolate(&self, mut req: ExecRequest) -> Result<ExecResult, KernelError> {
-        self.materialize_workspace(&mut req).await?;
-        let user = format!(
-            "export default async function(fs, files, console) {{\n{}\n}}\n",
-            req.code
-        );
-        let worker_id = js_worker_id(&user);
-        let env = JsValue::from(self.env.clone());
-        let loader = lookup_binding(&env, LOADER_BINDING)
-            .map_err(|e| plugin_err("binding_missing", e))?;
-        let code_cb = js_loader_callback(user);
-        let worker = match await_js(
-            call_js(
-                &loader,
-                "get",
-                &Array::of2(&JsValue::from_str(&worker_id), code_cb.as_ref()),
-            )
-            .map_err(|e| plugin_err("exec_javascript", e))?,
-        )
-        .await
-        {
-            Ok(worker) => worker,
-            Err(err) => return Ok(error_exec_result(err, ISOLATE_BACKEND)),
-        };
-        let entry_options = entrypoint_options(crate::deadline::request_ms(Some(req.timeout_ms)))?;
-        let entry = await_js(
-            call_js(
-                &worker,
-                "getEntrypoint",
-                &Array::of2(&JsValue::NULL, &entry_options),
-            )
-            .map_err(|e| plugin_err("exec_javascript", e))?,
-        )
-        .await
-        .map_err(|e| plugin_err("exec_javascript", e))?;
-        let request = isolate_post_request(&req.workspace_files)?;
-        let request_js = JsValue::from(request.inner().to_owned());
-        let response = match await_js(
-            call_js(&entry, "fetch", &Array::of1(&request_js))
-                .map_err(|e| plugin_err("exec_javascript", e))?,
-        )
-        .await
-        {
-            Ok(resp) => resp,
-            Err(err) => return Ok(error_exec_result(err, ISOLATE_BACKEND)),
-        };
-        drop(code_cb);
-        let text_js = await_js(
-            call_js(&response, "text", &Array::new())
-                .map_err(|e| plugin_err("exec_response", e))?,
-        )
-        .await
-        .map_err(|e| plugin_err("exec_response", e))?;
-        let text = text_js
-            .as_string()
-            .ok_or_else(|| plugin_err("exec_response", "isolate returned non-text response"))?;
-        parse_result(&text, ISOLATE_BACKEND)
+    async fn run_isolate(&self, req: ExecRequest) -> Result<ExecResult, KernelError> {
+        let program = nacho_codemode::javascript::Program::new(&req, serde_json::Value::Null);
+        javascript::run(self, program, false).await?.parse_json()
     }
 
     async fn workspace_session_id(&self, session_id: &str) -> String {
@@ -434,24 +229,21 @@ impl CfExecRouterPlugin {
         req: ExecRequest,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
-        let mut state = self.session_ctx(&req.session_id);
-        sanitize_linux_env(&mut state.env);
         let mounted = self.mounted_ctx();
         if let Some(ctx) = mounted.as_ref() {
-            match self.try_pool(ctx, &req, &state).await {
+            match self.try_pool(ctx, &req).await {
                 Ok(Some(result)) => return Ok(result),
                 Ok(None) => {}
                 Err(message) => return Ok(error_exec_result(message, "sandbox-pool")),
             }
         }
-        self.run_container_direct(req, &state, mounted.as_ref(), event_session_id)
+        self.run_container_direct(req, mounted.as_ref(), event_session_id)
             .await
     }
 
     async fn run_container_direct(
         &self,
         mut req: ExecRequest,
-        state: &SessionShellCtx,
         mounted: Option<&Context>,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
@@ -480,8 +272,8 @@ impl CfExecRouterPlugin {
         let exec_ctx = ExecContext {
             broker: &self.broker,
             gates: self.gates(),
-            cwd: &state.cwd,
-            env_vars: &state.env,
+            cwd: "",
+            env_vars: &BTreeMap::new(),
             git,
         };
         let outcome =
@@ -506,24 +298,21 @@ impl CfExecRouterPlugin {
         &self,
         ctx: &Context,
         req: &ExecRequest,
-        state: &SessionShellCtx,
     ) -> Result<Option<ExecResult>, String> {
         let sandbox_req = SandboxExecReq {
             exec: req.clone(),
-            cwd: state.cwd.clone(),
-            env_vars: state.env.clone(),
+            cwd: String::new(),
+            env_vars: BTreeMap::new(),
             now_ms: Some(js_sys::Date::now() as u64),
             git_handle: req.git_handle.clone(),
         };
         match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req, self).await {
             Ok(res) => Ok(Some(res.result)),
-            Err(KernelError::ServiceNotFound(_)) => Ok(None),
-            Err(KernelError::Plugin { code, message })
-                if code != "no_sandboxes" && code != "service_not_found" =>
-            {
-                Err(message)
+            Err(KernelError::ServiceNotFound(service)) if service == services::SANDBOXES => {
+                Ok(None)
             }
-            Err(_) => Ok(None),
+            Err(KernelError::Plugin { code, .. }) if code == "no_sandboxes" => Ok(None),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -618,32 +407,25 @@ impl CfExecRouterPlugin {
         req: ExecRequest,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
-        if req.backend == ExecBackendHint::Container
-            || (req.backend == ExecBackendHint::Auto
-                && crate::workspace_broker::status(&self.broker, &req.session_id)
-                    .map_err(|e| plugin_err("workspace_owner", e))?
-                    .owner_kind
-                    != "isolate")
+        let guard = self.lock_session(&req.session_id).await;
+        let state = crate::workspace_broker::status(&self.broker, &req.session_id)
+            .map_err(|e| plugin_err("workspace", e))?;
+        if state.owner_kind != "isolate"
+            || wants_elevated_tier(req.compute_tier)
+            || req.backend == ExecBackendHint::Container
         {
+            drop(guard);
             return self.run_container(req, event_session_id).await;
         }
-        if req.backend == ExecBackendHint::Auto
-            && wants_elevated_tier(req.compute_tier)
-            && self.has_tier2_sandbox(&req.session_id).await
-        {
-            return self.run_container(req, event_session_id).await;
-        }
-        let SessionShellCtx { cwd, env: env_vars } = self.session_ctx(&req.session_id);
         let auto = req.backend == ExecBackendHint::Auto;
         let flags = ShellRunFlags {
             abort_on_missing: auto,
             check_container: auto,
         };
-        let outcome = self
-            .run_shell_isolate(&req, cwd, env_vars, flags)
-            .await?;
+        let outcome = self.run_shell_isolate(&req, flags).await?;
         let outcome = match outcome {
             ShellIsolateOutcome::NeedsContainer(missing) => {
+                drop(guard);
                 if self.has_tier2_sandbox(&req.session_id).await {
                     return self.run_container(req, event_session_id).await;
                 }
@@ -668,10 +450,35 @@ impl CfExecRouterPlugin {
             && req.backend == ExecBackendHint::Auto
             && self.has_tier2_sandbox(&req.session_id).await
         {
+            drop(guard);
             return self.run_container(req, event_session_id).await;
         }
-        self.save_session_ctx(&req.session_id, &outcome);
-        Ok(outcome.result)
+        self.commit_shell(&req, outcome.result).await
+    }
+
+    async fn commit_shell(
+        &self,
+        req: &ExecRequest,
+        mut result: ExecResult,
+    ) -> Result<ExecResult, KernelError> {
+        if !result.file_changes.is_empty() || !result.deleted_files.is_empty() {
+            let mut q = ExecWorkspaceReq {
+                op: "commit".into(),
+                files: result.file_changes.clone(),
+                deleted_files: result.deleted_files.clone(),
+                ..Default::default()
+            };
+            crate::workspace_broker::normalize(&mut q)?;
+            let ctx = self
+                .mounted_ctx()
+                .ok_or_else(|| plugin_err("workspace", "Not mounted"))?;
+            crate::workspace_broker::View::open(&self.broker, &self.env, &ctx, &req.session_id)
+                .await?
+                .dispatch(&q)
+                .await?;
+            result.workspace_committed = true;
+        }
+        Ok(result)
     }
 }
 
@@ -707,41 +514,34 @@ async fn read_container_file(
     mut req: nacho_contracts::workspace::ReadFileReq,
 ) -> Result<Payload, KernelError> {
     req.session_id = plugin.workspace_session_id(&req.session_id).await;
-    workspace_ops::validate_workspace_path(&req.path)?;
-    let state = crate::workspace_broker::status(&plugin.broker, &req.session_id)
-        .map_err(|e| plugin_err("workspace_owner", e))?;
+    use crate::workspace_broker::{View, canonical, owner_bytes, status};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    req.path = canonical(&req.path)?;
+    let _guard = plugin.lock_session(&req.session_id).await;
+    let state = status(&plugin.broker, &req.session_id).map_err(|e| plugin_err("workspace", e))?;
+    let ctx = plugin
+        .mounted_ctx()
+        .ok_or_else(|| plugin_err("workspace", "Not mounted"))?;
     if state.owner_kind != "isolate" {
-        let ctx = plugin
-            .mounted_ctx()
-            .ok_or_else(|| plugin_err("unavailable", "No workspace"))?;
-        return crate::workspace_broker::owner_bytes(&plugin.env, &ctx, &req, state).await;
+        return owner_bytes(&plugin.env, &ctx, &req, state).await;
     }
-    if let Some(service) = sandbox_service(plugin, &req.session_id).await? {
-        let ctx = plugin.mounted_ctx().ok_or_else(|| plugin_err("unavailable", "No workspace"))?;
-        return ctx.call_service(&service, "read_bytes", Payload::json(&req)?).await;
-    }
-    let data = container_cf::read_bytes(&plugin.env, &req)
-        .await
-        .map_err(|err| plugin_err("unavailable", err))?;
-    Payload::json(&data)
+    let bytes = View::open(&plugin.broker, &plugin.env, &ctx, &req.session_id)
+        .await?
+        .bytes(&req.path)
+        .await?
+        .ok_or_else(|| plugin_err("file_not_found", &req.path))?;
+    Payload::json(&json!({"size_bytes":bytes.len(),"bytes_base64":STANDARD.encode(bytes)}))
 }
 
-async fn sandbox_service(plugin: &CfExecRouterPlugin, session_id: &str) -> Result<Option<String>, KernelError> {
-    let pool: nacho_contracts::sandbox::ListSandboxesRes =
-        sandbox_cf::pool_call(&plugin.env, "list", &serde_json::Value::Null)
-            .await
-            .map_err(|err| plugin_err("pool_unavailable", err))?;
-    let Some(id) = pool.session_assignments.get(session_id) else {
-        return Ok(None);
-    };
-    let provider = pool.providers.iter().find(|view| view.provider.id == *id)
-        .ok_or_else(|| plugin_err("unavailable", "Workspace provider unavailable"))?;
-    Ok(Some(provider.provider.service.clone()))
-}
-
-fn sanitize_linux_env(env: &mut BTreeMap<String, String>) {
-    if env.get("HOME").is_some_and(|v| v.trim().is_empty() || v.trim() == "/workspace") {
-        env.remove("HOME");
+fn sandbox_service(plugin: &CfExecRouterPlugin, id: &str) -> Result<&'static str, KernelError> {
+    match crate::workspace_broker::status(&plugin.broker, id)
+        .map_err(|e| plugin_err("workspace", e))?
+        .owner_kind
+        .as_str()
+    {
+        "boat" => Ok("service.sandbox.boat"),
+        "container" => Ok("service.sandbox.cloudflare"),
+        _ => Err(plugin_err("workspace", "No sandbox owner")),
     }
 }
 

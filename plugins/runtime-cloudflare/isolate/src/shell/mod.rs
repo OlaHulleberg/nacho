@@ -191,7 +191,7 @@ pub fn command_needs_container(script: &str) -> Option<String> {
             if !is_builtin(cmd) {
                 return Some(cmd.clone());
             }
-            if parsed.argv[1..].iter().any(|arg| is_host_abs_path(arg)) {
+            if host_operands(cmd, &parsed.argv[1..]) {
                 return Some("host-fs".to_owned());
             }
         }
@@ -226,16 +226,96 @@ fn is_host_abs_path(arg: &str) -> bool {
     if !arg.starts_with('/') {
         return false;
     }
-    if arg == "/workspace" || arg.starts_with("/workspace/") || arg == "/dev/null" {
-        return false;
+    let mut parts = Vec::new();
+    for part in arg.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
     }
-    arg == "/"
-        || [
-            "/tmp", "/etc", "/usr", "/proc", "/sys", "/var", "/opt", "/home", "/root", "/bin",
-            "/sbin", "/lib", "/dev", "/cache",
-        ]
-        .iter()
-        .any(|prefix| arg == *prefix || arg.starts_with(&format!("{prefix}/")))
+    !matches!(
+        parts.as_slice(),
+        ["home", "user", "workspace", ..] | ["workspace", ..] | ["dev", "null"]
+    )
+}
+
+fn curl_host_output(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        let path = match arg.as_str() {
+            "-o" | "--output" | "--output-dir" => args.get(index + 1).map(String::as_str),
+            _ => arg
+                .strip_prefix("--output=")
+                .or_else(|| arg.strip_prefix("--output-dir="))
+                .or_else(|| arg.strip_prefix("-o")),
+        };
+        path.is_some_and(is_host_abs_path)
+    })
+}
+
+fn host_operands(cmd: &str, args: &[String]) -> bool {
+    match cmd {
+        "curl" => curl_host_output(args),
+        "grep" | "rg" | "egrep" | "fgrep" | "sed" | "awk" | "jq" | "cut" => {
+            pattern_paths(cmd, args)
+        }
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "nl" | "tac" | "rev"
+        | "diff" | "tee" | "realpath" | "readlink" | "stat" | "du" | "touch" | "rm" | "rmdir"
+        | "cp" | "mv" | "mkdir" => args.iter().any(|a| is_host_abs_path(a)),
+        "test" | "[" => args.windows(2).any(|a| {
+            matches!(
+                a[0].as_str(),
+                "-f" | "-d" | "-e" | "-r" | "-w" | "-x" | "-s" | "-L"
+            ) && is_host_abs_path(&a[1])
+        }),
+        "find" => args
+            .iter()
+            .take_while(|a| !a.starts_with('-'))
+            .any(|a| is_host_abs_path(a)),
+        _ => false,
+    }
+}
+
+fn pattern_paths(cmd: &str, args: &[String]) -> bool {
+    let mut pattern = cmd != "cut";
+    let mut options = true;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if options && arg.starts_with('-') {
+            match arg.as_str() {
+                "--" => options = false,
+                "--files" if cmd == "rg" => pattern = false,
+                "-d" | "--delimiter" | "-b" | "--bytes" | "-c" | "--characters" | "-f"
+                | "--fields" | "--output-delimiter"
+                    if cmd == "cut" =>
+                {
+                    it.next();
+                }
+                "-e" | "--regexp" | "--expression" => {
+                    pattern = false;
+                    it.next();
+                }
+                "-f" | "--file" => {
+                    pattern = false;
+                    if it.next().is_some_and(|a| is_host_abs_path(a)) {
+                        return true;
+                    }
+                }
+                "-A" | "-B" | "-C" | "-m" | "-g" | "--glob" | "--include" | "--exclude" => {
+                    it.next();
+                }
+                _ if arg.starts_with("-e") || arg.starts_with("--regexp=") => pattern = false,
+                _ => {}
+            }
+        } else if pattern {
+            pattern = false;
+        } else if is_host_abs_path(arg) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_builtin(cmd: &str) -> bool {
@@ -350,6 +430,10 @@ fn run_pipeline(state: &mut ShellState, pipeline: &str, abort_on_missing: bool) 
             return;
         }
         let parsed = parse_stage(stage, &state.env, state.exit_code, &state.cwd, &state.known);
+        if abort_on_missing && redirects_host_abs(&parsed.redirects) {
+            state.missing_command = Some("host-fs".into());
+            return;
+        }
         if parsed.argv.is_empty() {
             for (k, v) in parsed.assignments {
                 state.env.insert(k, v);
@@ -479,6 +563,9 @@ fn run_xargs(state: &mut ShellState, args: &[String], stdin: &str) -> (String, S
             }
             let argv: Vec<String> = template.iter().map(|t| t.replace(&marker, line)).collect();
             let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "");
+            if state.missing_command.is_some() {
+                break;
+            }
             if !out.is_empty() {
                 outputs.push(out);
             }
@@ -530,6 +617,10 @@ fn execute_command(
     args: &[String],
     stdin: &str,
 ) -> (String, String, i32) {
+    if host_operands(cmd, args) {
+        state.missing_command = Some("host-fs".into());
+        return (String::new(), String::new(), 127);
+    }
     prefetch_command(state, cmd, args);
     if state.interrupted() {
         return (String::new(), String::new(), 0);

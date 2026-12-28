@@ -226,6 +226,12 @@ function workspaceFixture(time) {
             : { epoch:1, boot_id:"work", head_seq:0, dirty_count:0 };
         return Response.json({ exitCode:0, stdout:JSON.stringify(result) });
       }
+      if (command.startsWith("set -e\nmkdir -p /home/user/workspace ")) {
+        assert.ok(command.includes("/home/user/.nacho/target"));
+        assert.ok(command.includes("ln -s /home/user/workspace /workspace"));
+        return Response.json({ exitCode: 0 });
+      }
+      assert.equal(command, "test");
       const { promise, resolve } = Promise.withResolvers();
       commands.push(() => resolve(Response.json({ exitCode: 0 })));
       return promise;

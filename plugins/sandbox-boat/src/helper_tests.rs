@@ -251,3 +251,46 @@ fn git_wrapper_chains_local_prepush_runs_intent_and_rewrites_remote() {
     assert!(text.contains("https://github.com/owner/repo.git"), "{text}");
     assert!(!text.contains("worker.example"), "{text}");
 }
+
+#[test]
+fn proof_deepens_only_when_remote_ancestry_is_missing() {
+    if !python_available() || !git_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (_, repo, _) = prepare_local_push_fixture(temp.path());
+    let url = format!("file://{}", repo.display());
+    git(temp.path(), &["clone", "--depth", "1", &url, "shallow"]);
+    let script = r#"
+import runpy,sys
+env = runpy.run_path(sys.argv[1])
+git, prove = env["run_git"], env["prove"]
+old, new = sys.argv[2:]
+def reject(a,b):
+    try:
+        prove(a,b)
+    except SystemExit:
+        return
+    raise AssertionError("accepted invalid push")
+reject("not-an-oid",new)
+reject(new,new)
+reject(new,"b"*40)
+assert git(["rev-parse","--is-shallow-repository"]).stdout.strip() == b"true"
+assert len(prove(old,new)["commits"]) == 2
+assert git(["rev-parse","--is-shallow-repository"]).stdout.strip() == b"false"
+reject(new,old)
+"#;
+    let result = Command::new("python3")
+        .args(["-I", "-c", script])
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../github/sandbox/git_access.py"))
+        .arg(git(&repo, &["rev-parse", "HEAD^"]))
+        .arg(git(&repo, &["rev-parse", "HEAD"]))
+        .current_dir(temp.path().join("shallow"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

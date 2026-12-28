@@ -62,7 +62,9 @@ fn parse_status_payload(session_id: &str, text: &str) -> ComputeStatus {
         state,
         tier: Some(if awake { "container" } else { "isolate" }.to_owned()),
         instance_size: parsed.instance_size,
-        detail: parsed.detail.or_else(|| Some("Scales to zero when idle".to_owned())),
+        detail: parsed
+            .detail
+            .or_else(|| Some("Scales to zero when idle".to_owned())),
         can_sleep: awake,
         can_pull_changes: true,
     }
@@ -144,12 +146,24 @@ mod wasm {
         body: Value,
     ) -> Result<T, String> {
         let stub = container_stub(env, id)?;
-        let req = build_request(
+        let mut req = build_request(
             id,
             Method::Post,
             &format!("/ws/v2/{method}"),
             Some(body.to_string()),
         )?;
+        if method == "attach" || method == "info" && body["owner_do"].is_string() {
+            let headers = req.headers_mut().map_err(|e| e.to_string())?;
+            headers
+                .set(
+                    "x-nacho-owner-do",
+                    body["owner_do"].as_str().ok_or("missing owner")?,
+                )
+                .map_err(|e| e.to_string())?;
+            headers
+                .set("x-nacho-owner-epoch", &body["epoch"].to_string())
+                .map_err(|e| e.to_string())?;
+        }
         let mut response = stub_fetch(&stub, req).await?;
         let text = response_text(&mut response).await?;
         if response.status_code() >= 400 {
@@ -335,7 +349,12 @@ mod wasm {
     ) -> Option<ContainerProbe> {
         let stub = container_stub(env, session_id).ok()?;
         let request = if ensure {
-            build_request(session_id, Method::Post, "/__sandbox/ensure", Some("{}".to_owned()))
+            build_request(
+                session_id,
+                Method::Post,
+                "/__sandbox/ensure",
+                Some("{}".to_owned()),
+            )
         } else {
             build_request(session_id, Method::Get, "/__sandbox/status", None)
         }
@@ -411,8 +430,7 @@ mod wasm {
             }
             Err(error) => return Err(error.to_string()),
         };
-        let res: WorkspaceGitAccessRes =
-            output.parse_json().map_err(|error| error.to_string())?;
+        let res: WorkspaceGitAccessRes = output.parse_json().map_err(|error| error.to_string())?;
         Ok(Some((handle, res)))
     }
 
@@ -471,13 +489,20 @@ mod wasm {
             "/__sandbox/sleep",
             Some("{}".to_owned()),
         )?;
-        let _ = stub_fetch(&stub, req).await?;
+        if stub_fetch(&stub, req).await?.status_code() >= 400 {
+            return Err("Workspace handoff failed".into());
+        }
         Ok(status(env, session_id).await)
     }
 
     pub async fn import_file(env: &Env, session_id: &str, body: Value) -> Result<(), String> {
         let stub = container_stub(env, session_id)?;
-        let request = build_request(session_id, Method::Post, "/__sandbox/import-file", Some(body.to_string()))?;
+        let request = build_request(
+            session_id,
+            Method::Post,
+            "/__sandbox/import-file",
+            Some(body.to_string()),
+        )?;
         match stub_fetch(&stub, request).await?.status_code() {
             200 => Ok(()),
             409 => Err("Destination exists or is not a safe workspace path".into()),
@@ -485,10 +510,20 @@ mod wasm {
         }
     }
 
-    pub async fn snapshot_output(env: &Env, session_id: &str, path: &str, key: &str) -> Result<(), String> {
+    pub async fn snapshot_output(
+        env: &Env,
+        session_id: &str,
+        path: &str,
+        key: &str,
+    ) -> Result<(), String> {
         let stub = container_stub(env, session_id)?;
         let body = serde_json::json!({"key":key, "path":path}).to_string();
-        let request = build_request(session_id, Method::Post, "/__sandbox/attachment", Some(body))?;
+        let request = build_request(
+            session_id,
+            Method::Post,
+            "/__sandbox/attachment",
+            Some(body),
+        )?;
         let response = stub_fetch(&stub, request).await?;
         match response.status_code() {
             200 => Ok(()),
@@ -497,7 +532,10 @@ mod wasm {
         }
     }
 
-    pub async fn read_bytes(env: &Env, req: &nacho_contracts::workspace::ReadFileReq) -> Result<Value, String> {
+    pub async fn read_bytes(
+        env: &Env,
+        req: &nacho_contracts::workspace::ReadFileReq,
+    ) -> Result<Value, String> {
         if status(env, &req.session_id).await.state != ComputeState::Awake {
             return Err("Workspace is not awake; generate the file again before attaching".into());
         }
@@ -558,8 +596,7 @@ mod wasm {
             helper: helper_body(bootstrap.access),
         };
         let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-        let http_req =
-            build_request(&req.session_id, Method::Post, "/exec/stream", Some(payload))?;
+        let http_req = build_request(&req.session_id, Method::Post, "/exec/stream", Some(payload))?;
         let work = async {
             let mut resp = stub
                 .fetch_with_request(http_req)
@@ -587,6 +624,7 @@ mod wasm {
         event_session_id: &str,
     ) -> Result<ExecResult, String> {
         let git = ctx.git.as_ref();
+        let _command = ctx.gates.execution(&req.session_id).await;
         let probe = select_probe(env, req, git).await?;
         let attach_ctx = crate::workspace_broker::ContainerAttachCtx {
             ctx: git.map(|g| g.ctx),
@@ -594,7 +632,7 @@ mod wasm {
             logical_id: event_session_id,
             boot_id: probe.boot_id.as_deref(),
         };
-        let gate = ctx.gates.lock(&req.session_id).await;
+        let _gate = ctx.gates.lock(&req.session_id).await;
         let epoch = crate::workspace_broker::attach_container(
             ctx.broker,
             env,
@@ -602,7 +640,7 @@ mod wasm {
             &attach_ctx,
         )
         .await?;
-        drop(gate);
+        drop(_gate);
         let handoff = begin_access(git, &req.session_id, probe.boot_id.as_deref()).await?;
         let access = handoff.as_ref().map(|(_, res)| res);
         let target = StreamTarget {
@@ -616,22 +654,14 @@ mod wasm {
         match (work, finish) {
             (Ok(mut result), Ok(finished)) => {
                 let _gate = ctx.gates.lock(&req.session_id).await;
-                if let Err(e) = crate::workspace_broker::commit_container(
+                crate::workspace_broker::commit_container(
                     ctx.broker,
                     env,
                     &req.session_id,
                     epoch,
                     &mut result,
                 )
-                .await
-                {
-                    if !result.workspace_committed
-                        || crate::workspace_broker::is_fencing_error(&e)
-                    {
-                        return Err(e);
-                    }
-                    worker::console_warn!("workspace catch-up pending: {}", e);
-                }
+                .await?;
                 result.pending = finished.pending;
                 Ok(result)
             }

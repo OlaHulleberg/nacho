@@ -4,11 +4,7 @@ use std::sync::Mutex;
 
 use nacho_contracts::exec::{ExecRequest, ExecResult};
 use nacho_contracts::services;
-use nacho_contracts::storage::{
-    KvDeleteReq, KvEntry, KvEntryHash, KvEntrySize, KvGetReq, KvGetRes, KvListHashesReq,
-    KvListHashesRes, KvListKeysReq, KvListKeysRes, KvListPageReq, KvListPageRes, KvListReq,
-    KvListRes, KvListSizesReq, KvListSizesRes, KvPutReq,
-};
+use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use serde_json::{Value, json};
 
 use crate::api::dispatch;
@@ -20,7 +16,6 @@ struct FakeHost {
     exec: Mutex<Option<ExecResult>>,
     workspace: Mutex<BTreeMap<String, String>>,
     last_exec_req: Mutex<Option<ExecRequest>>,
-    full_lists: Mutex<usize>,
 }
 
 impl FakeHost {
@@ -28,12 +23,7 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.get(input),
             (services::STORAGE, "kv_put") => self.put(input),
-            (services::STORAGE, "kv_delete") => self.delete(input),
-            (services::STORAGE, "kv_list") => self.list(input),
-            (services::STORAGE, "kv_list_keys") => self.list_keys(input),
-            (services::STORAGE, "kv_list_page") => self.list_page(input),
-            (services::STORAGE, "kv_list_sizes") => self.list_sizes(input),
-            (services::STORAGE, "kv_list_hashes") => self.list_hashes(input),
+            (services::EXEC, "workspace") => self.workspace_request(decode(input)?),
             (services::EXEC, "exec") => self.exec(input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
@@ -60,127 +50,44 @@ impl FakeHost {
         Ok(Value::Null)
     }
 
-    fn delete(&self, input: Value) -> Result<Value, HostError> {
-        let request: KvDeleteReq = decode(input)?;
-        self.store
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&(request.namespace, request.key));
-        Ok(Value::Null)
-    }
-
-    fn list(&self, input: Value) -> Result<Value, HostError> {
-        let request: KvListReq = decode(input)?;
-        *self
-            .full_lists
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) += 1;
-        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        let entries = store
-            .iter()
-            .filter(|((namespace, key), _)| {
-                namespace == &request.namespace && key.starts_with(request.prefix.as_str())
-            })
-            .map(|((_, key), value)| KvEntry {
-                key: key.clone(),
-                value: value.clone(),
-            })
-            .collect();
-        drop(store);
-        encode(&KvListRes { entries })
-    }
-
-    fn matching(&self, namespace: &str, prefix: &str, after: Option<&str>) -> Vec<(String, Value)> {
-        let store = self.store.lock().unwrap_or_else(|error| error.into_inner());
-        store
-            .iter()
-            .filter(|((ns, key), _)| {
-                ns == namespace
-                    && key.starts_with(prefix)
-                    && after.is_none_or(|cursor| key.as_str() > cursor)
-            })
-            .map(|((_, key), value)| (key.clone(), value.clone()))
-            .collect()
-    }
-
-    fn list_keys(&self, input: Value) -> Result<Value, HostError> {
-        let request: KvListKeysReq = decode(input)?;
-        let limit = request.limit.unwrap_or(1024).clamp(1, 10_000);
-        let mut keys: Vec<String> = self
-            .matching(&request.namespace, &request.prefix, request.after.as_deref())
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
-        let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
-        keys.truncate(limit);
-        encode(&KvListKeysRes { keys, next })
-    }
-
-    fn list_sizes(&self, input: Value) -> Result<Value, HostError> {
-        let request: KvListSizesReq = decode(input)?;
-        let limit = request.limit.unwrap_or(1024).clamp(1, 10_000);
-        let mut rows: Vec<(String, Value)> = self.matching(
-            &request.namespace,
-            &request.prefix,
-            request.after.as_deref(),
-        );
-        let next = (rows.len() > limit).then(|| rows[limit - 1].0.clone());
-        rows.truncate(limit);
-        let entries = rows
-            .into_iter()
-            .filter_map(|(key, value)| {
-                value.as_str().map(|content| KvEntrySize {
-                    key,
-                    size_bytes: content.len(),
-                })
-            })
-            .collect();
-        encode(&KvListSizesRes { entries, next })
-    }
-
-    fn list_hashes(&self, input: Value) -> Result<Value, HostError> {
-        let request: KvListHashesReq = decode(input)?;
-        let limit = request.limit.unwrap_or(64).clamp(1, 512);
-        let mut rows = self.matching(
-            &request.namespace,
-            &request.prefix,
-            request.after.as_deref(),
-        );
-        let next = (rows.len() > limit).then(|| rows[limit - 1].0.clone());
-        rows.truncate(limit);
-        let entries = rows
-            .into_iter()
-            .map(|(key, value)| {
-                let content = value.as_str().unwrap_or_default().to_owned();
-                KvEntryHash {
-                    key,
-                    sha256: format!("len-{}", content.len()),
-                    size_bytes: content.len(),
+    fn workspace_request(
+        &self,
+        req: nacho_contracts::exec::ExecWorkspaceReq,
+    ) -> Result<Value, HostError> {
+        let mut files = self.workspace.lock().unwrap_or_else(|e| e.into_inner());
+        let mut response = nacho_contracts::exec::ExecWorkspaceRes::default();
+        match req.op.as_str() {
+            "snapshot" => response.files = files.clone(),
+            "read_file" => response.content = req.path.and_then(|key| files.get(&key).cloned()),
+            "commit" => {
+                for key in req.files.keys().chain(&req.deleted_files) {
+                    if nacho_contracts::workspace::normalize_workspace_path(key).is_none() {
+                        return Err(HostError::new("invalid_path", key));
+                    }
+                    let desired = req.files.get(key);
+                    if req.expected_hashes.contains_key(key)
+                        && files.contains_key(key)
+                        && files.get(key) != desired
+                    {
+                        continue;
+                    }
+                    if let Some(text) = desired {
+                        files.insert(key.clone(), text.clone());
+                        response.modified.push(key.clone());
+                    } else {
+                        files.remove(key);
+                        response.deleted.push(key.clone());
+                    }
                 }
-            })
-            .collect();
-        encode(&KvListHashesRes { entries, next })
-    }
-
-    fn list_page(&self, input: Value) -> Result<Value, HostError> {
-        let request: KvListPageReq = decode(input)?;
-        let limit = request.limit.unwrap_or(32).clamp(1, 512);
-        let mut entries: Vec<KvEntry> = self
-            .matching(&request.namespace, &request.prefix, request.after.as_deref())
-            .into_iter()
-            .map(|(key, value)| KvEntry { key, value })
-            .collect();
-        let next = (entries.len() > limit).then(|| entries[limit - 1].key.clone());
-        entries.truncate(limit);
-        encode(&KvListPageRes { entries, next })
+            }
+            _ => return Err(HostError::new("unknown_method", &req.op)),
+        }
+        encode(&response)
     }
 
     fn exec(&self, input: Value) -> Result<Value, HostError> {
         let request: ExecRequest = decode(input)?;
-        *self
-            .workspace
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = request.workspace_files.clone();
+        assert!(request.workspace_files.is_empty());
         *self
             .last_exec_req
             .lock()
@@ -280,7 +187,7 @@ fn committed_result_reports_paths_without_replaying_changes() -> Result<(), Host
 }
 
 #[test]
-fn fallback_commit_only_accepts_matching_or_idempotent_changes() -> Result<(), HostError> {
+fn workspace_commit_forwards_guarded_changes() -> Result<(), HostError> {
     let host = FakeHost::default();
     let initial = json!({"session_id":"s","files":{"a":"edit","b":"edit","c":"same"}});
     call(&host, services::WORKSPACE, "commit", initial)?;

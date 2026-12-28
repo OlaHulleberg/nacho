@@ -258,8 +258,8 @@ pub async fn wait_for_vm_ready<H: Host>(
     let sandbox_id = &expected.id;
     let started_ms = now_epoch_ms();
     let poll_ms = policy.ready_poll_interval_ms.max(1);
-    let max_attempts = (policy.ready_timeout_ms / poll_ms).clamp(2, 600);
-    for attempt in 0..=max_attempts {
+    let mut attempt = 0;
+    loop {
         let Some(rec) = get_verified(host, cfg, &expected.labels, sandbox_id).await? else {
             return Err(HostError::new(
                 "boat_vm_not_found",
@@ -273,7 +273,7 @@ pub async fn wait_for_vm_ready<H: Host>(
             return Err(non_ready_error(sandbox_id, &rec.state));
         }
         let elapsed = now_epoch_ms().saturating_sub(started_ms);
-        if attempt == max_attempts || elapsed >= policy.ready_timeout_ms {
+        if elapsed >= policy.ready_timeout_ms {
             return Err(ready_timeout_error(
                 sandbox_id,
                 policy.ready_timeout_ms,
@@ -282,34 +282,62 @@ pub async fn wait_for_vm_ready<H: Host>(
         }
         let remaining = policy.ready_timeout_ms.saturating_sub(elapsed);
         sleep_ms(poll_backoff_ms(poll_ms, attempt).min(remaining)).await;
+        attempt += 1;
     }
-    Err(HostError::new(
-        "boat_vm_ready_timeout",
-        format!("Boat VM {sandbox_id} readiness polling exhausted"),
-    ))
 }
 
+pub const ARCHIVING_ESCAPE_MS: u64 = 15_000;
 pub async fn wait_for_vm_stopped<H: Host>(
     host: &H,
     cfg: &Connection,
     expected: &SandboxRecord,
     policy: &LeasePolicy,
 ) -> Result<SandboxRecord, HostError> {
+    wait_stopped(
+        host,
+        cfg,
+        expected,
+        policy,
+        policy.ready_timeout_ms.min(ARCHIVING_ESCAPE_MS),
+    )
+    .await
+}
+
+pub async fn wait_for_planned_stop<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    expected: &SandboxRecord,
+    policy: &LeasePolicy,
+) -> Result<SandboxRecord, HostError> {
+    wait_stopped(host, cfg, expected, policy, policy.ready_timeout_ms)
+        .await
+        .map_err(|e| {
+            if e.code == "boat_vm_stopping_timeout" {
+                HostError::new("boat_planned_stop_timeout", e.message)
+            } else {
+                e
+            }
+        })
+}
+
+async fn wait_stopped<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    expected: &SandboxRecord,
+    policy: &LeasePolicy,
+    timeout_ms: u64,
+) -> Result<SandboxRecord, HostError> {
     let sandbox_id = &expected.id;
     let started_ms = now_epoch_ms();
     let poll_ms = policy.ready_poll_interval_ms.max(1);
-    let max_attempts = (policy.ready_timeout_ms / poll_ms).clamp(2, 600);
+    let mut attempt = 0;
     let mut last_state = expected.state.clone();
-    for attempt in 0..=max_attempts {
+    loop {
         let elapsed = now_epoch_ms().saturating_sub(started_ms);
-        if attempt == max_attempts || elapsed >= policy.ready_timeout_ms {
-            return Err(stopping_timeout_error(
-                sandbox_id,
-                policy.ready_timeout_ms,
-                &last_state,
-            ));
+        if elapsed >= timeout_ms {
+            return Err(stopping_timeout_error(sandbox_id, timeout_ms, &last_state));
         }
-        let remaining = policy.ready_timeout_ms.saturating_sub(elapsed);
+        let remaining = timeout_ms.saturating_sub(elapsed);
         sleep_ms(poll_backoff_ms(poll_ms, attempt).min(remaining)).await;
         let Some(rec) = get_verified(host, cfg, &expected.labels, sandbox_id).await? else {
             return Err(HostError::new(
@@ -327,24 +355,22 @@ pub async fn wait_for_vm_stopped<H: Host>(
             return Err(non_ready_error(sandbox_id, &rec.state));
         }
         last_state = rec.state;
+        attempt += 1;
     }
-    Err(stopping_timeout_error(
-        sandbox_id,
-        policy.ready_timeout_ms,
-        &last_state,
-    ))
 }
 
 fn ready_timeout_error(sandbox_id: &str, timeout_ms: u64, state: &str) -> HostError {
     HostError::new(
         "boat_vm_ready_timeout",
-        format!("Boat VM {sandbox_id} did not become ready within {timeout_ms}ms (last state: `{state}`)"),
+        format!(
+            "Boat VM {sandbox_id} did not become ready within {timeout_ms}ms (last state: `{state}`)"
+        ),
     )
 }
 
 fn stopping_timeout_error(sandbox_id: &str, timeout_ms: u64, state: &str) -> HostError {
     HostError::new(
-        "boat_vm_ready_timeout",
+        "boat_vm_stopping_timeout",
         format!(
             "Boat VM {sandbox_id} did not finish stopping within {timeout_ms}ms (last state: `{state}`)"
         ),
@@ -427,6 +453,15 @@ where
     B: Future + Unpin,
 {
     SelectFirst { left, right }
+}
+
+pub(crate) async fn bounded<T>(ms: u64, work: impl Future<Output = T>) -> Option<T> {
+    let work = std::pin::pin!(work);
+    let timeout = std::pin::pin!(sleep_ms(ms));
+    match select_first(work, timeout).await {
+        SelectEither::Left(result) => Some(result),
+        SelectEither::Right(()) => None,
+    }
 }
 
 pub async fn join_both<A, B>(left: A, right: B) -> (A::Output, B::Output)

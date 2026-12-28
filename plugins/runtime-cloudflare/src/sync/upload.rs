@@ -6,7 +6,7 @@ use super::{
 use crate::api::{auth_headers, http_status_error};
 use crate::host::{call_json, encode, join2};
 use crate::workspace::{
-    Ack, Batch, Commit, Files, Receipt, Stamp, normalize_github_origin, stamps, valid_path,
+    Ack, Batch, Commit, Files, Receipt, Stamp, normalize_github_origin, valid_path,
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo};
@@ -118,10 +118,7 @@ async fn head<H: Host>(
     })
 }
 
-async fn bound_project<H: Host>(
-    host: &H,
-    session: &str,
-) -> Result<Option<ProjectInfo>, HostError> {
+async fn bound_project<H: Host>(host: &H, session: &str) -> Result<Option<ProjectInfo>, HostError> {
     let request = GetSessionProjectReq {
         session_id: session.to_owned(),
     };
@@ -202,7 +199,11 @@ impl<'a, H: Host> Uploader<'a, H> {
             snapshot(self.host, &self.project.root_path, self.session),
         )
         .await;
-        let (files, skipped) = match snap_res {
+        let Snapshot {
+            files,
+            skipped,
+            metadata,
+        } = match snap_res {
             Ok(snap) => snap,
             Err(err) if missing_local_workspace(&err) => return Ok(()),
             Err(err) => return Err(err),
@@ -210,7 +211,7 @@ impl<'a, H: Host> Uploader<'a, H> {
         let mut head = head_res?;
         self.upload_base(&mut head, local.as_ref())?;
         let mut metadata = snapshot_stamps(
-            &files,
+            metadata,
             skipped,
             head.receipt
                 .as_ref()
@@ -225,7 +226,10 @@ impl<'a, H: Host> Uploader<'a, H> {
         };
         if let Some(remote) = &head.receipt {
             if remote.project != self.project.id {
-                return Err(failure("Workspace project changed"));
+                return Err(HostError::new(
+                    "workspace_conflict",
+                    "Workspace project changed",
+                ));
             }
             if !head.owner {
                 rebase(&mut metadata, local.as_ref(), remote);
@@ -252,7 +256,10 @@ impl<'a, H: Host> Uploader<'a, H> {
         if head.owner {
             let mut base = local.cloned().unwrap_or_default();
             if !base.project.is_empty() && base.project != self.project.id {
-                return Err(failure("Workspace project changed"));
+                return Err(HostError::new(
+                    "workspace_conflict",
+                    "Workspace project changed",
+                ));
             }
             base.project = self.project.id.clone();
             base.revision = head
@@ -287,13 +294,8 @@ impl<'a, H: Host> Uploader<'a, H> {
             hydration,
             origin,
         } = upload;
-        let deleted_files = verified_deletions(
-            self.host,
-            &self.project.root_path,
-            &old,
-            &metadata,
-        )
-        .await?;
+        let deleted_files =
+            verified_deletions(self.host, &self.project.root_path, &old, &metadata).await?;
         let pending = head.pending;
         let manifest = Receipt {
             parent: old.revision.clone(),
@@ -378,9 +380,7 @@ pub(crate) async fn sync_project_workspace<H: Host>(
             session,
             project: &project,
         };
-        if uploader.sync(local).await.is_err() {
-            return Ok(());
-        }
+        uploader.sync(local).await?;
     }
     store::put(host, NAMESPACE, &initialized, &true).await
 }
@@ -425,7 +425,8 @@ async fn publish_remote_only<H: Host>(
         return Ok(());
     }
     if local != remote {
-        return Err(failure(
+        return Err(HostError::new(
+            "workspace_conflict",
             "Workspace revision changed on another device. Reconcile changes before uploading.",
         ));
     }
@@ -473,11 +474,10 @@ async fn verified_deletions<H: Host>(
 }
 
 fn snapshot_stamps(
-    files: &Files,
+    mut metadata: BTreeMap<String, Stamp>,
     skipped: BTreeSet<String>,
     remote: Option<&Receipt>,
 ) -> BTreeMap<String, Stamp> {
-    let mut metadata = stamps(files);
     if let Some(old) = remote {
         for path in skipped {
             if let Some(stamp) = old.files.get(&path) {
@@ -498,13 +498,19 @@ fn missing<'a>(
         .filter(|ack| ack.revision == next.revision)
         .map(|ack| ack.staged)
         .unwrap_or_default();
-    files
-        .into_iter()
-        .filter(move |(p, _)| old.get(p) != next.files.get(p) && staged.get(p) != next.files.get(p))
+    files.into_iter().filter(move |(p, _)| {
+        old.get(p) != next.files.get(p)
+            && staged.get(p).map(|s| &s.sha256) != next.files.get(p).map(|s| &s.sha256)
+    })
 }
 
-fn batch_call(config: &CloudflareConfig, url: &str, batch: &Batch) -> Result<ParallelCall, HostError> {
-    let body = serde_json::to_string(batch).map_err(|e| HostError::new("serialize", e.to_string()))?;
+fn batch_call(
+    config: &CloudflareConfig,
+    url: &str,
+    batch: &Batch,
+) -> Result<ParallelCall, HostError> {
+    let body =
+        serde_json::to_string(batch).map_err(|e| HostError::new("serialize", e.to_string()))?;
     let mut headers = auth_headers(config);
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     let req = HttpRequest {
@@ -521,10 +527,14 @@ fn batch_call(config: &CloudflareConfig, url: &str, batch: &Batch) -> Result<Par
     })
 }
 
-fn verify_batch_response(url: &str, batch: &Batch, slot: Result<Value, String>) -> Result<(), HostError> {
+fn verify_batch_response(
+    url: &str,
+    batch: &Batch,
+    slot: Result<Value, String>,
+) -> Result<(), HostError> {
     let value = slot.map_err(|msg| HostError::new("cloudflare_http", msg))?;
-    let response: HttpResponse =
-        serde_json::from_value(value).map_err(|e| HostError::new("cloudflare_decode", e.to_string()))?;
+    let response: HttpResponse = serde_json::from_value(value)
+        .map_err(|e| HostError::new("cloudflare_decode", e.to_string()))?;
     if !(200..300).contains(&response.status) {
         return Err(http_status_error(url, response.status, &response.body));
     }
@@ -588,7 +598,8 @@ async fn publish<H: Host>(
     let receipt: Receipt = serde_json::from_value(response["committed"].clone())
         .map_err(|e| failure(e.to_string()))?;
     if receipt != commit.manifest {
-        return Err(failure(
+        return Err(HostError::new(
+            "workspace_conflict",
             "Worker did not commit the requested workspace revision",
         ));
     }
@@ -665,11 +676,13 @@ fn uploadable_text(
     Ok(Some(text))
 }
 
-async fn snapshot<H: Host>(
-    host: &H,
-    root: &str,
-    session: &str,
-) -> Result<(Files, BTreeSet<String>), HostError> {
+struct Snapshot {
+    files: Files,
+    skipped: BTreeSet<String>,
+    metadata: BTreeMap<String, Stamp>,
+}
+
+async fn snapshot<H: Host>(host: &H, root: &str, session: &str) -> Result<Snapshot, HostError> {
     let command = r#"if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 git ls-files -z --cached --others --exclude-standard && printf '\0' && git ls-files -z --deleted
 else
@@ -695,6 +708,7 @@ fi"#;
         return Err(failure("Workspace inventory contains invalid paths"));
     }
     let mut files = Files::new();
+    let mut metadata = BTreeMap::new();
     let mut bytes = 0;
     for chunk in paths.chunks(READ_CONCURRENCY) {
         let reads = chunk
@@ -702,7 +716,8 @@ fi"#;
             .map(|path| read_local_file(host, root, path))
             .collect();
         for (path, result) in chunk.iter().zip(join_all(reads).await) {
-            let Some(text) = uploadable_text(result, path, session)? else {
+            let mode = result.as_ref().ok().and_then(|r| r.mode);
+            let Some(text) = uploadable_text(result.map(|r| r.file.content), path, session)? else {
                 skipped.insert((*path).to_owned());
                 continue;
             };
@@ -710,8 +725,13 @@ fi"#;
             if files.len() >= MAX_TOTAL_FILES || bytes > MAX_TOTAL_BYTES {
                 return Err(failure(format!("Workspace upload limit reached at {path}")));
             }
+            metadata.insert((*path).to_owned(), Stamp::with_mode(&text, mode));
             files.insert((*path).to_owned(), text);
         }
     }
-    Ok((files, skipped))
+    Ok(Snapshot {
+        files,
+        skipped,
+        metadata,
+    })
 }

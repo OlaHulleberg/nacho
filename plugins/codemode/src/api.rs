@@ -11,15 +11,14 @@ use nacho_contracts::workspace::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
-use crate::vfs;
 
 const ISOLATE_TIMEOUT_MS: u64 = 15_000;
 const AUTO_TIMEOUT_MS: u64 = 180_000;
 const CONTAINER_TIMEOUT_MS: u64 = 300_000;
-const MAX_TIMEOUT_MS: u64 = 600_000;
+use nacho_contracts::exec::MAX_COMMAND_TIMEOUT_MS as MAX_TIMEOUT_MS;
 const HYDRATION_NAMESPACE: &str = "repo_hydration";
 const WORKSPACE_BINDING_NAMESPACE: &str = "orchestration_workspace";
 
@@ -28,8 +27,7 @@ pub(crate) async fn resolve_workspace_session_id<H: Host>(host: &H, session_id: 
         namespace: WORKSPACE_BINDING_NAMESPACE.to_owned(),
         key: session_id.to_owned(),
     };
-    let Ok(res) = call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &req).await
-    else {
+    let Ok(res) = call_json::<_, _, KvGetRes>(host, services::STORAGE, "kv_get", &req).await else {
         return session_id.to_owned();
     };
     res.value
@@ -114,7 +112,9 @@ async fn load_hydration<H: Host>(host: &H, session_id: &str) -> Option<RepoHydra
         namespace: HYDRATION_NAMESPACE.to_owned(),
         key: session_id.to_owned(),
     };
-    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await.ok()?;
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req)
+        .await
+        .ok()?;
     let value = res.value?;
     serde_json::from_value(value).ok()
 }
@@ -140,28 +140,11 @@ fn effective_timeout_ms(
     requested.unwrap_or(default_ms).clamp(1_000, MAX_TIMEOUT_MS)
 }
 
-fn exec_workspace_unavailable(error: &HostError) -> bool {
-    let lower = error.message.to_ascii_lowercase();
-    error.code == "unknown"
-        || (matches!(
-            error.code.as_str(),
-            "unknown_method" | "unknown_service" | "service_not_found" | "unknown" | "kernel"
-        ) && (lower.contains("unknown method")
-            || lower.contains("unknown_method")
-            || lower.contains("unknown_service")
-            || lower.contains("service_not_found")
-            || lower.contains("unknown exec method")))
-}
-
 async fn exec_workspace<H: Host>(
     host: &H,
     request: &ExecWorkspaceReq,
-) -> Result<Option<ExecWorkspaceRes>, HostError> {
-    match call_json::<_, _, ExecWorkspaceRes>(host, services::EXEC, "workspace", request).await {
-        Ok(response) => Ok(Some(response)),
-        Err(error) if exec_workspace_unavailable(&error) => Ok(None),
-        Err(error) => Err(error),
-    }
+) -> Result<ExecWorkspaceRes, HostError> {
+    call_json(host, services::EXEC, "workspace", request).await
 }
 
 async fn read_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
@@ -173,13 +156,10 @@ async fn read_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> 
         path: Some(request.path.clone()),
         ..ExecWorkspaceReq::default()
     };
-    if let Some(response) = exec_workspace(host, &exec).await? {
-        return encode(&ReadFileRes {
-            content: response.content,
-        });
-    }
-    let content = vfs::read(host, &session, &request.path).await?;
-    encode(&ReadFileRes { content })
+    let response = exec_workspace(host, &exec).await?;
+    encode(&ReadFileRes {
+        content: response.content,
+    })
 }
 
 async fn read_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
@@ -191,13 +171,10 @@ async fn read_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
         paths: request.paths.clone(),
         ..ExecWorkspaceReq::default()
     };
-    if let Some(response) = exec_workspace(host, &exec).await? {
-        return encode(&ReadFilesRes {
-            files: response.files,
-        });
-    }
-    let files = vfs::read_many(host, &session, &request.paths).await?;
-    encode(&ReadFilesRes { files })
+    let response = exec_workspace(host, &exec).await?;
+    encode(&ReadFilesRes {
+        files: response.files,
+    })
 }
 
 async fn write_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
@@ -210,10 +187,7 @@ async fn write_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
         content: Some(request.content.clone()),
         ..ExecWorkspaceReq::default()
     };
-    if exec_workspace(host, &exec).await?.is_some() {
-        return Ok(Value::Null);
-    }
-    vfs::write(host, &session, &request.path, &request.content).await?;
+    exec_workspace(host, &exec).await?;
     Ok(Value::Null)
 }
 
@@ -226,10 +200,7 @@ async fn delete_file<H: Host>(host: &H, input: Value) -> Result<Value, HostError
         path: Some(request.path.clone()),
         ..ExecWorkspaceReq::default()
     };
-    if exec_workspace(host, &exec).await?.is_some() {
-        return Ok(Value::Null);
-    }
-    vfs::remove(host, &session, &request.path).await?;
+    exec_workspace(host, &exec).await?;
     Ok(Value::Null)
 }
 
@@ -242,13 +213,10 @@ async fn list_files<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
         prefix: request.prefix.clone(),
         ..ExecWorkspaceReq::default()
     };
-    if let Some(response) = exec_workspace(host, &exec).await? {
-        return encode(&ListFilesRes {
-            files: response.listed,
-        });
-    }
-    let files = vfs::list(host, &session, &request.prefix).await?;
-    encode(&ListFilesRes { files })
+    let response = exec_workspace(host, &exec).await?;
+    encode(&ListFilesRes {
+        files: response.listed,
+    })
 }
 
 async fn fingerprints<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
@@ -259,13 +227,10 @@ async fn fingerprints<H: Host>(host: &H, input: Value) -> Result<Value, HostErro
         op: "fingerprints".to_owned(),
         ..ExecWorkspaceReq::default()
     };
-    if let Some(response) = exec_workspace(host, &exec).await? {
-        return encode(&FileFingerprintsRes {
-            files: response.fingerprints,
-        });
-    }
-    let files = vfs::fingerprints(host, &session).await?;
-    encode(&FileFingerprintsRes { files })
+    let response = exec_workspace(host, &exec).await?;
+    encode(&FileFingerprintsRes {
+        files: response.fingerprints,
+    })
 }
 
 async fn snapshot<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
@@ -276,13 +241,10 @@ async fn snapshot<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
         op: "snapshot".to_owned(),
         ..ExecWorkspaceReq::default()
     };
-    if let Some(response) = exec_workspace(host, &exec).await? {
-        return encode(&SnapshotRes {
-            files: response.files,
-        });
-    }
-    let files = vfs::snapshot(host, &session).await?;
-    encode(&SnapshotRes { files })
+    let response = exec_workspace(host, &exec).await?;
+    encode(&SnapshotRes {
+        files: response.files,
+    })
 }
 
 async fn file_sizes<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
@@ -293,13 +255,10 @@ async fn file_sizes<H: Host>(host: &H, input: Value) -> Result<Value, HostError>
         op: "file_sizes".to_owned(),
         ..ExecWorkspaceReq::default()
     };
-    if let Some(response) = exec_workspace(host, &exec).await? {
-        return encode(&FileSizesRes {
-            files: response.file_sizes,
-        });
-    }
-    let files = vfs::file_sizes(host, &session).await?;
-    encode(&FileSizesRes { files })
+    let response = exec_workspace(host, &exec).await?;
+    encode(&FileSizesRes {
+        files: response.file_sizes,
+    })
 }
 
 fn tool_def() -> Result<Value, HostError> {
@@ -327,11 +286,7 @@ fn tool_def() -> Result<Value, HostError> {
     })
 }
 
-async fn run<H: Host>(
-    host: &H,
-    input: Value,
-    defer_workspace: bool,
-) -> Result<Value, HostError> {
+async fn run<H: Host>(host: &H, input: Value, defer_workspace: bool) -> Result<Value, HostError> {
     let bindings = input.get("bindings").cloned().unwrap_or(Value::Null);
     let request: CodeModeRunReq = decode(input)?;
     let logical_session_id = request
@@ -339,13 +294,10 @@ async fn run<H: Host>(
         .clone()
         .unwrap_or_else(|| request.session_id.clone());
     let session = resolve_workspace_session_id(host, &request.session_id).await;
-    let workspace_files = if defer_workspace {
-        BTreeMap::new()
-    } else {
-        vfs::snapshot(host, &session).await?
-    };
+    let workspace_files = BTreeMap::new();
     let hydration = load_hydration(host, &session).await;
-    let timeout_ms = effective_timeout_ms(request.backend, request.compute_tier, request.timeout_ms);
+    let timeout_ms =
+        effective_timeout_ms(request.backend, request.compute_tier, request.timeout_ms);
     let exec_request = ExecRequest {
         session_id: session.clone(),
         code: request.code,
@@ -381,48 +333,11 @@ async fn commit(host: &impl Host, mut input: Value) -> Result<Value, HostError> 
     encode(&commit_workspace(host, req).await?)
 }
 
-fn sha256_hex(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    use std::fmt::Write as _;
-
-    let mut hash = String::with_capacity(64);
-    for byte in Sha256::digest(text) {
-        let _ = write!(hash, "{byte:02x}");
-    }
-    hash
-}
-
 async fn commit_workspace(
     host: &impl Host,
-    mut req: ExecWorkspaceReq,
+    req: ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, HostError> {
-    if let Some(response) = exec_workspace(host, &req).await? {
-        return Ok(response);
-    }
-    let mut response = ExecWorkspaceRes::default();
-    let mut deletes: BTreeSet<_> = req.deleted_files.into_iter().collect();
-    for (path, expected) in req.expected_hashes {
-        let desired = req.files.get(&path);
-        if desired.is_none() && !deletes.contains(&path) {
-            continue;
-        }
-        let current = vfs::read(host, &req.session_id, &path).await?;
-        if current.as_ref() == desired {
-            if desired.is_some() {
-                response.modified.push(path.clone());
-            } else {
-                response.deleted.push(path.clone());
-            }
-        } else if current.as_deref().map(sha256_hex) == expected {
-            continue;
-        }
-        req.files.remove(&path);
-        deletes.remove(&path);
-    }
-    let report = vfs::commit(host, &req.session_id, req.files, deletes).await?;
-    response.modified.extend(report.modified);
-    response.deleted.extend(report.deleted);
-    Ok(response)
+    exec_workspace(host, &req).await
 }
 
 async fn commit_result(

@@ -34,8 +34,7 @@ async fn stage(
     let mut ack = json!({"revision":batch["revision"],"staged":{}});
     for (name, text) in batch["files"].as_object().into_iter().flatten() {
         let text = text.as_str().unwrap_or_default();
-        let stamp =
-            json!({"sha256":hex_lower(Sha256::digest(text.as_bytes())),"size":text.len()});
+        let stamp = json!({"sha256":hex_lower(Sha256::digest(text.as_bytes())),"size":text.len()});
         remote.staged.insert(name.clone(), stamp.clone());
         ack["staged"][name] = stamp;
     }
@@ -63,7 +62,11 @@ async fn commit(State(server): State<Server>, Json(body): Json<Value>) -> Json<V
     assert_eq!(manifest["deleted_files"], json!(deleted));
     for (name, stamp) in manifest["files"].as_object().into_iter().flatten() {
         if old["files"][name] != *stamp {
-            assert_eq!(remote.staged.get(name), Some(stamp));
+            let mut content = stamp.clone();
+            if let Some(stamp) = content.as_object_mut() {
+                stamp.remove("mode");
+            }
+            assert_eq!(remote.staged.get(name), Some(&content));
         }
     }
     remote.staged.clear();
@@ -141,10 +144,7 @@ async fn turn(kernel: &Kernel) -> Result<Value, Box<dyn Error>> {
 }
 
 async fn reset_thread_sync(kernel: &Kernel, receipt_key: &str) -> Result<(), Box<dyn Error>> {
-    let marker = receipt_key.replace(
-        "workspace_receipt:",
-        "workspace_sync_initialized:",
-    );
+    let marker = receipt_key.replace("workspace_receipt:", "workspace_sync_initialized:");
     let _: Value = call_json(
         kernel,
         services::STORAGE,
@@ -198,7 +198,12 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
     for n in 0..301 {
         fs::write(temp.0.join(format!("file {n}")), "abc")?;
     }
-    turn(&kernel).await?;
+    #[cfg(unix)]
+    fs::set_permissions(
+        temp.0.join("file 0"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )?;
+    assert!(turn(&kernel).await.is_err());
     assert!(receipt(&kernel, &key).await?.is_null());
     assert!(
         server
@@ -210,6 +215,11 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
     turn(&kernel).await?;
     let old = receipt(&kernel, &key).await?;
     assert_eq!(old["files"].as_object().unwrap().len(), 301);
+    #[cfg(unix)]
+    {
+        assert_eq!(old["files"]["file 0"]["mode"], 0o100755);
+        assert_eq!(old["files"]["file 1"]["mode"], 0o100644);
+    }
     assert_eq!(
         old,
         server.lock().unwrap_or_else(|e| e.into_inner()).committed
@@ -229,7 +239,8 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
 }
 
 #[tokio::test]
-async fn journal_pull_backs_up_local_edit_before_applying_remote_changes() -> Result<(), Box<dyn Error>> {
+async fn journal_pull_backs_up_local_edit_before_applying_remote_changes()
+-> Result<(), Box<dyn Error>> {
     if rerun_without_git_env()? {
         return Ok(());
     }
@@ -239,10 +250,12 @@ async fn journal_pull_backs_up_local_edit_before_applying_remote_changes() -> Re
     configure(&kernel, server.clone(), &local.0).await?;
     fs::write(local.0.join("hello.txt"), "world")?;
     fs::write(local.0.join("gone"), "remove")?;
+    fs::write(local.0.join("untouched"), "v1")?;
     turn(&kernel).await?;
     fs::write(local.0.join("hello.txt"), "local")?;
-    server.lock().unwrap_or_else(|e| e.into_inner()).changes =
-        json!({"files":{"hello.txt":"remote"},"deleted_files":["gone"],"cursor":[2,1]});
+    fs::write(local.0.join("untouched"), "v2")?;
+    fs::write(local.0.join("recreated"), "local")?;
+    server.lock().unwrap_or_else(|e| e.into_inner()).changes = json!({"full":false,"files":{"hello.txt":"remote","untouched":"v1"},"deleted_files":["gone","gone","recreated"],"cursor":[2,1]});
     let _: Value = call_json(
         &kernel,
         RUNTIME,
@@ -257,6 +270,23 @@ async fn journal_pull_backs_up_local_edit_before_applying_remote_changes() -> Re
     assert_eq!(fs::read_to_string(backup.join("hello.txt"))?, "local");
     assert_eq!(fs::read_to_string(local.0.join("hello.txt"))?, "remote");
     assert!(!local.0.join("gone").exists());
+    assert_eq!(fs::read_to_string(local.0.join("untouched"))?, "v2");
+    assert_eq!(fs::read_to_string(local.0.join("recreated"))?, "local");
+    server.lock().unwrap_or_else(|e| e.into_inner()).changes =
+        json!({"full":false,"files":{"hello.txt":"updated"},"deleted_files":[],"cursor":[2,2]});
+    let _: Value = call_json(
+        &kernel,
+        RUNTIME,
+        "pull_changes",
+        &json!({"session_id":"ws"}),
+    )
+    .await?;
+    assert_eq!(fs::read_to_string(local.0.join("hello.txt"))?, "updated");
+    assert_eq!(
+        fs::read_dir(local.0.join(".nacho/conflicts/local"))?.count(),
+        1
+    );
+    assert_eq!(fs::read_to_string(backup.join("hello.txt"))?, "local");
     Ok(())
 }
 
@@ -282,7 +312,8 @@ async fn nacho_checkout_uploads_the_desktop_lockfile() -> Result<(), Box<dyn Err
     ] {
         let bytes = fs::read(root.join(path))?;
         let hash = hex_lower(Sha256::digest(&bytes));
-        assert_eq!(files[path], json!({"sha256":hash,"size":bytes.len()}));
+        assert_eq!(files[path]["sha256"], hash);
+        assert_eq!(files[path]["size"], bytes.len());
         println!("{path} committed {} bytes", bytes.len());
     }
     println!(

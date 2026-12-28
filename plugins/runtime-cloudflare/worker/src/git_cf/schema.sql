@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS git_invocation (
     root_session_id TEXT NOT NULL,
     workspace_session_id TEXT NOT NULL,
     binding_generation INTEGER NOT NULL,
+    credential_generation INTEGER,
+    policy_revision INTEGER,
     owner TEXT NOT NULL,
     repo TEXT NOT NULL,
     provider_id TEXT NOT NULL DEFAULT '',

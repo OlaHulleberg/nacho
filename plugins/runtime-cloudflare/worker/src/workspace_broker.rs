@@ -4,9 +4,16 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
 
 #[cfg(target_arch = "wasm32")]
+mod base;
+#[cfg(target_arch = "wasm32")]
 mod durable;
+#[cfg(target_arch = "wasm32")]
+mod overlay;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use overlay::*;
 mod files;
 mod gates;
+mod migration;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use durable::*;
 pub(crate) use gates::SessionGates;
@@ -38,14 +45,16 @@ pub(crate) fn is_fencing_error(err: &str) -> bool {
             | "boat owner mismatch"
             | "stale or invalid commit"
             | "journal fork"
-            | "stale adoption"
     ) || err.contains("stale_epoch")
 }
 
 const SCHEMA_SQL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS workspace_deleted (session_id TEXT, path TEXT, PRIMARY KEY(session_id,path))",
+    "CREATE TABLE IF NOT EXISTS workspace_base (session_id TEXT PRIMARY KEY, source TEXT, revision TEXT)",
+    "CREATE TABLE IF NOT EXISTS workspace_cache (key TEXT, part INTEGER, data TEXT, PRIMARY KEY(key,part))",
+    "CREATE TABLE IF NOT EXISTS workspace_git_state (session_id TEXT PRIMARY KEY, state TEXT)",
     "CREATE TABLE IF NOT EXISTS workspace_state (session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>=1), owner_kind TEXT NOT NULL, owner_instance_id TEXT, boot_id TEXT, head_seq INTEGER NOT NULL, mirror_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS workspace_commits (session_id TEXT NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, parent_seq INTEGER NOT NULL, commit_id TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, created_at_ms INTEGER NOT NULL, changes_json TEXT NOT NULL, PRIMARY KEY (session_id, epoch, seq))",
-    "CREATE TABLE IF NOT EXISTS workspace_adoptions (session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS workspace_entries (session_id TEXT, path TEXT, entry TEXT, PRIMARY KEY(session_id,path))",
     "CREATE TABLE IF NOT EXISTS workspace_blobs (session_id TEXT, hash TEXT, part INTEGER, bytes TEXT, PRIMARY KEY(session_id,hash,part))",
 ];
@@ -127,31 +136,70 @@ impl<D: Database> Broker<'_, D> {
         }
         Ok(())
     }
-    fn freeze(&self) -> Result<()> {
+    fn deleted(&self) -> Result<Vec<String>> {
         self.db.query(
-            "DELETE FROM workspace_entries WHERE session_id=?",
+            "SELECT path AS data FROM workspace_deleted WHERE session_id=?",
             &[self.id],
-        )?;
-        for row in self.db.query(
-            "SELECT json_array(key,value) AS data FROM kv WHERE namespace=?",
-            &[&format!("vfs:{}", self.id)],
-        )? {
-            let (path, value): (String, String) = parse(&row)?;
-            let text: String = parse(&value)?;
-            let key = hash(text.as_bytes());
-            self.put(&key, text.as_bytes())?;
-            let entry = ManifestEntry {
-                kind: EntryKind::File,
-                size: text.len() as u64,
-                hash: key,
-                mode: 0o644,
-                chunks: vec![],
-            };
-            self.entry(&path, &entry)?;
+        )
+    }
+    fn lookup(&self, path: &str) -> Result<Option<ManifestEntry>> {
+        self.db
+            .query(
+                "SELECT entry AS data FROM workspace_entries WHERE session_id=? AND path=?",
+                &[self.id, path],
+            )?
+            .first()
+            .map(|s| parse(s))
+            .transpose()
+    }
+    fn write(&self, path: &str, text: &str) -> Result<()> {
+        self.write_bytes(path, text.as_bytes(), None)
+    }
+    fn write_bytes(&self, path: &str, bytes: &[u8], base_mode: Option<u32>) -> Result<()> {
+        let mode = self
+            .lookup(path)?
+            .map_or(base_mode.unwrap_or(0o644), |e| e.mode);
+        self.write_mode(path, bytes, mode)
+    }
+    fn write_mode(&self, path: &str, bytes: &[u8], mode: u32) -> Result<()> {
+        let key = hash(bytes);
+        let mut chunks = Vec::new();
+        if bytes.len() > 2 * 1024 * 1024 {
+            for chunk in bytes.chunks(2 * 1024 * 1024) {
+                let part = hash(chunk);
+                self.put(&part, chunk)?;
+                chunks.push(part);
+            }
+        } else {
+            self.put(&key, bytes)?;
         }
+        self.entry(
+            path,
+            &ManifestEntry {
+                kind: EntryKind::File,
+                hash: key,
+                size: bytes.len() as u64,
+                mode,
+                chunks,
+            },
+        )
+    }
+    fn delete(&self, path: &str) -> Result<()> {
+        self.db.query(
+            "DELETE FROM workspace_entries WHERE session_id=? AND path=?",
+            &[self.id, path],
+        )?;
+        self.db.query(
+            "INSERT OR IGNORE INTO workspace_deleted VALUES(?,?)",
+            &[self.id, path],
+        )?;
         Ok(())
     }
     fn entry(&self, path: &str, e: &ManifestEntry) -> Result<()> {
+        self.db.query(
+            "DELETE FROM workspace_deleted WHERE session_id=? AND path=?",
+            &[self.id, path],
+        )?;
         self.db.query(
             "INSERT OR REPLACE INTO workspace_entries VALUES(?,?,?)",
             &[self.id, path, &encode(e)?],
@@ -176,30 +224,18 @@ impl<D: Database> Broker<'_, D> {
     }
     fn reserve(&self, o: Owner<'_>) -> Result<Option<Manifest>> {
         self.db.ensure_tables()?;
-        self.db.atomic(|| {
-            let seed = self.attach(o)?;
-            if seed.is_some() {
-                self.db.query(
-                    "UPDATE workspace_state SET owner_kind='attaching' WHERE session_id=?",
-                    &[self.id],
-                )?;
-            }
-            Ok(seed)
-        })
+        self.db.atomic(|| self.attach(o))
     }
-    fn activate(&self, o: Owner<'_>, migration: bool) -> Result<()> {
+    fn activate(&self, o: Owner<'_>) -> Result<()> {
         self.db.atomic(|| {
             let s = self.status()?;
             let info = o.info;
-            if s.owner_kind != "attaching"
+            if s.owner_kind != "isolate"
                 || s.epoch != info.epoch
                 || s.owner_instance_id.as_deref() != Some(o.instance)
                 || info.head_seq < s.mirror_seq
             {
                 return Err("owner fenced".into());
-            }
-            if migration {
-                return self.begin_adoption(o, info);
             }
             self.db.query(
                 "UPDATE workspace_state SET owner_kind=?,boot_id=?,head_seq=? WHERE session_id=?",
@@ -227,9 +263,6 @@ impl<D: Database> Broker<'_, D> {
         if s.head_seq != s.mirror_seq {
             return Err("owner journal catch-up required before replacement".into());
         }
-        if s.owner_kind == "isolate" {
-            self.freeze()?;
-        }
         let epoch = s
             .epoch
             .max(info.epoch)
@@ -240,7 +273,7 @@ impl<D: Database> Broker<'_, D> {
             sql,
             &[
                 &epoch.to_string(),
-                o.kind,
+                "isolate",
                 o.instance,
                 &info.boot_id,
                 &now,
@@ -289,13 +322,8 @@ impl<D: Database> Broker<'_, D> {
             .query(next, &[self.id, &epoch, &(mirror + 1).to_string()])?
             .first()
         {
-            let pending =
-                "SELECT session_id AS data FROM workspace_adoptions WHERE session_id=? AND epoch=?";
-            if mirror == 0 && !self.db.query(pending, &[self.id, &epoch])?.is_empty() {
-                self.reset_mirror()?;
-            }
             for change in parse::<Vec<WorkspaceChange>>(row)? {
-                self.mirror(change)?;
+                self.update_overlay(change)?;
             }
             mirror += 1;
         }
@@ -311,89 +339,45 @@ impl<D: Database> Broker<'_, D> {
         )?;
         Ok(())
     }
-    fn reset_mirror(&self) -> Result<()> {
-        self.db.query(
-            "DELETE FROM workspace_entries WHERE session_id=?",
-            &[self.id],
-        )?;
-        self.db.query(
-            "DELETE FROM kv WHERE namespace=?",
-            &[&format!("vfs:{}", self.id)],
-        )?;
-        self.db.query(
-            "DELETE FROM workspace_adoptions WHERE session_id=?",
-            &[self.id],
-        )?;
-        Ok(())
-    }
-    fn adopt(&self, owner: Owner<'_>) -> Result<()> {
-        let info = owner.info;
-        self.db.atomic(|| self.begin_adoption(owner, info))
-    }
-    fn begin_adoption(&self, owner: Owner<'_>, info: &WorkspaceInfo) -> Result<()> {
-        let state = self.status()?;
-        if info.epoch < state.epoch {
-            return Err("stale adoption".into());
-        }
-        let sql = "UPDATE workspace_state SET epoch=?,owner_kind=?,owner_instance_id=?,boot_id=?,head_seq=?,mirror_seq=0,snapshot_seq=0,updated_at_ms=? WHERE session_id=?";
-        self.db.query(
-            sql,
-            &[
-                &info.epoch.to_string(),
-                owner.kind,
-                owner.instance,
-                &info.boot_id,
-                &info.head_seq.to_string(),
-                &self.db.now().to_string(),
-                self.id,
-            ],
-        )?;
-        if info.head_seq == 0 {
-            self.reset_mirror()?;
-        } else {
-            self.db.query(
-                "INSERT OR REPLACE INTO workspace_adoptions VALUES(?,?)",
-                &[self.id, &info.epoch.to_string()],
-            )?;
-        }
-        Ok(())
-    }
-    fn mirror(&self, c: WorkspaceChange) -> Result<()> {
-        let ns = format!("vfs:{}", self.id);
-        let path = &c.path;
+    fn update_overlay(&self, c: WorkspaceChange) -> Result<()> {
         if let Some(e) = c.entry {
-            self.entry(path, &e)?;
-            if e.kind == EntryKind::File
-                && e.size <= 1_000_000
-                && let Ok(text) = String::from_utf8(self.blob(&e.hash)?)
-            {
-                self.db.query(
-                    "INSERT OR REPLACE INTO kv(namespace,key,value) VALUES(?,?,?)",
-                    &[&ns, path, &encode(&text)?],
-                )?;
-                return Ok(());
+            if e.kind != EntryKind::Dir {
+                if e.chunks.is_empty() {
+                    self.blob(&e.hash)?;
+                } else {
+                    for key in &e.chunks {
+                        self.blob(key)?;
+                    }
+                }
             }
+            self.entry(&c.path, &e)
         } else {
-            self.db.query(
-                "DELETE FROM workspace_entries WHERE session_id=? AND path=?",
-                &[self.id, path],
-            )?;
+            self.delete(&c.path)
         }
-        self.db
-            .query("DELETE FROM kv WHERE namespace=? AND key=?", &[&ns, path])?;
-        Ok(())
+    }
+    fn demote(&self, epoch: u64) -> Result<()> {
+        self.db.atomic(|| {
+            let state = self.status()?;
+            if state.epoch != epoch || state.head_seq != state.mirror_seq || state.owner_kind=="isolate" {
+                return Err("owner fenced".into());
+            }
+            let sql = "UPDATE workspace_state SET owner_kind='isolate',epoch=epoch+1,owner_instance_id=NULL,boot_id=NULL,updated_at_ms=? WHERE session_id=? AND epoch=?";
+            self.db.query(sql, &[&self.db.now().to_string(),self.id,&epoch.to_string()])?;
+            Ok(())
+        })
     }
 }
 
 impl<D: Database> Broker<'_, D> {
-    fn delta(&self, cursor: Option<(u64, u64)>) -> Result<Option<serde_json::Value>> {
-        let state = self.ensure_state()?;
-        if state.owner_kind == "isolate" {
-            return Ok(None);
-        }
+    fn delta_entries(
+        &self,
+        state: &Status,
+        cursor: Option<(u64, u64)>,
+    ) -> Result<(BTreeMap<String, Option<ManifestEntry>>, bool)> {
         let mut entries = BTreeMap::new();
-        let incremental =
-            cursor.filter(|&(epoch, seq)| epoch == state.epoch && seq <= state.mirror_seq);
+        let incremental = cursor.filter(|&(epoch, seq)| {
+            state.owner_kind != "isolate" && epoch == state.epoch && seq <= state.mirror_seq
+        });
         if let Some((epoch, seq)) = incremental {
             for row in self.db.query("SELECT changes_json AS data FROM workspace_commits WHERE session_id=? AND epoch=? AND seq>? AND seq<=? ORDER BY seq",&[self.id,&epoch.to_string(),&seq.to_string(),&state.mirror_seq.to_string()])?{
                 for c in parse::<Vec<WorkspaceChange>>(&row)?{entries.insert(c.path,c.entry);}
@@ -406,13 +390,44 @@ impl<D: Database> Broker<'_, D> {
                     .map(|(p, e)| (p, Some(e))),
             );
         }
+        Ok((entries, incremental.is_none()))
+    }
+    fn delta(
+        &self,
+        cursor: Option<(u64, u64)>,
+        after: Option<&str>,
+    ) -> Result<Option<serde_json::Value>> {
+        let state = self.ensure_state()?;
+        let (entries, full) = self.delta_entries(&state, cursor)?;
         let mut files = BTreeMap::new();
-        let mut deleted = Vec::new();
+        let mut deleted = if full && after.is_none() {
+            self.deleted()?
+        } else {
+            Vec::new()
+        };
         let mut skipped = Vec::new();
+        let mut budget = 8 * 1024 * 1024usize;
+        let mut next = None;
+        let mut last = None;
         for (path, entry) in entries {
-            if path.starts_with(".nacho/") {
+            if after.is_some_and(|k| path.as_str() <= k) {
                 continue;
             }
+
+            if path.starts_with(".nacho/")
+                && !(cursor.is_none() && path.starts_with(".nacho/conflicts/local/"))
+            {
+                continue;
+            }
+            if entry.as_ref().is_some_and(|e| {
+                e.kind == EntryKind::File
+                    && e.size <= 2 * 1024 * 1024
+                    && e.size as usize + path.len() > budget
+            }) {
+                next = last;
+                break;
+            }
+            last = Some(path.clone());
             match entry {
                 None => deleted.push(path),
                 Some(e)
@@ -421,6 +436,7 @@ impl<D: Database> Broker<'_, D> {
                         && e.chunks.is_empty() =>
                 {
                     if let Ok(text) = String::from_utf8(self.blob(&e.hash)?) {
+                        budget = budget.saturating_sub(path.len() + text.len());
                         files.insert(path, text);
                     } else {
                         skipped.push(path);
@@ -430,7 +446,7 @@ impl<D: Database> Broker<'_, D> {
             }
         }
         Ok(Some(
-            serde_json::json!({"cursor":[state.epoch,state.mirror_seq],"full":incremental.is_none(),"files":files,"deleted_files":deleted,"skipped":skipped}),
+            serde_json::json!({"next":next,"cursor":[state.epoch,state.mirror_seq],"full":false,"overlay":true,"files":files,"deleted_files":deleted,"skipped":skipped}),
         ))
     }
 }

@@ -9,6 +9,8 @@ use tempfile::TempDir;
 
 #[derive(PartialEq, Eq)]
 enum Fault {
+    Dead,
+    Stopped,
     BusyStop,
     ChangeSession,
 }
@@ -78,18 +80,23 @@ impl Fixture {
         let root = self.dir.path().join("workspace");
         let dir = self.dir.path().to_str().unwrap();
         let script = code
+            .replace(" /workspace", &format!(" {dir}/alias"))
             .replace("/home/user/.nacho", &format!("{dir}/meta"))
             .replace(WORKSPACE_ROOT, root.to_str().unwrap());
         let mut command = Command::new("sh");
-        command.env_clear();
+        command.env_clear().env("HOME", dir);
         if self.dir.path().join("owner").exists() {
             command.env("NACHO_WORKSPACED_BIN", self.dir.path().join("owner"));
         }
         let mapped_env = env.iter().map(|(k, v)| {
             (
                 k.as_str(),
-                v.replace(WORKSPACE_ROOT, root.to_str().unwrap())
-                    .replace("/home/user/.nacho", &format!("{dir}/meta")),
+                v.replace(
+                    "https://fixture.test/repo.git",
+                    &format!("{dir}/origin.git"),
+                )
+                .replace(WORKSPACE_ROOT, root.to_str().unwrap())
+                .replace("/home/user/.nacho", &format!("{dir}/meta")),
             )
         });
         command
@@ -126,7 +133,12 @@ impl Host for Fixture {
                     let scope =
                         nacho_boat_client::ownership::Scope::new(self, &cfg, Some("shared"))
                             .await?;
-                    let row = json!({"id":"vm","state":"ready","type":"small","labels":scope.labels(),
+                    let state = if self.trigger(Fault::Stopped) {
+                        "stopped"
+                    } else {
+                        "ready"
+                    };
+                    let row = json!({"id":"vm","state":state,"type":"small","labels":scope.labels(),
                         "archiveAfter":"2099-01-01T00:00:00Z"});
                     Ok(json!({"status":200,"body":row.to_string()}))
                 }
@@ -135,6 +147,9 @@ impl Host for Fixture {
                 {
                     assert!(self.trigger(Fault::BusyStop));
                     Err(HostError::new("busy", "VM is in use"))
+                }
+                (services::HTTP, "request") if self.trigger(Fault::Dead) => {
+                    Err(HostError::new("boat_not_found", "gone"))
                 }
                 (services::HTTP, "request") => self.http(input),
                 (services::WORKSPACE_GIT, _) => {
@@ -199,6 +214,7 @@ fn tier_increase_on_busy_vm_falls_back() {
     .unwrap();
     let res = block_on(execute(&host, req, busy_config(), &mut String::new())).unwrap();
     assert!(host.fault.lock().unwrap().is_none());
+    assert!(host.session.lock().unwrap()["planned_resize"].is_null());
     assert_eq!(res["result"]["stdout"], "ran");
     assert_eq!(res["result"]["backend_used"], "boat-small");
 }
@@ -317,7 +333,11 @@ fn init_bare_repo(bare: &std::path::Path, seed: &std::path::Path) {
             .env("GIT_COMMITTER_EMAIL", "test@example.test")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     fs::create_dir_all(bare).unwrap();
     fs::create_dir_all(seed).unwrap();
@@ -350,7 +370,7 @@ fn boat_normalizes_home_and_hydrates_git_repo_when_bound() {
     let bare = f.dir.path().join("origin.git");
     init_bare_repo(&bare, &f.dir.path().join("seed"));
     let hydration = nacho_contracts::exec::RepoHydration {
-        remote_url: Some(bare.to_string_lossy().into_owned()),
+        remote_url: Some("https://fixture.test/repo.git".into()),
         branch: Some("main".to_owned()),
         ..Default::default()
     };
@@ -370,6 +390,7 @@ fn boat_normalizes_home_and_hydrates_git_repo_when_bound() {
         "hydrated\n"
     );
     assert!(f.dir.path().join("workspace/.git").is_dir());
+    fs::write(f.dir.path().join("workspace/README.md"), "dirty").unwrap();
     assert!(
         !block_on(crate::repo::ensure_hydrated(
             &f,
@@ -380,4 +401,129 @@ fn boat_normalizes_home_and_hydrates_git_repo_when_bound() {
         ))
         .unwrap()
     );
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("workspace/README.md")).unwrap(),
+        "hydrated
+"
+    );
+}
+
+#[test]
+fn boat_hydrates_incremental_bundle_and_removes_pins_on_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let f = Fixture::new();
+    let bare = f.dir.path().join("bare");
+    let seed = f.dir.path().join("seed");
+    let bundle = f.dir.path().join("pending.bundle");
+    let root = f.dir.path().join("workspace");
+    init_bare_repo(&bare, &seed);
+    fs::write(seed.join("README.md"), "pending")?;
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&seed)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.test"])
+            .args(args)
+            .status()
+    };
+    assert!(git(&["commit", "-am", "pending"])?.success());
+    let path = bundle.to_str().ok_or("bundle")?;
+    assert!(git(&["bundle", "create", path, "HEAD", "^HEAD~1"])?.success());
+    let data = fs::read(&bundle)?;
+    let env = BTreeMap::from([
+        (
+            "NACHO_HYDRATE_REMOTE".into(),
+            bare.to_string_lossy().into_owned(),
+        ),
+        ("NACHO_HYDRATE_BUNDLE_PATH".into(), path.to_owned()),
+        ("NACHO_HYDRATE_WS".into(), WORKSPACE_ROOT.into()),
+    ]);
+    let hydrate = || {
+        f.command(crate::repo::HYDRATE_SCRIPT, &env)
+            .map(|out| out["exitCode"] == 0)
+    };
+    let pins = || {
+        Command::new("git")
+            .current_dir(&root)
+            .args(["for-each-ref", "refs/nacho"])
+            .output()
+    };
+    assert!(matches!(hydrate(), Ok(true)));
+    assert_eq!(fs::read_to_string(root.join("README.md"))?, "pending");
+    assert!(root.join(".git/refs/remotes/origin/main").exists());
+    assert!(pins()?.stdout.is_empty());
+    fs::write(&bundle, &data[..data.len() - 32])?;
+    assert!(matches!(hydrate(), Ok(false)));
+    assert!(pins()?.stdout.is_empty());
+    Ok(())
+}
+
+#[test]
+fn hydration_ignores_foreign_staging_paths_and_rejects_invalid_sources()
+-> Result<(), Box<dyn std::error::Error>> {
+    let host = Fixture::new();
+    let file = host.dir.path().join("untouched");
+    fs::write(&file, "keep")?;
+    let env = BTreeMap::from([
+        (
+            "NACHO_HYDRATE_BUNDLE_PATH".into(),
+            file.to_string_lossy().into_owned(),
+        ),
+        ("NACHO_HYDRATE_PREREQUISITES".into(), "*".into()),
+    ]);
+    let run = |h: Option<&nacho_contracts::exec::RepoHydration>| {
+        block_on(crate::repo::ensure_hydrated(
+            &host,
+            &busy_config(),
+            "vm",
+            h,
+            &env,
+        ))
+    };
+    assert!(matches!(run(None), Ok(false)));
+    assert!(file.exists());
+    for bad in ["--upload-pack=x", "a:b", "a..b", "a b", "a.lock"] {
+        let h = nacho_contracts::exec::RepoHydration {
+            branch: Some(bad.into()),
+            ..Default::default()
+        };
+        assert!(run(Some(&h)).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn capped_machine_skips_resize() {
+    let mut cfg = busy_config();
+    cfg.available_machine_types = vec!["small".into()];
+    let state = BoatSessionState {
+        machine_type: "small".into(),
+        ..Default::default()
+    };
+    assert!(!sizing::needs_resize(
+        &state,
+        nacho_contracts::exec::ComputeTier::Large,
+        &cfg
+    ));
+}
+
+#[test]
+fn idle_retirement_never_wakes_a_stopped_vm() {
+    let host = Fixture::new();
+    host.session.lock().unwrap()["workspace_v2_ready"] = json!(true);
+    *host.fault.lock().unwrap() = Some(Fault::Stopped);
+    let input = json!({"session_id":"shared", "_idle_handoff":true});
+    let error = block_on(owner::dispatch(&host, "workspace_commit", input)).unwrap_err();
+    assert_eq!(error.code, "boat_vm_not_ready");
+    assert!(host.fault.lock().unwrap().is_none());
+}
+
+#[test]
+fn failed_hot_rpc_invalidates_the_cached_grant() {
+    let host = Fixture::new();
+    host.session.lock().unwrap()["workspace_v2_ready"] = json!(true);
+    *host.fault.lock().unwrap() = Some(Fault::Dead);
+    let input = json!({"session_id":"shared"});
+    assert!(block_on(dispatch(&host, SERVICE, "workspace_commit", input)).is_err());
+    assert!(host.fault.lock().unwrap().is_none());
+    assert_eq!(host.session.lock().unwrap()["verified_at_ms"], 0);
 }

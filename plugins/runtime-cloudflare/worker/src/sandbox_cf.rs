@@ -12,6 +12,7 @@ use worker::{Env, Headers, Method, Request, RequestInit};
 
 use crate::container_cf::{self, ExecContext, GitExecContext};
 use crate::stream_cf::StreamHub;
+use crate::sandbox_errors::{dispatch_error, is_failover_err};
 
 const PLUGIN_ID: &str = "nacho.cf.container-backend";
 const VERSION: &str = "0.1.0";
@@ -30,13 +31,14 @@ pub struct CfContainerBackendPlugin {
 
 impl CfContainerBackendPlugin {
     pub fn new(
-        storage: worker::Storage,
+        state: &worker::State,
         env: Env,
         hub: StreamHub,
         gates: crate::exec_cf::SessionGates,
     ) -> Self {
         Self {
-            broker: crate::workspace_broker::Store::new(storage),
+            broker: crate::workspace_broker::Store::new(state.storage())
+                .with_owner(state.id().to_string()),
             gates,
             env,
             hub,
@@ -60,10 +62,7 @@ impl CfContainerBackendPlugin {
         }
         let start_ms = js_sys::Date::now();
         let ctx = self.mounted_ctx();
-        let handle = req
-            .git_handle
-            .as_deref()
-            .or(req.exec.git_handle.as_deref());
+        let handle = req.git_handle.as_deref().or(req.exec.git_handle.as_deref());
         let git = ctx.as_ref().map(|ctx| GitExecContext {
             ctx,
             session_id: &req.exec.session_id,
@@ -88,8 +87,8 @@ impl CfContainerBackendPlugin {
                 .as_deref()
                 .unwrap_or(&req.exec.session_id),
         )
-            .await
-            .map_err(|err| KernelError::plugin("cf_container", err))?;
+        .await
+        .map_err(|err| KernelError::plugin("cf_container", err))?;
         let elapsed_secs = ((js_sys::Date::now() - start_ms).max(0.0) / 1000.0)
             .ceil()
             .max(1.0) as u64;
@@ -165,7 +164,10 @@ impl PluginInstance for CfContainerBackendPlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             ctx.provide_service(BACKEND_SERVICE)?;
-            *self.ctx.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx);
+            *self
+                .ctx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx);
             Ok(())
         })
     }
@@ -256,12 +258,50 @@ async fn run_pick(
     req: &SandboxExecReq,
     provider: &nacho_contracts::sandbox::SandboxProvider,
 ) -> Result<SandboxExecRes, KernelError> {
+    let _command = if provider.id == "boat" {
+        Some(router.gates().execution(&req.exec.session_id).await)
+    } else {
+        None
+    };
     let mut dispatch_req = req.clone();
     if provider.id == "boat" {
+        let _gate = router.lock_session(&req.exec.session_id).await;
         dispatch_req.exec.workspace_epoch = None;
-        let _gate = router.lock_session(&dispatch_req.exec.session_id).await;
-        crate::workspace_broker::prepare_boat(&router.broker, ctx, &mut dispatch_req.exec).await?;
+        crate::workspace_broker::prepare_boat(env, &router.broker, ctx, &mut dispatch_req.exec)
+            .await?;
     }
+    let minted = prepare_access(router, &mut dispatch_req).await;
+    let output = ctx
+        .call_service(&provider.service, "exec", Payload::json(&dispatch_req)?)
+        .await;
+    let pending = match minted.as_deref() {
+        Some(handle) => router.finish_git_handle(handle).await,
+        None => None,
+    };
+    let mut res: SandboxExecRes = output
+        .map_err(|e| dispatch_error(e, &provider.service))?
+        .parse_json()?;
+    if minted.is_some() {
+        res.result.pending = pending;
+    }
+    if provider.id == "boat" {
+        let _gate = router.lock_session(&req.exec.session_id).await;
+        crate::workspace_broker::record_boat(
+            &router.broker,
+            ctx,
+            &req.exec.session_id,
+            &mut res.result,
+        )
+        .await
+        .map_err(|e| KernelError::plugin("workspace_owner", e))?;
+    }
+    Ok(res)
+}
+
+async fn prepare_access(
+    router: &crate::exec_cf::CfExecRouterPlugin,
+    dispatch_req: &mut SandboxExecReq,
+) -> Option<String> {
     let logical_id = dispatch_req
         .exec
         .logical_session_id
@@ -270,7 +310,11 @@ async fn run_pick(
         .unwrap_or_else(|| dispatch_req.exec.session_id.clone());
     let minted = if dispatch_req.git_handle.is_none() && dispatch_req.exec.git_handle.is_none() {
         router
-            .mint_git_handle(&dispatch_req.exec, &logical_id, &dispatch_req.exec.session_id)
+            .mint_git_handle(
+                &dispatch_req.exec,
+                &logical_id,
+                &dispatch_req.exec.session_id,
+            )
             .await
     } else {
         None
@@ -279,38 +323,15 @@ async fn run_pick(
         dispatch_req.git_handle = Some(handle.clone());
         dispatch_req.exec.git_handle = Some(handle.clone());
     }
-    let output = ctx
-        .call_service(&provider.service, "exec", Payload::json(&dispatch_req)?)
-        .await;
-    let pending = match minted.as_deref() {
-        Some(handle) => router.finish_git_handle(handle).await,
-        None => None,
-    };
-    let mut res: SandboxExecRes = output?.parse_json()?;
-    if minted.is_some() {
-        res.result.pending = pending;
-    }
-    if provider.id == "boat" {
-        let _gate = router.lock_session(&req.exec.session_id).await;
-        if let Err(e) = crate::workspace_broker::record_boat(
-            &router.broker,
-            env,
-            ctx,
-            &req.exec.session_id,
-            &mut res.result,
-        )
-        .await
-        {
-            if !res.result.workspace_committed || crate::workspace_broker::is_fencing_error(&e) {
-                return Err(KernelError::plugin("workspace_owner", e));
-            }
-            worker::console_warn!("workspace catch-up pending: {}", e);
-        }
-    }
-    Ok(res)
+    minted
 }
 
 fn pool_error(message: String) -> KernelError {
+    if serde_json::from_str::<Value>(&message)
+        .is_ok_and(|v| v["code"] == "no_sandboxes" || v["error"] == "no_sandboxes")
+    {
+        return KernelError::plugin("no_sandboxes", message);
+    }
     KernelError::plugin("pool_unavailable", message)
 }
 
@@ -323,30 +344,11 @@ async fn record_usage(env: &Env, req: &RecordSandboxUsageReq) -> Result<(), Kern
     record["operation_id"] = id.into();
     pool_call::<_, Value>(env, "record_usage", &record)
         .await
-        .map_err(pool_error)?;
+        .map_err(|err| KernelError::plugin("sandbox_usage", err))?;
     Ok(())
 }
 
-fn is_failover_err(err: &KernelError) -> bool {
-    match err {
-        KernelError::ServiceNotFound(_) => true,
-        KernelError::Plugin { code, .. } => matches!(
-            code.as_str(),
-            "sandbox_quota_exhausted"
-                | "sandbox_rate_limited"
-                | "sandbox_unavailable"
-                | "sandbox_unconfigured"
-                | "service_not_found"
-        ),
-        _ => false,
-    }
-}
-
-pub(crate) async fn pool_call<Req, Res>(
-    env: &Env,
-    method: &str,
-    input: &Req,
-) -> Result<Res, String>
+pub(crate) async fn pool_call<Req, Res>(env: &Env, method: &str, input: &Req) -> Result<Res, String>
 where
     Req: Serialize,
     Res: DeserializeOwned,
@@ -364,9 +366,8 @@ where
     Req: Serialize,
     Res: DeserializeOwned,
 {
-    let url = format!(
-        "https://nacho.internal/sessions/{SANDBOX_POOL_OBJECT}/service/{service}/{method}"
-    );
+    let url =
+        format!("https://nacho.internal/sessions/{SANDBOX_POOL_OBJECT}/service/{service}/{method}");
     pool_request(env, &url, input).await
 }
 

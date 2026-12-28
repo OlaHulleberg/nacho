@@ -5,14 +5,13 @@ use crate::workspace::{Ack, Batch, Commit, Files, Receipt, Stamp, valid_path};
 use crate::workspace_cache_cf::write_batch;
 use nacho_kernel::KernelError;
 use serde_json::{Value, json};
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use worker::{SqlStorage, State};
 
 const PENDING: &str = "workspace_pending";
 const RECEIPTS: &str = "workspace_receipts";
 
 fn conflict(message: impl Into<String>) -> KernelError {
-    KernelError::plugin("workspace_sync", message.into())
+    KernelError::plugin("workspace_conflict", message.into())
 }
 
 pub fn receipt(sql: &SqlStorage, session: &str) -> Result<Option<Receipt>, KernelError> {
@@ -115,12 +114,14 @@ fn verify(
             continue;
         }
         if let Some(expected) = after {
-            if pending.as_ref().and_then(|ack| ack.staged.get(path)) != Some(expected) {
+            let mut expected = expected.clone();
+            expected.mode = None;
+            if pending.as_ref().and_then(|ack| ack.staged.get(path)) != Some(&expected) {
                 return Err(conflict(format!("Unacknowledged upload: {path}")));
             }
             let text: String = read_kv(sql, &staged, path)?
                 .ok_or_else(|| conflict(format!("Missing upload: {path}")))?;
-            if Stamp::new(&text) != *expected {
+            if Stamp::new(&text) != expected {
                 return Err(conflict(format!("Invalid upload: {path}")));
             }
             writes.insert(path.clone(), text);
@@ -168,13 +169,33 @@ fn validate_binding(
     Ok((canonical_origin, db))
 }
 
+type UploadOwner<'a> = (
+    &'a crate::workspace_broker::Store,
+    std::collections::BTreeMap<String, u32>,
+);
+
+fn content_stamp(stamp: Option<&Stamp>) -> Option<Stamp> {
+    stamp.cloned().map(|mut s| {
+        s.mode = None;
+        s
+    })
+}
+
 fn publish(
     sql: &SqlStorage,
     session: &str,
     commit: Commit,
     repo_id: Option<u64>,
-    remote: bool,
+    owner: Option<UploadOwner<'_>>,
 ) -> Result<(), KernelError> {
+    if let Some((db, _)) = &owner
+        && crate::workspace_broker::status(db, session)
+            .map_err(conflict)?
+            .owner_kind
+            != "isolate"
+    {
+        return Err(conflict("Workspace owner changed during upload"));
+    }
     let next = &commit.manifest;
     let old = receipt(sql, session)?.unwrap_or_default();
     if commit
@@ -188,12 +209,11 @@ fn publish(
     if old == *next {
         return Ok(());
     }
-    if !remote {
+    if let Some((db, modes)) = owner {
         if commit.upload_paths.is_some() {
             return Err(conflict("Workspace owner changed"));
         }
         let mut files = verify(sql, session, &old, next, None)?;
-        let vfs = format!("vfs:{session}");
         for path in next
             .deleted_files
             .iter()
@@ -201,8 +221,9 @@ fn publish(
             .cloned()
             .collect::<Vec<_>>()
         {
-            if let Some(text) = read_kv::<String>(sql, &vfs, &path)?
-                && old.files.get(&path) != Some(&Stamp::new(&text))
+            if let Some(text) =
+                crate::workspace_broker::overlay_text(db, session, &path).map_err(conflict)?
+                && content_stamp(old.files.get(&path)) != Some(Stamp::new(&text))
                 && files.get(&path) != Some(&text)
             {
                 files.insert(
@@ -211,14 +232,7 @@ fn publish(
                 );
             }
         }
-        write_batch(sql, &vfs, &files)?;
-        for path in &next.deleted_files {
-            sql.exec(
-                "DELETE FROM kv WHERE namespace=? AND key=?",
-                vec![vfs.as_str().into(), path.as_str().into()],
-            )
-            .map_err(|e| conflict(e.to_string()))?;
-        }
+        crate::workspace_broker::upload(db, session, &files, next, &modes).map_err(conflict)?;
     }
     write_rows(
         sql,
@@ -291,8 +305,14 @@ async fn apply_upload(
         deleted_files: next.deleted_files.iter().cloned().collect(),
         ..Default::default()
     };
-    crate::workspace_broker::owner_file(&exec.broker, (env, &ctx), session, &request, Some(device))
-        .await?;
+    crate::workspace_broker::owner_file(
+        &exec.broker,
+        (env, &ctx),
+        session,
+        &request,
+        Some((device, next)),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -308,23 +328,33 @@ pub async fn commit(
         .initialize()
         .map_err(|error| conflict(error.message))?;
     let remote = apply_upload(&sql, session, &body, target).await?;
-    let id = session.to_owned();
-    let transaction = Closure::once(move || -> Result<(), JsValue> {
-        publish(&sql, &id, body, repo_id, remote).map_err(|err| JsValue::from_str(&err.to_string()))
-    });
-    let failure = |err: JsValue| conflict(err.as_string().unwrap_or_else(|| format!("{err:?}")));
-    let storage = state.as_raw().storage().map_err(failure)?;
-    let method = js_sys::Reflect::get(&storage, &"transactionSync".into()).map_err(failure)?;
-    let function = method.dyn_into::<js_sys::Function>().map_err(failure)?;
-    function
-        .call1(&storage, transaction.as_ref())
-        .map_err(failure)?;
+    let owner = if remote {
+        None
+    } else {
+        let modes =
+            crate::workspace_broker::upload_modes(&target.0.broker, target.1, session, &body)
+                .await?;
+        Some((&target.0.broker, modes))
+    };
+    let mut failure = None;
+    state
+        .storage()
+        .transaction_sync(|| {
+            publish(&sql, session, body, repo_id, owner).map_err(|error| {
+                let message = error.to_string();
+                failure = Some(error);
+                worker::Error::RustError(message)
+            })
+        })
+        .map_err(|err| {
+            failure.unwrap_or_else(|| KernelError::plugin("storage", err.to_string()))
+        })?;
     Ok(json!({"committed": receipt(&state.storage().sql(), session)?}))
 }
 
 pub fn changes(
     receipt: Option<Receipt>,
-    vfs: Files,
+    overlay: Value,
     mut payload: Value,
 ) -> Result<Value, KernelError> {
     if payload.is_null() {
@@ -353,15 +383,14 @@ pub fn changes(
                 .collect()
         })
         .unwrap_or_default();
-    for path in baseline
-        .files
-        .keys()
-        .chain(vfs.keys())
-        .collect::<std::collections::BTreeSet<_>>()
-    {
-        let live = vfs.get(path);
+    let edits: Files =
+        serde_json::from_value(overlay["files"].clone()).map_err(|e| conflict(e.to_string()))?;
+    let removed: Vec<String> = serde_json::from_value(overlay["deleted_files"].clone())
+        .map_err(|e| conflict(e.to_string()))?;
+    for path in edits.keys().chain(&removed) {
+        let live = edits.get(path);
         let previous = baseline.files.get(path);
-        if live.map(|s| Stamp::new(s)).as_ref() == previous {
+        if live.is_some() && live.map(|s| Stamp::new(s)) == content_stamp(previous) {
             continue;
         }
         if files.contains_key(path) || deleted.contains(path) {
@@ -374,6 +403,7 @@ pub fn changes(
             deleted.insert(path.clone());
         }
     }
+    payload["next"] = overlay["next"].clone();
     payload["files"] = json!(files);
     payload["deleted_files"] = json!(deleted);
     payload["conflicts"] = json!(conflicts);

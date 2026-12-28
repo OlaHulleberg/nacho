@@ -55,11 +55,7 @@ async fn attach(
     State(s): State<AppState>,
     Json(q): Json<WorkspaceAttachReq>,
 ) -> Reply<WorkspaceAttachRes> {
-    run(s, move |e| {
-        e.attach_with_mode(q.epoch, q.seed_manifest, q.overlay)
-            .map(Json)
-    })
-    .await
+    run(s, move |e| e.handoff(q).map(Json)).await
 }
 #[derive(serde::Deserialize)]
 struct CommitRequest {
@@ -111,11 +107,12 @@ pub fn routes() -> Router<AppState> {
     Router::new().nest(
         "/ws/v2",
         Router::new()
-            .route("/checkpoint", post(checkpoint))
-            .route("/restore", post(restore))
             .route("/info", get(info).post(info))
             .route("/attach", post(attach))
-            .route("/hydrate-repo", post(crate::repo::hydrate_repo))
+            .route(
+                "/hydrate-repo",
+                post(crate::repo::hydrate_repo).layer(DefaultBodyLimit::disable()),
+            )
             .route("/commit", post(commit))
             .route("/changes", get(query_changes).post(changes))
             .route("/fs/{method}", post(file))
@@ -124,33 +121,4 @@ pub fn routes() -> Router<AppState> {
                 get(blob).put(put).layer(DefaultBodyLimit::disable()),
             ),
     )
-}
-
-#[derive(serde::Deserialize)]
-struct Cursor {
-    epoch: u64,
-    seq: u64,
-}
-async fn checkpoint(
-    State(s): State<AppState>,
-    Json(cursor): Json<Cursor>,
-) -> Reply<serde_json::Value> {
-    run(s, move |e| {
-        let info = e.info();
-        let reset = cursor.epoch != info.epoch;
-        let base = reset.then(|| e.journal_base());
-        let changes = e.changes_since(if reset { 0 } else { cursor.seq });
-        Ok(Json(
-            serde_json::json!({"info":info,"base":base,"commits":changes.commits}),
-        ))
-    })
-    .await
-}
-#[derive(serde::Deserialize)]
-struct Restore {
-    base: Manifest,
-    commits: Vec<WorkspaceCommit>,
-}
-async fn restore(State(s): State<AppState>, Json(q): Json<Restore>) -> Reply<WorkspaceInfo> {
-    run(s, move |e| e.restore_journal(q.base, q.commits).map(Json)).await
 }

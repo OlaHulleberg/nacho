@@ -1,5 +1,5 @@
-mod workspace;
 mod binary;
+mod disk;
 mod exec;
 mod gh_bridge;
 mod git_env;
@@ -9,6 +9,7 @@ mod state;
 mod storage;
 #[cfg(test)]
 mod tests;
+mod workspace;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -46,8 +47,8 @@ async fn health(State(state): State<AppState>) -> Json<HealthRes> {
 }
 
 pub fn router(state: AppState) -> Router {
-    let storage_import = post(storage::import_scope)
-        .layer(DefaultBodyLimit::max(storage::MAX_ARCHIVE_BYTES));
+    let storage_import =
+        post(storage::import_scope).layer(DefaultBodyLimit::max(storage::MAX_ARCHIVE_BYTES));
     Router::new()
         .merge(workspace::routes())
         .route("/health", get(health))
@@ -71,12 +72,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workspace_dir = PathBuf::from(
         std::env::var("NACHO_WORKSPACE_DIR").unwrap_or_else(|_| "/workspace".to_owned()),
     );
-    let cargo_home = PathBuf::from(
-        std::env::var("CARGO_HOME").unwrap_or_else(|_| "/cache/cargo".to_owned()),
-    );
-    let persist_dir = PathBuf::from(
-        std::env::var("NACHO_PERSIST_DIR").unwrap_or_else(|_| "/persist".to_owned()),
-    );
+    let cargo_home =
+        PathBuf::from(std::env::var("CARGO_HOME").unwrap_or_else(|_| "/cache/cargo".to_owned()));
+    let persist_dir =
+        PathBuf::from(std::env::var("NACHO_PERSIST_DIR").unwrap_or_else(|_| "/persist".to_owned()));
     let tmp_dir =
         PathBuf::from(std::env::var("NACHO_TMP_DIR").unwrap_or_else(|_| "/tmp".to_owned()));
     std::fs::create_dir_all(&workspace_dir)?;
@@ -89,7 +88,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.any(|arg| arg == "--ws-meta-dir") {
         state.ws_meta_dir = args.next().ok_or("missing metadata directory")?.into();
     } else if let Ok(id) = std::env::var("NACHO_SESSION_ID") {
-        state.ws_meta_dir = state.persist_dir.join("ws").join(nacho_workspace::cas::hash(id.as_bytes()));
+        state.ws_meta_dir = state
+            .persist_dir
+            .join("ws")
+            .join(nacho_workspace::cas::hash(id.as_bytes()));
     }
     let app = router(state);
     let addr = SocketAddr::from(([0, 0, 0, 0], port));

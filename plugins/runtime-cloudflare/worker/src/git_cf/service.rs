@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use base64::Engine as _;
+use nacho_contracts::exec::ExecRequest;
+use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::github::{
     CloudGitFinishReq, CloudGitFinishRes, CloudGitPermitReport, CloudGitPermitUpdate,
     GithubRuntimeAuthRes,
 };
-use nacho_contracts::exec::RepoHydration;
-use nacho_contracts::sandbox::SandboxExecReq;
 use nacho_contracts::services;
 use nacho_contracts::tools::ToolInvocation;
 use nacho_contracts::workspace_git::{
@@ -72,6 +72,7 @@ struct MintRequest {
 }
 
 pub struct WorkspaceGitPlugin {
+    gates: crate::workspace_broker::SessionGates,
     state: std::sync::Arc<State>,
     env: Env,
     do_id: String,
@@ -157,9 +158,49 @@ fn issue_push_permit(
     Ok(())
 }
 
+impl MintRequest {
+    fn session_ids(&self, binding: Option<&BindingRow>) -> (String, String, String) {
+        let session_id = self.workspace();
+        let root = if self.root_session_id.trim().is_empty() {
+            binding
+                .map(|item| item.session_id.clone())
+                .unwrap_or_else(|| session_id.to_owned())
+        } else {
+            self.root_session_id.clone()
+        };
+        let logical = if self.logical_session_id.trim().is_empty() {
+            self.session_id.clone()
+        } else {
+            self.logical_session_id.clone()
+        };
+        let workspace = if self.workspace_session_id.trim().is_empty() {
+            binding
+                .map(|item| item.workspace_session_id.clone())
+                .unwrap_or_else(|| session_id.to_owned())
+        } else {
+            self.workspace_session_id.clone()
+        };
+        (root, logical, workspace)
+    }
+
+    fn workspace(&self) -> &str {
+        if self.workspace_session_id.trim().is_empty() {
+            &self.session_id
+        } else {
+            &self.workspace_session_id
+        }
+    }
+}
+
 impl WorkspaceGitPlugin {
-    pub fn new(state: std::sync::Arc<State>, env: Env, do_id: String) -> Self {
+    pub fn new(
+        state: std::sync::Arc<State>,
+        env: Env,
+        do_id: String,
+        gates: crate::workspace_broker::SessionGates,
+    ) -> Self {
         Self {
+            gates,
             state,
             env,
             do_id,
@@ -227,7 +268,9 @@ impl WorkspaceGitPlugin {
         let binding = db.load_binding_for_workspace(session_id)?;
         let origin = self.public_origin()?;
         let proxy_base = format!("{origin}/git/v1/{}", self.do_id);
-        let remote_url = binding.as_ref().map(|item| self.worker_remote(&origin, item));
+        let remote_url = binding
+            .as_ref()
+            .map(|item| self.worker_remote(&origin, item));
         let canonical_url = binding
             .as_ref()
             .map(|item| format!("https://github.com/{}/{}.git", item.owner, item.repo));
@@ -249,7 +292,10 @@ impl WorkspaceGitPlugin {
         })
     }
 
-    async fn begin_git(&self, req: WorkspaceGitAccessReq) -> Result<WorkspaceGitAccessRes, GitError> {
+    async fn begin_git(
+        &self,
+        req: WorkspaceGitAccessReq,
+    ) -> Result<WorkspaceGitAccessRes, GitError> {
         let db = self.db();
         let logical = req.logical_session_id.as_deref();
         let now = self.now();
@@ -360,41 +406,20 @@ impl WorkspaceGitPlugin {
     }
 
     async fn mint_handle(&self, input: Value) -> Result<Value, GitError> {
-        let req: MintRequest = serde_json::from_value(input)
+        let mut req: MintRequest = serde_json::from_value(input)
             .map_err(|_| GitError::bad_request("Invalid mint request."))?;
         let db = self.db();
-        let session_id = if req.workspace_session_id.trim().is_empty() {
-            req.session_id.as_str()
-        } else {
-            req.workspace_session_id.as_str()
-        };
+        let turn_id = req.turn_id.take().map(TurnId::into_string);
+        let session_id = req.workspace();
         let rt = self.fetch_runtime_auth().await;
         let binding = match db.load_binding_for_workspace(session_id)? {
-            Some(binding) => Some(self.reconcile_binding_account(&db, binding, rt.as_ref()).await),
+            Some(binding) => Some(
+                self.reconcile_binding_account(&db, binding, rt.as_ref())
+                    .await,
+            ),
             None => None,
         };
-        let root = if req.root_session_id.trim().is_empty() {
-            binding
-                .as_ref()
-                .map(|item| item.session_id.clone())
-                .unwrap_or_else(|| session_id.to_owned())
-        } else {
-            req.root_session_id.clone()
-        };
-        let logical = if req.logical_session_id.trim().is_empty() {
-            req.session_id.clone()
-        } else {
-            req.logical_session_id.clone()
-        };
-        let workspace = if req.workspace_session_id.trim().is_empty() {
-            binding
-                .as_ref()
-                .map(|item| item.workspace_session_id.clone())
-                .unwrap_or_else(|| session_id.to_owned())
-        } else {
-            req.workspace_session_id.clone()
-        };
-        let turn_id = req.turn_id.map(TurnId::into_string);
+        let (root, logical, workspace) = req.session_ids(binding.as_ref());
         let pending = PendingInvocation {
             session_id,
             logical_session_id: &logical,
@@ -410,7 +435,13 @@ impl WorkspaceGitPlugin {
         };
         let (handle, row) = match &binding {
             Some(binding) => db.create_pending_invocation(pending, binding)?,
-            None => db.create_unbound_invocation(pending)?,
+            None => {
+                let auth = rt.ok_or_else(GitError::unavailable)?;
+                db.create_unbound_invocation(
+                    pending,
+                    (auth.credential_generation, auth.policy_revision),
+                )?
+            }
         };
         Ok(json!({
             "handle": handle,
@@ -513,14 +544,43 @@ impl WorkspaceGitPlugin {
             target: binding_target(&binding),
             workspace_session_id: binding.workspace_session_id.clone(),
         };
-        if let Ok(inspected) = self.inspect_via_provider(&binding).await {
+        self.inspect_owner(&binding, &mut info).await?;
+        Ok(info)
+    }
+
+    async fn inspect_owner(
+        &self,
+        binding: &BindingRow,
+        info: &mut WorkspaceGitInfoRes,
+    ) -> Result<(), GitError> {
+        let store = crate::workspace_broker::Store::new(self.state.storage());
+        let id = &binding.workspace_session_id;
+        let snapshot = {
+            let _gate = self.gates.lock(id).await;
+            crate::workspace_broker::isolate_git(&store, id)
+                .map_err(|e| GitError::new(500, "workspace_owner", e))?
+        };
+        if let Some((state, dirty)) = snapshot {
+            if let Some(head) = state["head"].as_str() {
+                info.head_sha = (!head.is_empty()).then(|| head.to_owned());
+                info.branch = None;
+                info.ref_name = None;
+            }
+            if let Some(reference) = state["git_ref"].as_str() {
+                info.branch = reference.strip_prefix("refs/heads/").map(str::to_owned);
+                info.ref_name = Some(reference.to_owned());
+            }
+            info.dirty = dirty;
+            return Ok(());
+        }
+        if let Ok(inspected) = self.inspect_via_provider(binding).await {
             info.branch = inspected.branch;
             info.head_sha = inspected.head_sha;
             info.ref_name = inspected.ref_name;
             info.root = inspected.root;
             info.dirty = inspected.dirty;
         }
-        Ok(info)
+        Ok(())
     }
 
     async fn inspect_via_provider(
@@ -616,14 +676,13 @@ impl WorkspaceGitPlugin {
                 "Cloud sandbox could not produce an ancestry proof.",
             ));
         }
-        let mut proof: WorkspaceGitProofRes =
-            serde_json::from_str(&exec.stdout).map_err(|_| {
-                GitError::new(
-                    502,
-                    "proof_unavailable",
-                    "Cloud sandbox returned an invalid ancestry proof.",
-                )
-            })?;
+        let mut proof: WorkspaceGitProofRes = serde_json::from_str(&exec.stdout).map_err(|_| {
+            GitError::new(
+                502,
+                "proof_unavailable",
+                "Cloud sandbox returned an invalid ancestry proof.",
+            )
+        })?;
         proof.old_oid = Some(old);
         Ok(proof)
     }
@@ -701,8 +760,8 @@ impl WorkspaceGitPlugin {
         ExecState { hydration }
     }
 
-    fn dispatch_request(spec: DispatchSpec<'_>, state: &ExecState) -> SandboxExecReq {
-        let exec = nacho_contracts::exec::ExecRequest {
+    fn dispatch_request(spec: DispatchSpec<'_>, state: &ExecState) -> ExecRequest {
+        ExecRequest {
             session_id: spec.binding.workspace_session_id.clone(),
             code: spec.code,
             language: "shell".to_owned(),
@@ -717,40 +776,25 @@ impl WorkspaceGitPlugin {
             logical_session_id: Some(spec.logical.to_owned()),
             invocation: None,
             git_handle: Some(spec.handle.to_owned()),
-        };
-        SandboxExecReq {
-            exec,
-            cwd: String::new(),
-            env_vars: BTreeMap::new(),
-            now_ms: Some(js_sys::Date::now().max(0.0) as u64),
-            git_handle: Some(spec.handle.to_owned()),
         }
     }
 
-    async fn exec_on_provider(
+    async fn exec_workspace(
         &self,
-        binding: &BindingRow,
-        request: SandboxExecReq,
-    ) -> Result<nacho_contracts::sandbox::SandboxExecRes, GitError> {
-        if binding.provider_service.trim().is_empty() {
-            return Err(GitError::new(
-                409,
-                "sandbox_unavailable",
-                "Workspace has no pinned sandbox provider.",
-            ));
-        }
-        let ctx = self.context().map_err(|error| {
-            GitError::new(502, "workspace_git_unavailable", error.to_string())
-        })?;
+        request: ExecRequest,
+    ) -> Result<nacho_contracts::exec::ExecResult, GitError> {
+        let ctx = self
+            .context()
+            .map_err(|error| GitError::new(502, "workspace_git_unavailable", error.to_string()))?;
         let payload = Payload::json(&request)
             .map_err(|_| GitError::new(500, "encode", "Invalid sandbox request."))?;
         let output = ctx
-            .call_service(&binding.provider_service, "exec", payload)
+            .call_service(services::EXEC, "exec", payload)
             .await
             .map_err(|error| GitError::new(502, "sandbox_execution_failed", error.to_string()))?;
-        output
-            .parse_json()
-            .map_err(|_| GitError::new(502, "sandbox_execution_failed", "Invalid sandbox response."))
+        output.parse_json().map_err(|_| {
+            GitError::new(502, "sandbox_execution_failed", "Invalid sandbox response.")
+        })
     }
 
     async fn run_pinned_command(
@@ -773,7 +817,9 @@ impl WorkspaceGitPlugin {
             workspace_session_id: &command.binding.workspace_session_id,
             kind: command.kind,
             turn_id: turn_text.as_deref(),
-            call_id: command.invocation.and_then(|value| value.call_id.as_deref()),
+            call_id: command
+                .invocation
+                .and_then(|value| value.call_id.as_deref()),
             external: command.invocation.is_some_and(|value| value.external),
             scope: command.scopes,
             deadline_ms: Some(command.timeout_ms.saturating_add(30_000)),
@@ -793,18 +839,15 @@ impl WorkspaceGitPlugin {
             },
             &state,
         );
-        let outcome = self.exec_on_provider(command.binding, request).await;
+        let outcome = self.exec_workspace(request).await;
         let finished = self.finish_git(&handle).await.unwrap_or_default();
         match outcome {
-            Ok(res) => Ok((res.result, finished)),
+            Ok(res) => Ok((res, finished)),
             Err(error) => Err(error),
         }
     }
 
-    async fn push_exact(
-        &self,
-        req: WorkspaceGitPushReq,
-    ) -> Result<WorkspaceGitPushRes, GitError> {
+    async fn push_exact(&self, req: WorkspaceGitPushReq) -> Result<WorkspaceGitPushRes, GitError> {
         let db = self.db();
         let plan = plan_push(&db, &req)?;
         let now = self.now();
@@ -821,7 +864,7 @@ impl WorkspaceGitPlugin {
             },
             &state,
         );
-        let outcome = self.exec_on_provider(&plan.binding, request).await;
+        let outcome = self.exec_workspace(request).await;
         let finished = self.finish_git(&handle).await.unwrap_or_default();
         Ok(push_outcome(finished, outcome))
     }
@@ -854,7 +897,7 @@ impl WorkspaceGitPlugin {
             now,
         };
         let (handle, row) = if plan.unbound {
-            db.create_unbound_invocation(pending)?
+            db.create_unbound_invocation(pending, (req.credential_generation, req.policy_revision))?
         } else {
             db.create_pending_invocation(pending, &plan.binding)?
         };
@@ -1061,13 +1104,13 @@ fn push_command(req: &WorkspaceGitPushReq) -> String {
 
 fn push_outcome(
     finished: WorkspaceGitAccessRes,
-    outcome: Result<nacho_contracts::sandbox::SandboxExecRes, GitError>,
+    outcome: Result<nacho_contracts::exec::ExecResult, GitError>,
 ) -> WorkspaceGitPushRes {
     if let Some(result) = finished.push_result {
         return result;
     }
     match outcome {
-        Ok(res) if res.result.exit_code == 0 => WorkspaceGitPushRes {
+        Ok(res) if res.exit_code == 0 => WorkspaceGitPushRes {
             ok: false,
             summary: "Cloud push could not be confirmed.".to_owned(),
             confirmed_sha: None,
@@ -1077,7 +1120,7 @@ fn push_outcome(
             ok: false,
             summary: "Cloud git push failed.".to_owned(),
             confirmed_sha: None,
-            detail: Some(truncate_detail(&res.result.stderr)),
+            detail: Some(truncate_detail(&res.stderr)),
         },
         Err(error) => WorkspaceGitPushRes {
             ok: false,
@@ -1157,10 +1200,7 @@ fn verify_pinned_target(binding: &BindingRow, target: &SandboxTarget) -> Result<
     Ok(())
 }
 
-fn fallback_finish(
-    permits: &[super::permits::PermitRow],
-    detail: &str,
-) -> CloudGitFinishRes {
+fn fallback_finish(permits: &[super::permits::PermitRow], detail: &str) -> CloudGitFinishRes {
     CloudGitFinishRes {
         permits: permits
             .iter()
@@ -1194,7 +1234,10 @@ fn push_result_for(
     Some(WorkspaceGitPushRes {
         ok,
         summary: if ok {
-            format!("Pushed {} to {}/{}", first.ref_name, first.owner, first.repo)
+            format!(
+                "Pushed {} to {}/{}",
+                first.ref_name, first.owner, first.repo
+            )
         } else {
             "Cloud push failed.".to_owned()
         },
@@ -1234,7 +1277,10 @@ impl PluginInstance for WorkspaceGitPlugin {
                 .initialize()
                 .map_err(kernel_error)?;
             ctx.provide_service(services::WORKSPACE_GIT)?;
-            *self.ctx.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx);
+            *self
+                .ctx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx);
             Ok(())
         })
     }

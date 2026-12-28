@@ -1,6 +1,5 @@
 #[cfg(target_arch = "wasm32")]
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
 use std::collections::BTreeSet;
 #[cfg(target_arch = "wasm32")]
@@ -26,6 +25,7 @@ use nacho_contracts::agent::{ResumeReq, RunTurnReq};
 use nacho_contracts::runtime::ComputeState;
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::sandbox::SandboxSessionReq;
+#[cfg(target_arch = "wasm32")]
 use nacho_contracts::services;
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::storage::KvPutReq;
@@ -33,7 +33,9 @@ use nacho_contracts::storage::KvPutReq;
 use nacho_contracts::timer::ScheduleTimerReq;
 #[cfg(target_arch = "wasm32")]
 use nacho_contracts::tools::{TurnStatusReq, TurnStatusRes};
-use nacho_contracts::workspace::{SnapshotReq, SnapshotRes};
+#[cfg(target_arch = "wasm32")]
+use nacho_contracts::workspace::SnapshotReq;
+#[cfg(target_arch = "wasm32")]
 use nacho_kernel::{Kernel, KernelError, Payload};
 #[cfg(target_arch = "wasm32")]
 use serde::Serialize;
@@ -85,80 +87,6 @@ const SSE_KEEPALIVE_SECS: u64 = 15;
 #[cfg(target_arch = "wasm32")]
 pub(crate) const PUBLIC_ORIGIN_HEADER: &str = "x-nacho-public-origin";
 
-pub(crate) struct ChangesContext<'a> {
-    pub session_id: &'a str,
-    pub receipt_revision: Option<&'a str>,
-    pub clean_revision: Option<&'a str>,
-    pub vfs_empty: bool,
-}
-
-pub(crate) fn sandbox_has_no_dirty_paths(payload: &Value) -> bool {
-    if payload.is_null() {
-        return true;
-    }
-    let files_empty = payload
-        .get("files")
-        .and_then(Value::as_object)
-        .is_some_and(serde_json::Map::is_empty);
-    let deleted_empty = payload
-        .get("deleted_files")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
-    let conflicts_empty = payload
-        .get("conflicts")
-        .and_then(Value::as_array)
-        .is_none_or(Vec::is_empty);
-    files_empty && deleted_empty && conflicts_empty
-}
-
-pub(crate) fn can_skip_workspace_diff(
-    sandbox_payload: &Value,
-    ctx: &ChangesContext<'_>,
-) -> Option<String> {
-    if !sandbox_has_no_dirty_paths(sandbox_payload) {
-        return None;
-    }
-    match ctx.receipt_revision {
-        Some(rev) if !rev.is_empty() && ctx.clean_revision == Some(rev) => Some(rev.to_owned()),
-        None if ctx.vfs_empty => Some(String::new()),
-        _ => None,
-    }
-}
-
-pub(crate) fn fast_clean_changes(mut payload: Value, revision: &str) -> Value {
-    if payload.is_null() {
-        payload = json!({
-            "source": "isolate_vfs",
-            "files": {},
-            "deleted_files": [],
-            "diffs": {},
-            "status": nacho_contracts::projects::GitStatusRes::default()
-        });
-    } else {
-        payload["files"] = json!({});
-        payload["deleted_files"] = json!([]);
-    }
-    payload["conflicts"] = json!([]);
-    payload["revision"] = json!(revision);
-    payload
-}
-
-fn changes_are_empty(changes: &Value) -> bool {
-    let files_empty = changes
-        .get("files")
-        .and_then(Value::as_object)
-        .is_some_and(serde_json::Map::is_empty);
-    let deleted_empty = changes
-        .get("deleted_files")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
-    let conflicts_empty = changes
-        .get("conflicts")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
-    files_empty && deleted_empty && conflicts_empty
-}
-
 pub(crate) fn project_changes_view(
     val: &Value,
     view: Option<&str>,
@@ -199,37 +127,6 @@ pub(crate) fn project_changes_view(
     }
 }
 
-pub(crate) async fn resolve_remote_changes_with<F>(
-    kernel: &Kernel,
-    sandbox_payload: Value,
-    ctx: &ChangesContext<'_>,
-    diff: F,
-) -> Result<(Value, bool), KernelError>
-where
-    F: FnOnce(BTreeMap<String, String>, Value) -> Result<Value, KernelError>,
-{
-    if let Some(revision) = can_skip_workspace_diff(&sandbox_payload, ctx) {
-        return Ok((fast_clean_changes(sandbox_payload, &revision), false));
-    }
-    let snapshot_req = SnapshotReq {
-        session_id: ctx.session_id.to_owned(),
-    };
-    let out = kernel
-        .call_service(
-            services::WORKSPACE,
-            "snapshot",
-            Payload::json(&snapshot_req)?,
-        )
-        .await?;
-    let snap: SnapshotRes = out.parse_json()?;
-    let sandbox_clean = sandbox_has_no_dirty_paths(&sandbox_payload);
-    let changes = diff(snap.files, sandbox_payload)?;
-    let became_clean = sandbox_clean
-        && ctx.receipt_revision.is_some_and(|r| !r.is_empty())
-        && changes_are_empty(&changes);
-    Ok((changes, became_clean))
-}
-
 #[cfg(target_arch = "wasm32")]
 fn has_other_sessions(sql: &SqlStorage, session_id: &str) -> bool {
     #[derive(serde::Deserialize)]
@@ -243,59 +140,6 @@ fn has_other_sessions(sql: &SqlStorage, session_id: &str) -> bool {
     )
     .and_then(|cursor| cursor.to_array::<FoundRow>())
     .map_or(true, |rows| !rows.is_empty())
-}
-
-#[cfg(target_arch = "wasm32")]
-fn install_vfs_tracker(sql: &SqlStorage) -> bool {
-    let statements = [
-        "CREATE TABLE IF NOT EXISTS vfs_clean_state (session_id TEXT PRIMARY KEY, revision TEXT NOT NULL)",
-        "CREATE TRIGGER IF NOT EXISTS vfs_dirty_on_insert AFTER INSERT ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN DELETE FROM vfs_clean_state WHERE session_id = substr(NEW.namespace, 5); END",
-        "CREATE TRIGGER IF NOT EXISTS vfs_dirty_on_update AFTER UPDATE ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN DELETE FROM vfs_clean_state WHERE session_id = substr(NEW.namespace, 5); END",
-        "CREATE TRIGGER IF NOT EXISTS vfs_dirty_on_delete AFTER DELETE ON kv WHEN OLD.namespace LIKE 'vfs:%' BEGIN DELETE FROM vfs_clean_state WHERE session_id = substr(OLD.namespace, 5); END",
-    ];
-    let clean_ok = statements
-        .iter()
-        .all(|stmt| sql.exec(stmt, Vec::new()).is_ok());
-    clean_ok && storage_do::ensure_vfs_version_triggers(sql).is_ok()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn clean_vfs_revision(sql: &SqlStorage, session_id: &str) -> Option<String> {
-    #[derive(serde::Deserialize)]
-    struct RevRow {
-        revision: String,
-    }
-    sql.exec(
-        "SELECT revision FROM vfs_clean_state WHERE session_id = ? LIMIT 1",
-        vec![session_id.into()],
-    )
-    .and_then(|cursor| cursor.to_array::<RevRow>())
-    .ok()
-    .and_then(|mut rows| rows.pop().map(|row| row.revision))
-}
-
-#[cfg(target_arch = "wasm32")]
-fn mark_vfs_clean(sql: &SqlStorage, session_id: &str, revision: &str) {
-    let _ = sql.exec(
-        "INSERT INTO vfs_clean_state (session_id, revision) VALUES (?, ?) ON CONFLICT (session_id) DO UPDATE SET revision = excluded.revision",
-        vec![session_id.into(), revision.into()],
-    );
-}
-
-#[cfg(target_arch = "wasm32")]
-fn vfs_is_empty(sql: &SqlStorage, session_id: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct FoundRow {
-        #[serde(rename = "found")]
-        _found: i64,
-    }
-    let ns = format!("vfs:{session_id}");
-    sql.exec(
-        "SELECT 1 AS found FROM kv WHERE namespace = ? LIMIT 1",
-        vec![ns.into()],
-    )
-    .and_then(|cursor| cursor.to_array::<FoundRow>())
-    .is_ok_and(|rows| rows.is_empty())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -337,6 +181,7 @@ pub(crate) fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Resp
 fn error_status(error: &KernelError) -> u16 {
     match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
+        KernelError::Plugin { code, .. } if code == "workspace_conflict" => 409,
         KernelError::Plugin { code, .. } if code == "file_expired" => 410,
         KernelError::Plugin { code, .. } if code == "file_unavailable" => 404,
         _ => 500,
@@ -348,6 +193,7 @@ fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result
     let status = error_status(error);
     let body = match pool_env {
         Some(env) => pool::error::response(error, |s| pool::error::sanitize(env, s)),
+        None if status == 409 => json!({"code":"workspace_conflict","error":error.to_string()}),
         None => json!({"error":error.to_string()}),
     };
     Response::from_json(&body).map(|response| response.with_status(status))
@@ -410,10 +256,7 @@ fn sanitize_public_origin(raw: &str) -> Option<String> {
 
 #[cfg(target_arch = "wasm32")]
 fn attach_public_origin(req: &mut Request, path: &str) -> worker::Result<()> {
-    let authorized_device = req
-        .headers()
-        .get("x-nacho-device-id")?
-        .is_some();
+    let authorized_device = req.headers().get("x-nacho-device-id")?.is_some();
     let scoped = path.starts_with("/sessions/");
     if !authorized_device || !scoped || path.ends_with("/mcp") {
         return Ok(());
@@ -548,7 +391,7 @@ pub struct NachoSessionDo {
     account_ready: std::cell::Cell<bool>,
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
-    vfs_tracker_ready: std::cell::Cell<bool>,
+
     orchestration_recovered: std::cell::Cell<bool>,
     origin: Arc<std::sync::OnceLock<String>>,
     automations: Arc<nacho_automations::AutomationsNativePlugin>,
@@ -631,17 +474,6 @@ impl NachoSessionDo {
             self.fast_tables_ready.set(true);
         }
         Ok(())
-    }
-
-    fn ensure_vfs_tracker(&self, sql: &SqlStorage) -> bool {
-        if self.vfs_tracker_ready.get() {
-            return true;
-        }
-        let installed = install_vfs_tracker(sql);
-        if installed {
-            self.vfs_tracker_ready.set(true);
-        }
-        installed
     }
 
     async fn dispatch_pool_route(
@@ -818,7 +650,7 @@ impl NachoSessionDo {
         let body: crate::workspace::Commit = read_json(req).await?;
         let repo_id = match bind_repo_id(&self.env, &body).await {
             Ok(id) => id,
-            Err(err) => return json_response(&json!({"error": err.to_string()}), 409),
+            Err(err) => return error_response(&err, None).map_err(worker_failure),
         };
         self.kernel().await?;
         let exec = self
@@ -831,15 +663,6 @@ impl NachoSessionDo {
             .get("x-nacho-device-id")
             .map_err(worker_failure)?
             .unwrap_or_else(|| "local".into());
-        let tracker_ready = self.ensure_vfs_tracker(&sql);
-        let previous_rev = workspace_commit::receipt(&sql, session_id)?
-            .map(|r| r.revision)
-            .filter(|r| !r.is_empty());
-        let clean_before = tracker_ready
-            && match previous_rev.as_deref() {
-                Some(rev) => clean_vfs_revision(&sql, session_id).as_deref() == Some(rev),
-                None => vfs_is_empty(&sql, session_id),
-            };
         match workspace_commit::commit(
             (exec, &self.env, &device),
             self.state.as_ref(),
@@ -849,17 +672,8 @@ impl NachoSessionDo {
         )
         .await
         {
-            Ok(ack) => {
-                if clean_before
-                    && let Some(rev) =
-                        ack["committed"]["revision"].as_str().filter(|s| !s.is_empty())
-                    && previous_rev.as_deref() != Some(rev)
-                {
-                    mark_vfs_clean(&sql, session_id, rev);
-                }
-                json_response(&ack, 200)
-            }
-            Err(err) => json_response(&json!({"error": err.to_string()}), 409),
+            Ok(ack) => json_response(&ack, 200),
+            Err(err) => error_response(&err, None).map_err(worker_failure),
         }
     }
 
@@ -957,19 +771,123 @@ impl NachoSessionDo {
         json_response(&status, 200)
     }
 
+    async fn demote(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        generation: Option<u64>,
+    ) -> Result<(), KernelError> {
+        self.kernel().await?;
+        let exec = self
+            .exec
+            .get()
+            .ok_or_else(|| KernelError::plugin("workspace", "Not mounted"))?;
+        let ctx = exec
+            .mounted_ctx()
+            .ok_or_else(|| KernelError::plugin("workspace", "Missing context"))?;
+        let _command = exec
+            .gates()
+            .idle(id)
+            .ok_or_else(|| KernelError::plugin("workspace_busy", "Command still running"))?;
+        let _gate = exec
+            .gates()
+            .try_lock(id)
+            .ok_or_else(|| KernelError::plugin("workspace_busy", "Workspace in use"))?;
+        let failure = |e| KernelError::plugin("workspace_owner", e);
+        let state = crate::workspace_broker::status(&exec.broker, id).map_err(failure)?;
+        if state.owner_kind == "isolate" && expected.is_none() {
+            return Ok(());
+        }
+        if expected.is_some() && (generation.is_none() || state.owner_kind != "container")
+            || expected.is_some_and(|vm| Some(vm) != state.owner_instance_id.as_deref())
+            || generation.is_some_and(|epoch| epoch != state.epoch)
+        {
+            return Err(KernelError::plugin(
+                "workspace_conflict",
+                "Retiring owner changed",
+            ));
+        }
+        crate::workspace_broker::demote(&exec.broker, &self.env, &ctx, id)
+            .await
+            .map_err(failure)?;
+        if state.owner_kind == "boat" && expected.is_none() {
+            ctx.call_service(
+                "service.sandbox.boat",
+                "sleep",
+                Payload::json(&json!({"session_id":id}))?,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn demote_idle(&self) -> Result<(), KernelError> {
+        if self.role != Role::Session {
+            return Ok(());
+        }
+        let db = crate::workspace_broker::Store::new(self.state.storage());
+        let due = self.alarms.idle_workspaces().await?;
+        alarm::demote_due(
+            due,
+            async |vm, generation, slice| {
+                crate::deadline::within(slice, self.demote_one(&db, vm, generation)).await
+            },
+            |vm, why| worker::console_warn!("Idle handoff failed for {}: {}", vm, why),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn demote_one(
+        &self,
+        db: &crate::workspace_broker::Store,
+        vm: &str,
+        generation: u64,
+    ) -> Result<(), KernelError> {
+        if let Some(id) = crate::workspace_broker::workspace_for_vm(db, vm)
+            .map_err(|e| KernelError::plugin("workspace_owner", e))?
+        {
+            let Some(_command) = self.session_gates.idle(&id) else {
+                return Ok(());
+            };
+            let _gate = self.session_gates.lock(&id).await;
+            let Some(_retirement) = self.alarms.reserve_retirement(vm, generation).await? else {
+                return Ok(());
+            };
+            if crate::workspace_broker::workspace_for_vm(db, vm)
+                .map_err(|e| KernelError::plugin("workspace_owner", e))?
+                .as_deref()
+                != Some(&id)
+            {
+                return Ok(());
+            }
+            self.kernel().await?;
+            let ctx = self
+                .exec
+                .get()
+                .and_then(|exec| exec.mounted_ctx())
+                .ok_or_else(|| KernelError::plugin("workspace", "Missing context"))?;
+            crate::workspace_broker::demote(db, &self.env, &ctx, &id)
+                .await
+                .map_err(|e| KernelError::plugin("workspace_owner", e))?;
+            self.alarms.stop_idle_generation(vm, generation).await?;
+        } else {
+            self.alarms.stop_idle_generation(vm, generation).await?;
+        }
+        Ok(())
+    }
+
     async fn compute_sleep(
         &self,
         kernel: &Kernel,
         session_id: &str,
     ) -> Result<Response, KernelError> {
-        let req = SandboxSessionReq {
-            session_id: session_id.to_owned(),
-        };
-        if let Ok(out) = kernel
-            .call_service(services::SANDBOXES, "sleep_compute", Payload::json(&req)?)
-            .await
-        {
-            return payload_response(out);
+        let db = crate::workspace_broker::Store::new(self.state.storage());
+        let state = crate::workspace_broker::status(&db, session_id)
+            .map_err(|e| KernelError::plugin("workspace_owner", e))?;
+        if state.owner_kind != "container" {
+            self.demote(session_id, None, None).await?;
+            return self.compute_status(kernel, session_id).await;
         }
         match container_cf::sleep(&self.env, session_id).await {
             Ok(status) => json_response(&status, 200),
@@ -988,8 +906,13 @@ impl NachoSessionDo {
         let cursor = query_str(url, "epoch")
             .and_then(|v| v.parse().ok())
             .zip(query_str(url, "seq").and_then(|v| v.parse().ok()));
-        crate::workspace_broker::pull(&exec.broker, session_id, cursor)
-            .map_err(|e| KernelError::plugin("workspace_sync", e))
+        crate::workspace_broker::pull(
+            &exec.broker,
+            session_id,
+            cursor,
+            query_str(url, "after").as_deref(),
+        )
+        .map_err(|e| KernelError::plugin("workspace_sync", e))
     }
     async fn remote_changes(
         &self,
@@ -1020,32 +943,12 @@ impl NachoSessionDo {
             return json_response(&projected, 200);
         }
         let sql = self.state.storage().sql();
-        let tracker_ready = self.ensure_vfs_tracker(&sql);
         let receipt = workspace_commit::receipt(&sql, session_id)?;
-        let receipt_rev = receipt.as_ref().map(|r| r.revision.clone());
-        let clean_rev = if tracker_ready {
-            clean_vfs_revision(&sql, session_id)
-        } else {
-            None
-        };
-        let vfs_empty = receipt.is_none() && vfs_is_empty(&sql, session_id);
-        let ctx = ChangesContext {
-            session_id,
-            receipt_revision: receipt_rev.as_deref(),
-            clean_revision: clean_rev.as_deref(),
-            vfs_empty,
-        };
-        let (changes, became_clean) =
-            resolve_remote_changes_with(kernel, val, &ctx, |files, payload| {
-                workspace_commit::changes(receipt, files, payload)
-            })
-            .await?;
-        if tracker_ready
-            && became_clean
-            && let Some(rev) = receipt_rev.as_deref()
-        {
-            mark_vfs_clean(&sql, session_id, rev);
-        }
+        let delta = self
+            .journal_view(session_id, &url)
+            .await?
+            .unwrap_or_default();
+        let changes = workspace_commit::changes(receipt, delta, val)?;
         json_response(&changes, 200)
     }
 
@@ -1058,11 +961,7 @@ impl NachoSessionDo {
             session_id: session_id.to_owned(),
         };
         let output = kernel
-            .call_service(
-                services::WORKSPACE,
-                "snapshot",
-                Payload::json(&snapshot)?,
-            )
+            .call_service(services::WORKSPACE, "snapshot", Payload::json(&snapshot)?)
             .await?;
         payload_response(output)
     }
@@ -1100,11 +999,7 @@ impl NachoSessionDo {
         payload_response(output)
     }
 
-    async fn ui_action(
-        &self,
-        kernel: &Kernel,
-        req: &mut Request,
-    ) -> Result<Response, KernelError> {
+    async fn ui_action(&self, kernel: &Kernel, req: &mut Request) -> Result<Response, KernelError> {
         let action: nacho_contracts::ui::UiActionReq = read_json(req).await?;
         let input = client::input(req, action)?;
         let output = kernel
@@ -1391,7 +1286,10 @@ impl NachoSessionDo {
         self.remember_origin(req);
         let kernel = self.kernel().await?;
         if path == "/internal/orchestration/file" {
-            let exec = self.exec.get().ok_or_else(|| KernelError::plugin("unavailable", "No workspace"))?;
+            let exec = self
+                .exec
+                .get()
+                .ok_or_else(|| KernelError::plugin("unavailable", "No workspace"))?;
             return match exec.receive_file(body_payload(req).await?).await {
                 Ok(value) => json_response(&value, 200),
                 Err(error) => crate::peer_threads::error_json(error),
@@ -1432,6 +1330,20 @@ impl NachoSessionDo {
         if let Some(response) = webhooks::dispatch(self, req).await {
             return response;
         }
+        if self.role == Role::Session
+            && path == "/internal/workspace/demote"
+            && req.method().as_ref() == "POST"
+        {
+            let q: SandboxSessionReq = read_json(req).await?;
+            let generation = req
+                .headers()
+                .get("x-nacho-owner-epoch")
+                .map_err(worker_failure)?
+                .and_then(|s| s.parse().ok());
+            self.demote(&q.session_id, Some(&q.session_id), generation)
+                .await?;
+            return json_response(&json!({"ok":true}), 200);
+        }
         if self.role == Role::Session && path == "/internal/output-ticket" {
             return crate::output_ticket::resolve(&self.state, req);
         }
@@ -1451,7 +1363,9 @@ impl NachoSessionDo {
             let cmd = read_json(req).await?;
             return json_response(&self.alarms.apply(cmd).await?, 200);
         }
-        if self.role == Role::Pool && let Some(method) = path.strip_prefix("/pool/") {
+        if self.role == Role::Pool
+            && let Some(method) = path.strip_prefix("/pool/")
+        {
             return self.dispatch_pool_route(method, req).await;
         }
         if is_ui_path(&path) {
@@ -1575,7 +1489,9 @@ impl NachoSessionDo {
     ) -> Result<Response, KernelError> {
         match endpoint {
             "turn" | "turn/stream" | "resume" | "resume/stream" => {
-                self.turns.start_turn(kernel, session_id, endpoint, req).await
+                self.turns
+                    .start_turn(kernel, session_id, endpoint, req)
+                    .await
             }
             "attachments" if self.role == Role::Session => {
                 let part: crate::attachment_upload::UploadPart = read_json(req).await?;
@@ -1625,7 +1541,7 @@ impl DurableObject for NachoSessionDo {
             account_ready: Default::default(),
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),
-            vfs_tracker_ready: std::cell::Cell::new(false),
+
             orchestration_recovered: std::cell::Cell::new(false),
             origin,
             automations,
@@ -1682,15 +1598,21 @@ impl DurableObject for NachoSessionDo {
                 .restore(sql.clone())
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
         }
+        let idle = crate::deadline::within(alarm::ALARM_BUDGET_MS / 2, self.demote_idle()).await;
+        if !matches!(idle, Some(Ok(()))) {
+            worker::console_warn!("Idle workspace maintenance deferred");
+        }
+        let elapsed = (js_sys::Date::now() as u64).saturating_sub(now);
+        let remaining = alarm::ALARM_BUDGET_MS.saturating_sub(elapsed);
         let updates = self.updates.clone();
         let role = self.role;
         let outcome = self
             .alarms
-            .fire_with_idle_hook(|vm| {
+            .fire_with_idle_hook(remaining, |vm| {
                 if role == Role::Pool {
                     updates.idle_action_for_vm(&sql, vm, now)
                 } else {
-                    alarm::IdleAction::Stop
+                    alarm::IdleAction::Hold
                 }
             })
             .await
@@ -1770,8 +1692,7 @@ impl NachoSessionDo {
         intents: Vec<(String, Value)>,
     ) {
         let durable_loop_active = kernel.status().plugins.iter().any(|plugin| {
-            plugin.id == approval_resume::OWNER
-                && plugin.state == nacho_kernel::PluginState::Active
+            plugin.id == approval_resume::OWNER && plugin.state == nacho_kernel::PluginState::Active
         });
         for (session_id, payload) in intents {
             if !durable_loop_active {
@@ -1889,7 +1810,10 @@ async fn emit_alarm_timer(kernel: &Kernel, timer: ScheduleTimerReq) {
 #[cfg(target_arch = "wasm32")]
 async fn run_alarm_timers(kernel: Kernel, timers: Vec<ScheduleTimerReq>) {
     let _ = crate::deadline::within(alarm::ALARM_BUDGET_MS, async {
-        if timers.iter().any(|t| t.owner_plugin_id == "nacho.automations") {
+        if timers
+            .iter()
+            .any(|t| t.owner_plugin_id == "nacho.automations")
+        {
             hydrate_session_providers(&kernel).await;
         }
         for timer in timers {
@@ -1912,7 +1836,11 @@ pub(crate) async fn hydrate_session_providers(kernel: &Kernel) {
     );
     let overlay = crate::deadline::within(
         10_000,
-        kernel.call_service(services::STORAGE, "providers_overlay_refresh", overlay_payload),
+        kernel.call_service(
+            services::STORAGE,
+            "providers_overlay_refresh",
+            overlay_payload,
+        ),
     );
     let _ = futures_util::future::join(acp, overlay).await;
 }
@@ -1964,29 +1892,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn binary_conflicts_disable_clean_workspace_fast_path() {
-        let ctx = ChangesContext {
-            session_id: "s1",
-            receipt_revision: Some("rev-1"),
-            clean_revision: Some("rev-1"),
-            vfs_empty: true,
-        };
-        let dirty = json!({
-            "source": "boat_vm",
-            "files": {},
-            "deleted_files": [],
-            "conflicts": ["screenshot.png"],
-        });
-        assert!(!sandbox_has_no_dirty_paths(&dirty));
-        assert!(can_skip_workspace_diff(&dirty, &ctx).is_none());
-
-        let clean = json!({
-            "source": "boat_vm",
-            "files": {},
-            "deleted_files": [],
-            "conflicts": [],
-        });
-        assert!(sandbox_has_no_dirty_paths(&clean));
-        assert_eq!(can_skip_workspace_diff(&clean, &ctx).as_deref(), Some("rev-1"));
+    fn status_projection_excludes_file_contents() {
+        let payload = json!({"source":"overlay","files":{"secret":"content"}});
+        let response = project_changes_view(&payload, Some("status"), None);
+        assert!(response.is_some_and(|v| v.get("files").is_none()));
     }
 }

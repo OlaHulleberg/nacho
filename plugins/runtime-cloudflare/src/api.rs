@@ -969,8 +969,8 @@ fn forbidden_reason(body: &str) -> Option<String> {
 
 fn workspace_conflict_detail(body: &str) -> Option<String> {
     let value: Value = serde_json::from_str(body).ok()?;
-    let raw = value.get("error").and_then(Value::as_str)?.trim();
-    if !raw.contains("[workspace_conflict]") {
+    let raw = value.get("message").or_else(||value.get("error")).and_then(Value::as_str).unwrap_or("Workspace conflict").trim();
+    if value["code"] != "workspace_conflict" && !raw.contains("[workspace_conflict]") {
         return None;
     }
     let mut detail = raw;

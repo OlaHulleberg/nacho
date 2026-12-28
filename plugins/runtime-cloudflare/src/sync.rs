@@ -6,7 +6,7 @@ pub(crate) use pull::pull_changes;
 mod upload;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GetSessionProjectReq, GitDiffRes, GitStatusRes, LocalFsReadReq, LocalFsReadRes,
+    GetSessionProjectReq, GitDiffRes, GitStatusRes, LocalFsFullReadRes, LocalFsReadReq,
     LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
     ShellRunWithLimitsReq,
 };
@@ -29,6 +29,8 @@ const GIT_TIMEOUT_MS: u64 = 25_000;
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct RemoteChangesPayload {
     #[serde(default)]
+    next: Option<String>,
+    #[serde(default)]
     cursor: Option<(u64, u64)>,
     #[serde(default)]
     full: bool,
@@ -40,7 +42,11 @@ pub(crate) struct RemoteChangesPayload {
     pub deleted_files: Vec<String>,
 }
 
-async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Result<String, HostError> {
+async fn read_local_file<H: Host>(
+    host: &H,
+    root: &str,
+    path: &str,
+) -> Result<LocalFsFullReadRes, HostError> {
     let req = LocalFsReadReq {
         root: root.to_owned(),
         path: path.to_owned(),
@@ -48,9 +54,7 @@ async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Result<St
         end_line: None,
         full: true,
     };
-    call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &req)
-        .await
-        .map(|res| res.content)
+    call_json::<_, _, LocalFsFullReadRes>(host, services::FS_LOCAL, "read", &req).await
 }
 
 async fn run_git<H: Host>(host: &H, root: &str, command: &str) -> Result<String, HostError> {
@@ -83,7 +87,8 @@ async fn run_git_with_limit<H: Host>(
 }
 
 fn is_ephemeral_mount_path(root: &str) -> bool {
-    root.split(['/', '\\']).any(|part| part.starts_with(".mount_"))
+    root.split(['/', '\\'])
+        .any(|part| part.starts_with(".mount_"))
 }
 
 pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
@@ -198,8 +203,29 @@ pub(crate) async fn fetch_remote_changes<H: Host>(
     if let Some((epoch, seq)) = cursor {
         url.push_str(&format!("&epoch={epoch}&seq={seq}"));
     }
-    get_json_with_timeout::<_, RemoteChangesPayload>(host, config, &url, Some(CHANGES_TIMEOUT_MS))
-        .await
+    let mut out = get_json_with_timeout::<_, RemoteChangesPayload>(
+        host,
+        config,
+        &url,
+        Some(CHANGES_TIMEOUT_MS),
+    )
+    .await?;
+    while let Some(after) = out.next.take() {
+        let page_url = format!("{url}&after={}", encode_query_value(&after));
+        let page: RemoteChangesPayload =
+            get_json_with_timeout(host, config, &page_url, Some(CHANGES_TIMEOUT_MS)).await?;
+        if page.cursor != out.cursor || page.next.as_ref().is_some_and(|k| k <= &after) {
+            return Err(HostError::new(
+                "workspace_conflict",
+                "Workspace changed during pull",
+            ));
+        }
+        out.files.extend(page.files);
+        out.deleted_files.extend(page.deleted_files);
+        out.skipped.extend(page.skipped);
+        out.next = page.next;
+    }
+    Ok(out)
 }
 
 pub(crate) async fn remote_git_status<H: Host>(
@@ -261,9 +287,10 @@ where
     let response: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     crate::api::report_http_status(host, config, response.status).await;
     if !(200..300).contains(&response.status) {
-        return Err(HostError::new(
-            "cloudflare_http",
-            format!("GET {url} returned status {}", response.status),
+        return Err(crate::api::http_status_error(
+            url,
+            response.status,
+            &response.body,
         ));
     }
     serde_json::from_str(&response.body)

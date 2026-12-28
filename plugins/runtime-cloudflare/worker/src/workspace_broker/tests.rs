@@ -37,21 +37,20 @@ impl Broker<'_, Connection> {
                 head_seq: m.seq,
                 ..info.clone()
             };
-            self.activate(
-                Owner {
-                    kind,
-                    instance,
-                    info: &attached,
-                },
-                false,
-            )?;
+            self.activate(Owner {
+                kind,
+                instance,
+                info: &attached,
+            })?;
         }
         Ok(seed)
     }
 }
 fn setup() -> Result<Connection> {
     let db = Connection::open_in_memory().map_err(err)?;
-    db.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT,PRIMARY KEY(namespace,key));INSERT INTO kv VALUES('vfs:s','log','\"old\"')").map_err(err)?;
+    let b = Broker { db: &db, id: "s" };
+    b.ensure_state()?;
+    b.write("log", "old")?;
     Ok(db)
 }
 fn remote(epoch: u64, head_seq: u64) -> WorkspaceInfo {
@@ -119,13 +118,13 @@ fn behind_and_reordered_journal_drains_in_order() -> Result<()> {
     assert_eq!(b.status()?.mirror_seq, 0);
     b.apply_commit(&commit(1, None), &Blobs::new())?;
     assert_eq!(b.status()?.mirror_seq, 2);
-    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"new\""]);
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"new");
     assert_eq!(
         db.query("SELECT commit_id FROM workspace_commits ORDER BY seq", &[])?,
         ["1", "2"]
     );
     b.apply_commit(&commit(3, None), &Blobs::new())?;
-    assert!(db.query("SELECT value FROM kv", &[])?.is_empty());
+    assert!(b.lookup("log")?.is_none());
     Ok(())
 }
 #[test]
@@ -142,23 +141,23 @@ fn rollback_on_failed_mirror() -> Result<()> {
             .is_empty()
     );
     assert_eq!(b.status()?.head_seq, 0);
-    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"old\""]);
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"old");
     Ok(())
 }
 
 #[test]
-fn disk_adoption_does_not_clear_vfs_until_replay_succeeds() -> Result<()> {
+fn failed_replay_preserves_overlay() -> Result<()> {
     let db = setup()?;
     let b = Broker { db: &db, id: "s" };
     b.ensure_state()?;
-    b.adopt(owner(&remote(2, 1)))?;
+    b.attach_owner(owner(&remote(0, 0)))?;
     assert!(
         b.apply_commit(&commit(1, Some("bad")), &Blobs::new())
             .is_err()
     );
-    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"old\""]);
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"old");
     b.apply_commit(&commit(1, None), &Blobs::new())?;
-    assert!(db.query("SELECT value FROM kv", &[])?.is_empty());
+    assert!(b.lookup("log")?.is_none());
     Ok(())
 }
 
@@ -200,6 +199,24 @@ fn exercise(
     files::response(&q, v, "").map_err(err)
 }
 
+fn verify_upload(
+    b: &Broker<'_, Connection>,
+    engine: &mut nacho_workspace::WorkspaceEngine,
+) -> Result<()> {
+    exercise(b, engine, "commit", "laptop".into())?;
+    let backup = engine
+        .manifest()
+        .entries
+        .keys()
+        .find(|path| path.starts_with(".nacho/conflicts/laptop/") && path.ends_with("/log"))
+        .ok_or("missing preserved change")?;
+    assert_eq!(engine.fs.fs_read(backup).map_err(err)?, b"edited");
+    let delta = b.delta(Some((2, 2)), None)?.ok_or("delta")?;
+    assert_eq!(delta["cursor"], serde_json::json!([2, 3]));
+    assert_eq!(delta["files"], serde_json::json!({"log":"local"}));
+    Ok(())
+}
+
 #[test]
 fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
     let db = setup()?;
@@ -212,11 +229,11 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
     )
     .map_err(err)?;
     let seed = b.reserve(owner(&engine.info()))?.ok_or("seed")?;
-    assert_eq!(b.status()?.owner_kind, "attaching");
+    assert_eq!(b.status()?.owner_kind, "isolate");
     let key = &seed.entries["log"].hash;
     engine.cas.put(key, &b.blob(key)?).map_err(err)?;
     let attached = engine.attach(seed.epoch, Some(seed)).map_err(err)?;
-    b.activate(owner(&attached), false)?;
+    b.activate(owner(&attached))?;
     assert_eq!(attached.epoch, 2);
     let mut tool = |op| exercise(&b, &mut engine, op, serde_json::Value::Null);
     tool("write_file")?;
@@ -224,27 +241,20 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
     assert_eq!(tool("read_file")?.content.as_deref(), Some("edited"));
     assert_eq!(tool("stat")?.file_sizes["log"], 6);
     assert_eq!(tool("list_files")?.listed, ["log"]);
-    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"edited\""]);
-    exercise(&b, &mut engine, "commit", "laptop".into())?;
-    let backup = engine
-        .manifest()
-        .entries
-        .keys()
-        .find(|path| path.starts_with(".nacho/conflicts/laptop/") && path.ends_with("/log"))
-        .ok_or("missing preserved change")?;
-    assert_eq!(engine.fs.fs_read(backup).map_err(err)?, b"edited");
-    let delta = b.delta(Some((2, 2)))?.ok_or("delta")?;
-    assert_eq!(delta["cursor"], serde_json::json!([2, 3]));
-    assert_eq!(delta["files"], serde_json::json!({"log":"local"}));
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"edited");
+    verify_upload(&b, &mut engine)?;
     exercise(&b, &mut engine, "delete_file", serde_json::Value::Null)?;
     assert_eq!(
-        b.delta(Some((2, 3)))?.ok_or("delta")?["deleted_files"],
+        b.delta(Some((2, 3)), None)?.ok_or("delta")?["deleted_files"],
         serde_json::json!(["log"])
     );
-    assert!(
-        db.query("SELECT value FROM kv WHERE key='log'", &[])?
-            .is_empty()
-    );
+    assert!(b.lookup("log")?.is_none());
+    b.demote(2)?;
+    assert_eq!(b.status()?.epoch, 3);
+    let sparse = b.delta(None, None)?.ok_or("overlay")?;
+    assert_eq!(sparse["full"], false);
+    assert_eq!(sparse["deleted_files"], serde_json::json!(["log"]));
+    assert!(b.apply_commit(&commit(5, None), &Blobs::new()).is_err());
     Ok(())
 }
 
@@ -252,6 +262,11 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
 fn session_gates_allow_sibling_concurrency_and_serialize_same_session() -> Result<()> {
     use futures_util::FutureExt;
     let gates = SessionGates::default();
+    let command = gates
+        .execution("root")
+        .now_or_never()
+        .ok_or("command blocked")?;
+    assert!(gates.idle("root").is_none());
     let g_root = gates.lock("root").now_or_never().ok_or("root unlocked")?;
     let g_child = gates
         .lock("isolated-child")
@@ -266,5 +281,69 @@ fn session_gates_allow_sibling_concurrency_and_serialize_same_session() -> Resul
         .ok_or("root gate did not release")?;
     drop(g_root2);
     drop(g_child);
+    drop(command);
+    assert!(gates.idle("root").is_some());
+    Ok(())
+}
+
+#[test]
+fn interrupted_attach_keeps_overlay_and_recovers_missing_paths() -> Result<()> {
+    let db = setup()?;
+    db.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT);
+        CREATE TABLE vfs_clean_state(session_id TEXT);
+        CREATE TRIGGER vfs_dirty_on_delete AFTER DELETE ON kv BEGIN DELETE FROM vfs_clean_state; END;
+        UPDATE workspace_state SET owner_kind='attaching',owner_instance_id='old';
+        INSERT INTO kv VALUES('workspace_receipts','s','{\"files\":{\"gone\":{},\"log\":{}},\"deleted_files\":[\"removed\"]}');
+        INSERT INTO kv VALUES('vfs:s','extra','\"kept\"');
+        INSERT INTO workspace_commits VALUES('s',1,1,0,'x','a','r',0,'[{\"path\":\"deleted\",\"entry\":null}]')").map_err(err)?;
+    migration::migrate_overlay(&db)?;
+    migration::migrate_overlay(&db)?;
+    let b = Broker { db: &db, id: "s" };
+    let status = b.status()?;
+    assert_eq!(status.owner_kind, "isolate");
+    assert_eq!(status.epoch, 2);
+    assert!(status.owner_instance_id.is_none());
+    assert_eq!(b.manifest()?.entries.len(), 2);
+    let mut paths = b.deleted()?;
+    paths.sort();
+    assert_eq!(paths, ["deleted", "gone", "removed"]);
+    Ok(())
+}
+
+#[test]
+fn sparse_pages_cover_more_than_eight_mib() -> Result<()> {
+    let db = setup()?;
+    let b = Broker { db: &db, id: "s" };
+    let text = "x".repeat(1024 * 1024);
+    for i in 0..9 {
+        b.write(&format!("f{i}"), &text)?;
+    }
+    let first = b.delta(None, None)?.ok_or("page")?;
+    let key = first["next"].as_str().ok_or("next")?;
+    let second = b.delta(None, Some(key))?.ok_or("second")?;
+    assert!(second["next"].is_null());
+    let one = first["files"].as_object().ok_or("files")?;
+    let two = second["files"].as_object().ok_or("files")?;
+    assert!(one.keys().all(|k| !two.contains_key(k)));
+    assert_eq!(one.len() + two.len(), 10);
+    Ok(())
+}
+
+#[test]
+fn isolate_snapshot_wins_over_stale_vm_entries() -> Result<()> {
+    let db = setup()?;
+    let b = Broker { db: &db, id: "s" };
+    b.write("removed", "stale")?;
+    db.execute_batch(
+        "CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT);
+        CREATE TABLE vfs_versions(session_id TEXT,version INTEGER);
+        INSERT INTO vfs_versions VALUES('s',2);
+        INSERT INTO kv VALUES('vfs:s','log','\"updated\"')",
+    )
+    .map_err(err)?;
+    migration::migrate_overlay(&db)?;
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"updated");
+    assert_eq!(b.deleted()?, ["removed"]);
+    assert!(b.lookup("removed")?.is_none());
     Ok(())
 }

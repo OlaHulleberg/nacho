@@ -15,55 +15,82 @@ const hooks = registerHooks({
 const {SandboxContainer} = await import("../entry.mjs");
 hooks.deregister();
 
-test("sleep flushes only new blobs; wake restores the journal before exec; legacy skips v2", async () => {
-  const objects = new Map(), uploads = [], events = [];
-  const bucket = {
-    get: key => objects.has(key) ? new Response(objects.get(key)) : null,
-    head: key => objects.has(key),
-    put(key, bytes) { objects.set(key, bytes); if (key.includes("/blobs/")) uploads.push(key); }
+test("sleep waits for the session to fence the owner before destroying the VM", async () => {
+  const events = [];
+  let status = 500;
+  let queued;
+  const sessions = {
+    idFromName: id => id,
+    idFromString: id => id,
+    get: id => ({async fetch(url, init) {
+      assert.equal(id, "root");
+      assert.equal(init.headers["x-nacho-owner-epoch"],"2");
+      assert.equal(new URL(url).pathname, "/internal/workspace/demote");
+      assert.equal(init.headers["x-nacho-session-id"], "s");
+      if (status === 200) {
+        assert.ok((await send("/ws/v2/commit")).ok);
+        assert.ok((await send("/ws/v2/blob/"+"b".repeat(64),"GET")).ok);
+        queued = Promise.all([send("/exec"),send("/ws/v2/blob/"+"a".repeat(64),"PUT")]);
+        await new Promise(resolve => setTimeout(resolve,5));
+        assert.ok(!events.includes("/exec") && !events.some(p=>p.startsWith("/ws/v2/blob/a")));
+      }
+      events.push("demote");
+      return new Response(null, {status});
+    }}),
   };
-  let legacy = false, epoch = 0, seq = 0;
-  const info = () => ({epoch, head_seq:seq});
   const container = {
     running:false,
-    start() { this.running = true; epoch = seq = 0; },
+    start() { this.running = true; },
     destroy() { events.push("destroy"); this.running = false; },
     getTcpPort() { return this; },
     async fetch(request) {
       const path = new URL(request.url).pathname;
       events.push(path);
-      if (path === "/health") return Response.json({boot_id:"boot",capabilities:legacy?[]:["workspace_v2"]});
-      if (path.startsWith("/storage/")) return new Response(null,{status:204});
-      if (path === "/ws/v2/attach") epoch = 2;
-      if (path === "/ws/v2/commit") seq++;
-      if (path === "/ws/v2/checkpoint") {
-        const from = await request.json();
-        const base = from.epoch ? null : {epoch,seq:0,entries:{}};
-        return Response.json({info:info(),base,commits:seq>from.seq?[{seq,changes:[{entry:{hash:String(seq)}}]}]:[]});
-      }
-      if (path.startsWith("/ws/v2/blob/")) return new Response("data");
-      if (path === "/ws/v2/restore") {
-        const {base,commits} = await request.json();
-        epoch = base.epoch;
-        assert.deepEqual(commits.map(c=>c.seq),[1,2]);
-        seq = 2;
-      }
-      return Response.json(info());
+      if (path === "/health") return Response.json({boot_id:"boot", capabilities:["workspace_v2"]});
+      return Response.json({epoch:2,boot_id:"boot"});
     }
   };
   const ctx = {container,blockConcurrencyWhile:fn=>fn(),storage:{get(){},put(){},setAlarm(){}}};
-  const owner = new SandboxContainer(ctx,{NACHO_STORAGE:bucket});
-  const send = path => owner.fetch(new Request("https://test"+path,{headers:{"x-nacho-session-id":"s"}}));
+  const owner = new SandboxContainer(ctx,{NACHO_SESSION:sessions});
+  const send = (path,method="POST") => owner.fetch(new Request("https://test"+path,{method,headers:{"x-nacho-session-id":"s","x-nacho-owner-do":"root","x-nacho-owner-epoch":"2"}}));
   await send("/ws/v2/attach");
-  await send("/ws/v2/commit");
+  owner.owner = null;
+  await assert.rejects(owner.alarm(), /missing verified workspace owner/);
+  assert.ok(container.running);
+  await send("/ws/v2/info");
+  await assert.rejects(owner.alarm(), /handoff failed/);
+  assert.ok(container.running);
+  status = 200;
   await owner.alarm();
-  assert.deepEqual(uploads,["sessions/s/ws/blobs/1","sessions/s/ws/blobs/2"]);
-  assert.deepEqual(await (await send("/exec")).json(),{epoch:2,head_seq:2});
-  assert.deepEqual(events.slice(-2),["/ws/v2/restore","/exec"]);
-  legacy = true;
-  container.destroy();
-  events.length = 0;
-  await send("/health");
-  await owner.alarm();
-  assert.ok(!events.some(path=>path.startsWith("/ws/v2/")));
+  assert.ok((await queued).every(response=>response.ok));
+  assert.ok(events.indexOf("destroy") < events.indexOf("/exec"));
+  assert.ok(events.indexOf("destroy") < events.findIndex(p=>p.startsWith("/ws/v2/blob/a")));
+});
+
+test("a restarted DO cannot demote a replacement boot using an earlier attachment", async () => {
+  const storage = new Map();
+  let boot = "A";
+  let ready;
+  const container = {
+    running: true,
+    getTcpPort() { return this; },
+    fetch() { return Response.json({epoch:2, boot_id:boot}); },
+    destroy() { assert.fail("replacement boot destroyed"); },
+  };
+  const ctx = {
+    container,
+    blockConcurrencyWhile(fn) { ready = fn(); },
+    storage: {get:key=>storage.get(key), put:(key,value)=>storage.set(key,value),setAlarm(){}},
+  };
+  const env = {NACHO_SESSION:{idFromString(){ assert.fail("stale demotion callback"); }}};
+  const original = new SandboxContainer(ctx,env);
+  await ready;
+  await original.fetch(new Request("https://test/ws/v2/attach",{method:"POST",headers:{
+    "x-nacho-session-id":"s","x-nacho-owner-do":"root","x-nacho-owner-epoch":"2",
+  }}));
+  assert.equal(storage.get("workspace-owner").boot_id,"A");
+  boot = "B";
+  const restarted = new SandboxContainer(ctx,env);
+  await ready;
+  await assert.rejects(restarted.alarm(), /retiring workspace changed/);
 });

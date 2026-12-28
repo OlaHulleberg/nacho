@@ -73,7 +73,7 @@ async fn timer_wakes_a_thread_only_when_code_requests_it() {
         if (event.source !== 'timer') throw Error('wrong event');
         const {thread_id, run_count} = event.payload;
         const latest = run_count === 1 ? 'old' : 'new';
-        const previous = fs.read('headlines');
+        const previous = await fs.read('headlines');
         if (previous === latest) return 'unchanged';
         fs.write('headlines', latest);
         console.log('not a prompt');

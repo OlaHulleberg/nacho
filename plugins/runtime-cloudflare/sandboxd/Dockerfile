@@ -47,7 +47,7 @@ RUN git config --system user.name Nacho \
     && git config --system push.autoSetupRemote true \
     && git config --system init.defaultBranch main \
     && git config --global init.defaultBranch main
-RUN mkdir -p /workspace /cache/cargo /persist
+RUN mkdir -p /workspace /cache/cargo /persist /home/user && ln -s /workspace /home/user/workspace
 ENV NACHO_SANDBOX_PORT=8080 \
     NACHO_WORKSPACE_DIR=/workspace \
     NACHO_PERSIST_DIR=/persist \

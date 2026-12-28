@@ -71,6 +71,13 @@ impl Owner {
         }))
     }
 
+    pub(crate) fn internal_handoff(&self, plan: &Option<Plan>, caller: &Caller) -> bool {
+        caller.plugin_id() == Some("nacho.sandbox-boat")
+            && plan.as_ref().is_some_and(|p| {
+                matches!(p.action, Action::Work) && self.retiring.try_lock(&p.vm).is_none()
+            })
+    }
+
     pub async fn run(
         self: &Arc<Self>,
         plan: Option<Plan>,

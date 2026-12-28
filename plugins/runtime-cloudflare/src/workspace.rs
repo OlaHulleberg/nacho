@@ -8,15 +8,22 @@ pub type Files = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
-    sha256: String,
+    pub(crate) sha256: String,
     size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<u32>,
 }
 
 impl Stamp {
     pub fn new(content: &str) -> Self {
+        Self::with_mode(content, None)
+    }
+
+    pub fn with_mode(content: &str, mode: Option<u32>) -> Self {
         Self {
             sha256: hex_lower(Sha256::digest(content.as_bytes())),
             size: content.len(),
+            mode: mode.map(|m| if m & 0o111 == 0 { 0o100644 } else { 0o100755 }),
         }
     }
 }
@@ -150,10 +157,8 @@ pub fn normalize_github_origin(raw: &str) -> Option<String> {
 }
 
 pub fn valid_path(path: &str) -> bool {
-    !path.contains(['\\', '\0'])
-        && !path
-            .split('/')
-            .any(|p| matches!(p, "" | "." | ".." | ".git"))
+    nacho_contracts::workspace::normalize_workspace_path(path)
+        .is_some_and(|v| v == path && !v.split('/').any(|s| s == ".git"))
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {

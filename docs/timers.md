@@ -34,7 +34,7 @@ const urls = [...new Set(Array.from(
   text.matchAll(/^## .*\]\(<(https?:\/\/[^>]+)>\)$/gm), m => m[1]
 ))];
 if (!urls.length) return;
-const previous = fs.read(path);
+const previous = await fs.read(path);
 const seen = new Set(previous ? JSON.parse(previous) : []);
 const fresh = urls.filter(url => !seen.has(url));
 if (!fresh.length) return;

@@ -79,3 +79,41 @@ fn lazy_shell_tracks_edits_to_unloaded_files() {
     let requested = runner.requests.lock().unwrap().clone();
     assert_eq!(requested, vec![vec!["README.md".to_owned()]]);
 }
+
+#[test]
+fn host_redirect_requires_real_filesystem() {
+    assert!(super::command_needs_container("echo saved > /persist/result").is_some());
+    assert!(super::command_needs_container("cat /custom/mount/file").is_some());
+    for option in ["-o /tmp/out", "--output=/etc/out", "-O --output-dir /tmp"] {
+        assert!(
+            super::command_needs_container(&format!("curl {option} https://example.org")).is_some()
+        );
+    }
+    assert!(super::command_needs_container("curl -o /workspace/out https://example.org").is_none());
+    assert!(super::command_needs_container("echo saved > /workspace/result").is_none());
+}
+
+#[test]
+fn expanded_host_operands_are_not_pattern_text() {
+    let runner = LazyRunner::new(BTreeMap::new());
+    for cmd in [
+        "sed -n '/start/,/end/p' f",
+        "grep -rn '/api/v1' src",
+        "echo /api",
+        "cut -d / -f1",
+        "echo /etc | xargs echo",
+        "awk '/foo/' f",
+    ] {
+        assert_eq!(super::command_needs_container(cmd), None);
+    }
+    for cmd in [
+        "OUT=/persist/result; echo saved > $OUT",
+        "F=/etc/hosts; cat $F",
+        "rg --files /etc",
+        "echo /etc/hosts | xargs cat",
+        "echo hosts | xargs -I{} cat /etc/{}",
+        "echo x > /workspace/../persist/result",
+    ] {
+        assert_eq!(runner.run(cmd).missing_command.as_deref(), Some("host-fs"));
+    }
+}

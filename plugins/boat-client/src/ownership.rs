@@ -184,6 +184,77 @@ impl Scope {
         })
     }
 
+    pub async fn discard<H: Host>(
+        &self,
+        host: &H,
+        cfg: &Connection,
+        id: &str,
+    ) -> Result<(), HostError> {
+        let mut journal = Journal::default();
+        journal.refresh(host, &self.stream).await?;
+        if !matches!(&journal.state, State::Bound(vm) if vm==id) {
+            return Err(mismatch());
+        }
+        if let Some(record) = self.verify_binding(host, cfg, &mut journal, id).await?
+            && !crate::lease::is_stopping_state(&record.state)
+        {
+            return Err(mismatch());
+        }
+        if !journal
+            .compare_exchange(host, &self.stream, State::Discarding(id.into()))
+            .await?
+        {
+            return Err(mismatch());
+        }
+        self.finish_discard(host, cfg, &mut journal, id).await
+    }
+
+    async fn finish_discard(
+        &self,
+        host: &impl Host,
+        cfg: &Connection,
+        journal: &mut Journal,
+        id: &str,
+    ) -> Result<(), HostError> {
+        if let Some(record) = get_verified(host, cfg, &self.labels, id).await? {
+            if !crate::lease::is_stopping_state(&record.state) {
+                if !journal
+                    .compare_exchange(host, &self.stream, State::Bound(id.into()))
+                    .await?
+                {
+                    return Err(mismatch());
+                }
+                return Err(HostError::new(
+                    "boat_discard_aborted",
+                    "VM left stopping state before discard",
+                ));
+            }
+            let response = crate::http::send_with_confirmation(
+                host,
+                cfg,
+                BoatCall {
+                    method: "DELETE",
+                    path: &format!("/sandboxes/{id}"),
+                    body: None,
+                    idem_key: None,
+                    timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
+                },
+                Some(id),
+            )
+            .await?;
+            if !(200..300).contains(&response.status) && response.status != 404 {
+                return Err(map_http_error(response.status, &response.body));
+            }
+        }
+        if !journal
+            .compare_exchange(host, &self.stream, State::Vacant)
+            .await?
+        {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
     pub async fn inspect<H: Host>(
         &self,
         host: &H,
@@ -296,11 +367,11 @@ impl Scope {
         Ok(Some(record))
     }
 
-    fn create_claim(&self, body: &Value) -> State {
+    fn create_claim(&self, body: &Value, epoch: u64) -> State {
         let idempotency_key = if self.labels["nacho_role"] == "workspace" {
-            digest(format!("{}:{}", self.stream, body["type"]))
+            digest(format!("{}:{epoch}:{}", self.stream, body["type"]))
         } else {
-            digest(&self.stream)
+            digest(format!("{}:{epoch}", self.stream))
         };
         State::Creating {
             deadline_ms: now_epoch_ms().saturating_add(DEFAULT_BOAT_TIMEOUT_MS + 5_000),
@@ -318,6 +389,11 @@ impl Scope {
         let mut journal = Journal::default();
         loop {
             journal.refresh(host, &self.stream).await?;
+            if let State::Discarding(id) = &journal.state {
+                let id = id.clone();
+                self.finish_discard(host, cfg, &mut journal, &id).await?;
+                continue;
+            }
             if let State::Creating { deadline_ms, .. } = &journal.state
                 && now_epoch_ms() < *deadline_ms
             {
@@ -352,7 +428,7 @@ impl Scope {
                     "Cannot verify previous Boat VM or create outcome",
                 ));
             }
-            let pending = self.create_claim(&body);
+            let pending = self.create_claim(&body, journal.epoch);
             if journal
                 .compare_exchange(host, &self.stream, pending)
                 .await?
@@ -490,6 +566,20 @@ mod tests {
         }
         row["orgId"] = json!("beta");
         assert!(verified(&row, &cfg, scope.labels(), "vm1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_uses_new_idempotency_key() -> Result<(), HostError> {
+        let scope = block_on(Scope::new(&Fake, &config(), Some("s")))?;
+        let key = |epoch| match scope.create_claim(&json!({"type":"small"}), epoch) {
+            State::Creating {
+                idempotency_key, ..
+            } => idempotency_key,
+            _ => String::new(),
+        };
+        assert_eq!(key(1), key(1));
+        assert_ne!(key(1), key(4));
         Ok(())
     }
 

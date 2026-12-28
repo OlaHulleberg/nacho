@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use nacho_contracts::exec::RepoHydration;
+use nacho_contracts::exec::{RepoHydration, hydration_branch, hydration_oid, hydration_remote};
 use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use serde_json::json;
 
@@ -9,13 +9,9 @@ use crate::host::{Host, HostError};
 use crate::hydrate::checked_output;
 use crate::manifest::WORKSPACE_ROOT;
 
-const HYDRATE_SCRIPT: &str = r#"set -eu
+pub(crate) const HYDRATE_SCRIPT: &str = r#"set -efu
 ws="$NACHO_HYDRATE_WS"
 mkdir -p "$ws" /home/user/.nacho
-if [ -e "$ws/.git" ]; then
-  printf 'already_hydrated\n'
-  exit 0
-fi
 remote="${NACHO_GIT_REMOTE_URL:-${NACHO_HYDRATE_REMOTE:-}}"
 origin="${NACHO_GIT_CANONICAL_URL:-$remote}"
 branch="${NACHO_HYDRATE_BRANCH:-}"
@@ -27,28 +23,43 @@ if [ -z "$remote" ] && [ -z "$bundle" ]; then
   exit 0
 fi
 stage=$(mktemp -d /home/user/.nacho/clone.XXXXXX)
+pin_root="refs/nacho/hydrate/${stage##*/}"
+pins=""
+clear_pins() {
+  for oid in $pins; do
+    git -C "$stage" update-ref --no-deref -d "$pin_root/$oid" "$oid" || true
+  done
+  pins=""
+}
 cleanup() {
-  rm -rf "$stage"
-  if [ -n "$bundle" ]; then rm -f "$bundle"; fi
-  if [ -n "$patch" ]; then rm -f "$patch"; fi
+  clear_pins
+  if [ "$stage" != "$ws" ]; then rm -rf "$stage"; fi
+  if [ -n "$bundle" ]; then rm -f -- "$bundle"; fi
+  if [ -n "$patch" ]; then rm -f -- "$patch"; fi
 }
 trap cleanup EXIT
 clone_once() {
   rm -rf "$stage"
   mkdir -p "$stage"
   if [ -n "$bundle" ]; then
-    git clone "$bundle" "$stage"
-    return 0
+    git -C "$stage" init -q
+    return $?
   fi
   if [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
-    if git clone --depth 1 --no-tags --single-branch --branch "$branch" -- "$remote" "$stage"; then
+    if git clone --depth 50 --no-tags --single-branch --branch "$branch" -- "$remote" "$stage"; then
       return 0
     fi
     rm -rf "$stage"
     mkdir -p "$stage"
   fi
-  git clone --depth 1 --no-tags -- "$remote" "$stage"
+  git clone --depth 50 --no-tags -- "$remote" "$stage"
 }
+existing=0
+if [ -e "$ws/.git" ]; then
+  rmdir "$stage"
+  stage="$ws"
+  existing=1
+else
 cloned=0
 for attempt in 1 2 3; do
   if clone_once; then
@@ -62,29 +73,67 @@ done
 if [ "$cloned" -ne 1 ]; then
   exit 1
 fi
-if [ -n "$origin" ]; then
+fi
+if [ -n "$remote" ]; then
   if git -C "$stage" remote get-url origin >/dev/null 2>&1; then
-    git -C "$stage" remote set-url origin "$origin"
+    git -C "$stage" remote set-url -- origin "$remote"
   else
-    git -C "$stage" remote add origin "$origin"
+    git -C "$stage" remote add -- origin "$remote"
   fi
 elif [ -n "$bundle" ]; then
   git -C "$stage" remote remove origin >/dev/null 2>&1 || true
 fi
+if [ "$existing" = 0 ] && [ -n "$bundle" ] && [ -n "$remote" ]; then
+  git -C "$stage" fetch --depth 50 --no-tags -- origin '+refs/heads/*:refs/remotes/origin/*'
+fi
+prerequisites="${NACHO_HYDRATE_PREREQUISITES:-}"
+if [ -n "$bundle" ]; then
+  header=$(LC_ALL=C sed -n '/^$/q;s/^-\([[:xdigit:]]\{40\}\) .*/\1/p' "$bundle")
+  prerequisites="$prerequisites $header"
+fi
+for oid in $prerequisites; do
+  pins="$pins $oid"
+  if git -C "$stage" cat-file -e "$oid" 2>/dev/null; then
+    git -C "$stage" update-ref --no-deref "$pin_root/$oid" "$oid"
+  else
+    git -C "$stage" fetch --no-tags -- origin "$oid:$pin_root/$oid"
+  fi
+done
+if [ -n "$bundle" ]; then
+  heads=$(git -C "$stage" bundle unbundle "$bundle")
+  if [ -z "$commit" ]; then
+    ref=HEAD
+    if [ -n "$branch" ] && [ "$branch" != HEAD ]; then ref="refs/heads/$branch"; fi
+    commit=$(printf '%s\n' "$heads" | awk -v ref="$ref" '$2==ref { print $1; exit }')
+    [ -n "$commit" ] || exit 1
+  fi
+fi
 if [ -n "$commit" ]; then
   if ! git -C "$stage" cat-file -e "${commit}^{commit}" 2>/dev/null; then
-    git -C "$stage" fetch --depth 1 --no-tags origin "$commit" || git -C "$stage" fetch --no-tags origin "$commit"
+    git -C "$stage" fetch --depth 50 --no-tags -- origin "$commit" || git -C "$stage" fetch --no-tags -- origin "$commit"
   fi
   if [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
-    git -C "$stage" checkout --force -B "$branch" "$commit"
+    git -C "$stage" checkout --force -B "$branch" "$commit" --
   else
-    git -C "$stage" checkout --force --detach "$commit"
+    git -C "$stage" checkout --force --detach "$commit" --
   fi
 elif [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
-  git -C "$stage" checkout --force "$branch"
+  if [ "$existing" = 1 ] && [ -n "$origin" ]; then
+    git -C "$stage" fetch --depth 50 --no-tags -- origin "refs/heads/$branch"
+    git -C "$stage" checkout --force -B "$branch" FETCH_HEAD --
+  else
+    git -C "$stage" checkout --force "$branch" --
+  fi
+fi
+if [ -n "$origin" ]; then
+  git -C "$stage" remote set-url -- origin "$origin"
 fi
 if [ -n "$patch" ]; then
-  git -C "$stage" apply --whitespace=nowarn "$patch"
+  if git -C "$stage" apply --check "$patch"; then
+    git -C "$stage" apply --whitespace=nowarn "$patch"
+  else
+    git -C "$stage" apply --reverse --check "$patch"
+  fi
 fi
 set_default() {
   if ! git -C "$stage" config --get "$1" >/dev/null 2>&1; then
@@ -100,6 +149,11 @@ if git -C "$stage" config --get remote.origin.url >/dev/null 2>&1; then
     set_default "branch.${cur_branch}.remote" origin
     set_default "branch.${cur_branch}.merge" "refs/heads/${cur_branch}"
   fi
+fi
+clear_pins
+if [ "$existing" = 1 ]; then
+  printf 'already_hydrated\n'
+  exit 0
 fi
 python3 -I -c 'import os,shutil,sys
 src,dst=sys.argv[1],sys.argv[2]
@@ -117,14 +171,17 @@ pub(crate) fn repo_key(
     access: Option<&WorkspaceGitAccessRes>,
 ) -> Option<String> {
     if let Some(h) = hydration {
-        if h.bundle_base64.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            return Some(format!(
-                "bundle:{}:{}",
-                h.branch.as_deref().unwrap_or_default(),
-                h.commit.as_deref().unwrap_or_default()
+        if h.bundle_base64.is_some() || h.patch.is_some() || !h.prerequisites.is_empty() {
+            return Some(nacho_boat_client::ownership::digest(
+                serde_json::to_vec(h).ok()?,
             ));
         }
-        if let Some(remote) = h.remote_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(remote) = h
+            .remote_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(format!(
                 "remote:{remote}:{}:{}",
                 h.branch.as_deref().unwrap_or_default(),
@@ -191,26 +248,63 @@ async fn stage_temp_file(
     Ok(path)
 }
 
-pub(crate) async fn ensure_hydrated(
+fn source_env(h: &RepoHydration, env: &mut BTreeMap<String, String>) -> Result<(), HostError> {
+    if h.prerequisites.iter().any(|s| !hydration_oid(s))
+        || h.branch.as_deref().is_some_and(|s| !hydration_branch(s))
+        || h.commit.as_deref().is_some_and(|s| !hydration_oid(s))
+        || h.remote_url
+            .as_deref()
+            .is_some_and(|s| !hydration_remote(s))
+    {
+        return Err(HostError::new(
+            "invalid_hydration",
+            "Invalid repository source",
+        ));
+    }
+    env.insert(
+        "NACHO_HYDRATE_PREREQUISITES".into(),
+        h.prerequisites.join(" "),
+    );
+    if let Some(remote) = h
+        .remote_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env.insert("NACHO_HYDRATE_REMOTE".to_owned(), remote.to_owned());
+    }
+    if let Some(branch) = h.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        env.insert("NACHO_HYDRATE_BRANCH".to_owned(), branch.to_owned());
+    }
+    if let Some(commit) = h.commit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        env.insert("NACHO_HYDRATE_COMMIT".to_owned(), commit.to_owned());
+    }
+    Ok(())
+}
+
+async fn hydration_env(
     host: &impl Host,
     cfg: &BoatConfig,
     vm: &str,
     hydration: Option<&RepoHydration>,
     base_env: &BTreeMap<String, String>,
-) -> Result<bool, HostError> {
+) -> Result<BTreeMap<String, String>, HostError> {
     let mut env = base_env.clone();
+    env.retain(|key, _| !key.starts_with("NACHO_HYDRATE_"));
+    for name in ["NACHO_GIT_REMOTE_URL", "NACHO_GIT_CANONICAL_URL"] {
+        if env.get(name).is_some_and(|s| !hydration_remote(s)) {
+            return Err(HostError::new("invalid_hydration", "Invalid remote URL"));
+        }
+    }
     env.insert("NACHO_HYDRATE_WS".to_owned(), WORKSPACE_ROOT.to_owned());
     if let Some(h) = hydration {
-        if let Some(remote) = h.remote_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            env.insert("NACHO_HYDRATE_REMOTE".to_owned(), remote.to_owned());
-        }
-        if let Some(branch) = h.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            env.insert("NACHO_HYDRATE_BRANCH".to_owned(), branch.to_owned());
-        }
-        if let Some(commit) = h.commit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            env.insert("NACHO_HYDRATE_COMMIT".to_owned(), commit.to_owned());
-        }
-        if let Some(bundle) = h.bundle_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        source_env(h, &mut env)?;
+        if let Some(bundle) = h
+            .bundle_base64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let path = stage_temp_file(
                 host,
                 cfg,
@@ -239,6 +333,17 @@ pub(crate) async fn ensure_hydrated(
             env.insert("NACHO_HYDRATE_PATCH_PATH".to_owned(), path);
         }
     }
+    Ok(env)
+}
+
+pub(crate) async fn ensure_hydrated(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    vm: &str,
+    hydration: Option<&RepoHydration>,
+    base_env: &BTreeMap<String, String>,
+) -> Result<bool, HostError> {
+    let env = hydration_env(host, cfg, vm, hydration, base_env).await?;
     let command = crate::api::helper_path_command(HYDRATE_SCRIPT, &env);
     let out = client::run_command(
         host,

@@ -25,6 +25,8 @@ pub enum ComputeTier {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoHydration {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prerequisites: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,10 +239,74 @@ impl ExecStreams {
 fn legacy_exec_roundtrip() -> serde_json::Result<()> {
     use serde_json::{from_value, json, to_value};
     let req: ExecRequest = from_value(json!({"session_id":"s","code":"true"}))?;
-    let res: ExecResult = from_value(json!({"stdout":"","stderr":"","exit_code":0,"backend_used":"local"}))?;
+    let res: ExecResult =
+        from_value(json!({"stdout":"","stderr":"","exit_code":0,"backend_used":"local"}))?;
     for value in [to_value(req)?, to_value(res)?] {
         assert!(value.get("workspace_epoch").is_none());
         assert!(value.get("workspace_head_seq").is_none());
     }
     Ok(())
+}
+
+pub const MAX_COMMAND_TIMEOUT_MS: u64 = 1_800_000;
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = MAX_COMMAND_TIMEOUT_MS / 1000;
+
+pub fn hydration_oid(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn hydration_branch(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value != "@"
+        && !value.ends_with('.')
+        && !value.contains("..")
+        && !value.contains("@{")
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || "~^:?*[\\ ".contains(c))
+        && value
+            .split('/')
+            .all(|s| !s.is_empty() && !s.starts_with('.') && !s.ends_with(".lock"))
+}
+
+pub fn hydration_remote(value: &str) -> bool {
+    let Some(("http" | "https" | "ssh", rest)) = value.split_once("://") else {
+        return false;
+    };
+    if rest
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || "\\?#".contains(c))
+    {
+        return false;
+    }
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    let host = authority
+        .split_once('@')
+        .map_or(authority, |(_, host)| host);
+    if path.is_empty() || host.starts_with('-') || host.is_empty() {
+        return false;
+    }
+    if host.starts_with('[') {
+        return host.parse::<std::net::SocketAddrV6>().is_ok()
+            || host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .is_some_and(|h| h.parse::<std::net::Ipv6Addr>().is_ok());
+    }
+    let name = match host.split_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() => name,
+        Some(_) => return false,
+        None => host,
+    };
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }

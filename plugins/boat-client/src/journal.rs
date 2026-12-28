@@ -16,6 +16,7 @@ pub enum State {
     },
     Uncertain,
     Bound(String),
+    Discarding(String),
 }
 
 #[derive(Serialize, Deserialize)]

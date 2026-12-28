@@ -1,3 +1,5 @@
+#[path = "exec_workspace.rs"]
+mod workspace;
 use crate::WasmTargetMode;
 use std::collections::BTreeMap;
 
@@ -16,6 +18,8 @@ const MAX_OUTPUT: usize = 1 << 20;
 
 pub struct LocalWasmExecPlugin {
     mode: WasmTargetMode,
+    ctx: std::sync::OnceLock<Context>,
+    gate: tokio::sync::Mutex<()>,
 }
 
 impl LocalWasmExecPlugin {
@@ -24,7 +28,11 @@ impl LocalWasmExecPlugin {
     }
 
     pub fn with_target_mode(mode: WasmTargetMode) -> Self {
-        Self { mode }
+        Self {
+            mode,
+            ctx: Default::default(),
+            gate: Default::default(),
+        }
     }
 
     async fn execute(&self, input: Payload) -> Result<Payload, KernelError> {
@@ -72,6 +80,7 @@ impl PluginInstance for LocalWasmExecPlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            let _ = self.ctx.set(ctx.clone());
             for service in self.describe().provides {
                 ctx.provide_service(service)?;
             }
@@ -91,6 +100,14 @@ impl PluginInstance for LocalWasmExecPlugin {
             }
             match method {
                 "exec" => self.execute(input).await,
+                "workspace" => {
+                    let _gate = self.gate.lock().await;
+                    let ctx = self
+                        .ctx
+                        .get()
+                        .ok_or_else(|| KernelError::plugin("workspace", "not mounted"))?;
+                    workspace::dispatch(ctx, input.parse_json()?).await
+                }
                 other => Err(KernelError::plugin(
                     "unknown_method",
                     format!("unknown exec method: {other}"),
@@ -156,10 +173,7 @@ fn trap_message(error: &wasmtime::Error) -> String {
     message
 }
 
-fn entry_call(
-    instance: &Instance,
-    store: &mut Store<WasiP1Ctx>,
-) -> Result<i32, wasmtime::Error> {
+fn entry_call(instance: &Instance, store: &mut Store<WasiP1Ctx>) -> Result<i32, wasmtime::Error> {
     if let Ok(start) = instance.get_typed_func::<(), ()>(&mut *store, "_start") {
         start.call(&mut *store, ())?;
         return Ok(0);
@@ -287,11 +301,8 @@ impl Workspace {
 }
 
 fn checked_path(path: &str) -> Result<&str, String> {
-    let path = path.trim();
-    if path.is_empty() || path.starts_with('/') || path.contains("..") || path.contains('\\') {
-        return Err(format!("unsafe workspace path: {path}"));
-    }
-    Ok(path)
+    nacho_contracts::workspace::normalize_workspace_path(path.trim())
+        .ok_or_else(|| format!("unsafe workspace path: {path}"))
 }
 
 fn wasm_err(error: impl std::fmt::Display) -> KernelError {

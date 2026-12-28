@@ -709,24 +709,81 @@ function fixedLengthBody(stream, length) {
   return stream;
 }
 
-async function forwardUpstream(request, endpoint, service, owner, repo, authorization, gitProtocol, body, signal) {
-  const headers = upstreamHeaders(request, endpoint, service, authorization, gitProtocol);
-  const init = {
-    method: request.method,
-    headers,
-    redirect: "manual",
-  };
-  if (signal) init.signal = signal;
-  const lengthHeader = request.headers.get("content-length");
-  const length = lengthHeader && /^\d+$/.test(lengthHeader) ? Number(lengthHeader) : null;
-  if (body) {
-    init.body = fixedLengthBody(body, length ?? NaN);
-    init.duplex = "half";
-    if (length !== null && typeof FixedLengthStream === "undefined") {
-      headers.set("content-length", String(length));
+async function uploadBody(stream, signal) {
+  const reader = stream.getReader();
+  const parts = [];
+  let length = 0;
+  const abort = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  signal?.addEventListener("abort", abort, {once:true});
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) return () => new Blob(parts).stream();
+      length += value.byteLength;
+      if (length > 1024 * 1024) {
+        await reader.cancel();
+        throw new Error("Git upload exceeds declared size");
+      }
+      parts.push(value);
     }
+  } finally {
+    signal?.removeEventListener("abort",abort);
+    reader.releaseLock();
   }
-  const upstream = await fetch(upstreamUrl(owner, repo, endpoint, service), init);
+}
+
+function pause(ms, signal) {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const abort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+async function fetchUpstreamWithRetry(url, makeInit, replayable, signal) {
+  for (let attempt = 0; ; ++attempt) {
+    signal?.throwIfAborted();
+    const last = !replayable || attempt >= 2;
+    try {
+      const response = await fetch(url, makeInit());
+      if (last || ![500,502,503,504,520,521,522,523,524].includes(response.status)) return response;
+      await response.body?.cancel();
+    } catch (error) {
+      if (last || signal?.aborted || error.name === "AbortError") throw error;
+    }
+    await pause(120 * 2 ** attempt + Math.random() * 60, signal);
+  }
+}
+
+async function forwardUpstream(request, endpoint, service, owner, repo, authorization, gitProtocol, body, signal) {
+  const raw = request.headers.get("content-length");
+  const length = raw && /^\d+$/.test(raw) ? Number(raw) : null;
+  if (body && endpoint === "git-upload-pack" && length !== null && length <= 1048576) {
+    body = await uploadBody(body, signal);
+  }
+  const replayable = endpoint === "info/refs" || typeof body === "function";
+  const upstream = await fetchUpstreamWithRetry(upstreamUrl(owner, repo, endpoint, service), () => {
+    const headers = upstreamHeaders(request, endpoint, service, authorization, gitProtocol);
+    const init = { method: request.method, headers, redirect: "manual", signal };
+    if (body) {
+      init.body = fixedLengthBody(replayable ? body() : body, length ?? NaN);
+      init.duplex = "half";
+      if (length !== null && typeof FixedLengthStream === "undefined") {
+        headers.set("content-length", String(length));
+      }
+    }
+    return init;
+  }, replayable, signal);
+  if (!upstream.ok) await upstream.body?.cancel().catch(() => {});
   return safeUpstreamResponse(upstream, endpoint);
 }
 

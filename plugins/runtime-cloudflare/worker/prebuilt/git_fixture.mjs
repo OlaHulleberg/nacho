@@ -623,6 +623,20 @@ sys.exit(result.returncode)
     }
     const info = () => ({epoch:session.epoch, boot_id:session.bootId, head_seq:0, dirty_count:0});
     if (url.pathname === "/ws/v2/info") return Response.json(info());
+    if (url.pathname === "/ws/v2/hydrate-repo") {
+      const body = await request.json();
+      const env = childEnv(session, body.env, body.helper);
+      mkdirSync(session.repo, {recursive:true});
+      const args = ["clone","--quiet","--depth=50","--branch",body.branch,env.NACHO_GIT_REMOTE_URL,"."];
+      const code = await new Promise((resolve,reject) => {
+        const child = spawn("git", args, {cwd:session.repo,env,stdio:"ignore"});
+        child.once("error",reject);
+        child.once("close",resolve);
+      });
+      if (code !== 0) return new Response("hydrate failed", {status:422});
+      assert.equal(runGit(["rev-parse","HEAD"], {cwd:session.repo,env}).trim(),body.commit);
+      return Response.json({hydrated:true});
+    }
     if (url.pathname === "/ws/v2/attach") {
       session.epoch = (await request.json()).epoch;
       mkdirSync(session.repo, { recursive: true });
@@ -1137,7 +1151,7 @@ export async function exerciseCloudGit(config) {
       };
       return call(`/sessions/${sessionId}/service/service.exec/exec`, token, request);
     };
-    const firstExec = await exec('git clone --quiet --depth=1 --branch main "$NACHO_GIT_REMOTE_URL" . && git rev-parse HEAD', "call-pin");
+    const firstExec = await exec('git rev-parse HEAD', "call-pin");
     assert.equal(firstExec.exit_code, 0, JSON.stringify(firstExec));
     assert.equal(firstExec.stdout.trim(), record.mainOid);
     const identity = await exec(`

@@ -13,7 +13,7 @@ pub struct Apply {
 }
 
 pub(crate) fn validate(path: &str) -> io::Result<()> {
-    if path.split('/').any(|s| matches!(s, "" | "." | "..")) || path.contains(['\\', '\0']) {
+    if nacho_contracts::workspace::normalize_workspace_path(path) != Some(path) {
         return Err(invalid("invalid relative path"));
     }
     Ok(())

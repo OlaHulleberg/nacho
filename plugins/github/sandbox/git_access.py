@@ -10,7 +10,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "8"
+VERSION = "9"
 ZERO_OID = "0" * 40
 MAX_PROOF_COMMITS = 128
 MAX_PROOF_BYTES = 512 * 1024
@@ -141,7 +141,21 @@ def inspect_repo():
     }
 
 
+class MissingAncestry(SystemExit):
+    pass
+
+
 def prove(old, new):
+    try:
+        return prove_once(old, new)
+    except MissingAncestry:
+        if run_git(["rev-parse", "--is-shallow-repository"]).stdout.strip() != b"true":
+            raise
+        run_git(["fetch", "--unshallow", "--no-tags"])
+        return prove_once(old, new)
+
+
+def prove_once(old, new):
     if len(new) != 40 or any(ch not in "0123456789abcdef" for ch in new) or new == ZERO_OID:
         raise SystemExit("invalid new commit")
     old = (old or ZERO_OID).strip()
@@ -153,6 +167,9 @@ def prove(old, new):
         oids = [new]
         shallow = False
     else:
+        run_git(["cat-file", "-e", new + "^{commit}"])
+        if run_git(["cat-file", "-e", old], check=False).returncode:
+            raise MissingAncestry("missing remote commit")
         raw = run_git(["rev-list", "--ancestry-path", "--parents", old + ".." + new]).stdout
         lines = [line.split() for line in raw.decode().splitlines() if line.strip()]
         if not lines or len(lines) > MAX_PROOF_COMMITS:
@@ -211,7 +228,7 @@ def parse_destination(raw, base):
             if not base_path or not parsed.path.startswith(base_path + "/"):
                 return None
             rest = parsed.path[len(base_path) + 1:]
-        elif parsed.hostname and parsed.hostname.lower() in ("github.com", "www.github.com"):
+        elif parsed.hostname and parsed.hostname.lower() in ("github.com", "www.github.com", "gist.github.com"):
             rest = parsed.path.lstrip("/")
         else:
             return None

@@ -1092,7 +1092,7 @@ fn remote_workspace_capability_and_publication() {
 }
 
 #[test]
-fn only_local_upload_errors_are_best_effort() {
+fn local_upload_failure_does_not_report_success() {
     let host = with_config();
     let sync = |session| {
         block_on(crate::sync::sync_project_workspace(
@@ -1103,7 +1103,7 @@ fn only_local_upload_errors_are_best_effort() {
     };
     assert_eq!(sync("portable").unwrap_err().code, "workspace_unavailable");
     assert!(sync("repo").is_err());
-    sync("local").unwrap();
+    assert_eq!(sync("local").unwrap_err().code, "missing");
     let request =
         json!({"session_id":"portable","prompt":"hi","model_config":{"provider":"p","model":"m"}});
     assert_eq!(

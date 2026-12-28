@@ -36,6 +36,18 @@ function outbound(request) {
   if (url.hostname !== "api.github.com") {
     return new Response(null, { status: 403 });
   }
+  if (url.pathname === "/repos/cloudcat/demo/commits/main") {
+    return new Response(null, {status:409});
+  }
+  if (url.pathname === "/repos/cloudcat/demo/git/trees/" + "d".repeat(40)) {
+    return githubJson({truncated:false,tree:[{path:"large.bin",size:4194304,sha:"e".repeat(40)}]});
+  }
+  if (url.pathname === "/repos/cloudcat/demo/git/trees/" + "a".repeat(40)) {
+    return githubJson({truncated:false, tree:[{path:"dir/base.txt", size:4, sha:"b".repeat(40)}]});
+  }
+  if (url.pathname === "/repos/cloudcat/demo/git/blobs/" + "b".repeat(40)) {
+    return githubJson({content:Buffer.from("base").toString("base64")});
+  }
   if (request.method === "GET" && url.pathname === "/user") {
     return githubJson({ login: "cloudcat" });
   }
@@ -73,6 +85,7 @@ try {
   assert.equal(session.status, 200);
   assert.deepEqual((await session.json()).events, []);
   await exerciseWorkspace(headers);
+  await exerciseBase(headers);
   await exerciseCloudGit(config);
 } finally {
   await mf.dispose();
@@ -121,6 +134,60 @@ async function exerciseInputs(request, session_id) {
   await request("service/service.file_store/resolve_for_session", {session_id, id: file.id}, 403);
 }
 
+async function exerciseBase(headers) {
+  const session_id = "repo";
+  if (config.env.NACHO_STORAGE) {
+    const bucket = await mf.getR2Bucket("NACHO_STORAGE");
+    await bucket.put("git/cloudcat/demo/git/trees/" + "a".repeat(40) + "?recursive=1",
+      JSON.stringify({truncated:false,tree:[{path:"private",size:4,sha:"b".repeat(40)}]}));
+  }
+  const hydration = {remote_url: "https://github.com/cloudcat/demo.git", commit:"a".repeat(40)};
+  const revision = createHash("sha256").update(JSON.stringify([session_id, "", "test", {}, [], hydration])).digest("hex");
+  async function post(path, body) {
+    const res = await mf.dispatchFetch("http://localhost/sessions/repo/" + path, {
+      headers, method:"POST", body:JSON.stringify(body),
+    });
+    const value = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(value));
+    return value;
+  }
+  await post("workspace/commit", {manifest:{files:{},parent:"",project:"test",deleted_files:[],revision}, hydration});
+  const workspace = (op, args={}) => post("service/service.exec/workspace", {session_id, op, ...args});
+  const path = "dir/base.txt";
+  assert.deepEqual((await workspace("list_files")).listed, [path]);
+  assert.equal((await workspace("read_file", {path:"/workspace/"+path})).content, "base");
+  await workspace("edit_file", {path,old_text:"base",new_text:"edited"});
+  const result = await post("service/service.exec/exec", {session_id, language:"shell",code:"cat "+path,workspace_deferred:true});
+  assert.equal(result.stdout, "edited");
+  assert.equal(result.backend_used, "cf-shell");
+  await workspace("delete_file",{path});
+  assert.deepEqual((await workspace("list_files")).listed, []);
+  const changes = await mf.dispatchFetch("http://localhost/sessions/repo/changes", {headers});
+  const delta = await changes.json();
+  assert.equal(changes.status, 200, JSON.stringify(delta));
+  assert.deepEqual(delta.deleted_files,[path]);
+  const offline = {...hydration, commit:"c".repeat(40)};
+  const localRevision = createHash("sha256").update(JSON.stringify([session_id, revision, "test", {}, [], offline])).digest("hex");
+  await post("workspace/commit", {manifest:{files:{},parent:revision,project:"test",deleted_files:[],revision:localRevision}, hydration:offline});
+  await workspace("write_file",{path:"local.txt",content:"offline"});
+  assert.deepEqual((await workspace("list_files")).listed, ["local.txt"]);
+  let parent = localRevision;
+  async function updateBase(source) {
+    const revision = createHash("sha256").update(JSON.stringify([session_id,parent,"test",{},[],source])).digest("hex");
+    await post("workspace/commit",{manifest:{files:{},parent,project:"test",deleted_files:[],revision},hydration:source});
+    parent = revision;
+  }
+  await updateBase({...hydration,commit:"d".repeat(40)});
+  const large = {path:"large.bin"};
+  assert.equal((await workspace("stat",large)).file_sizes[large.path],4194304);
+  await workspace("write_file",{...large,content:"small"});
+  assert.equal((await workspace("read_file",large)).content,"small");
+  await updateBase({remote_url:hydration.remote_url,branch:"main"});
+  await workspace("write_file",{path:"empty.txt",content:"first"});
+  assert.equal((await workspace("read_file",{path:"empty.txt"})).content,"first");
+  console.log("Lazy repository, overlay and tombstones passed without sandbox");
+}
+
 async function exerciseWorkspace(headers) {
   const session = "manifest";
   const request = async (action, body, status = 200) => {
@@ -143,7 +210,7 @@ async function exerciseWorkspace(headers) {
   const stage = (revision, files) => request("workspace/batch", {revision, files});
   const commit = (manifest, status) => request("workspace/commit", {manifest, hydration:null}, status);
   const snapshot = async () => (await request("workspace")).files;
-  const first = manifest({a: stamp("abc"), b: stamp("ü")});
+  const first = manifest({a: stamp("abc"), b: {...stamp("ü"),mode:0o755}});
   assert.deepEqual(await stage(first.revision, {a:"abc"}), {revision:first.revision, staged:{a:stamp("abc")}});
   await commit(first, 409);
   assert.deepEqual(await snapshot(), {});
@@ -219,7 +286,7 @@ async function exerciseWorkspace(headers) {
   }
   await request("service/service.storage/kv_list", {namespace:"tool_outputs_v1"}, 403);
   await commit(first, 409);
-  await request("service/service.storage/kv_put", {namespace:"vfs:manifest",key:"a",value:"remote"});
+  await request("service/service.exec/workspace", {session_id:session,op:"write_file",path:"a",content:"remote"});
   const third = manifest({a:stamp("local")}, second.revision);
   await stage(third.revision, {a:"local"});
   assert.deepEqual((await request("changes")).files, {a:"remote"});
@@ -284,13 +351,13 @@ async function exerciseIsolateReuse(request, session) {
   assert.ok(shellSecond.stdout.includes("a") && shellSecond.stdout.includes("b"), JSON.stringify(shellSecond));
   assert.equal(shellSecond.backend_used, "cf-shell");
 
-  const jsCode = "return fs.read('a') + ':' + fs.list().join(',');";
+  const jsCode = "return await fs.read('a') + ':' + (await fs.list('.')).join(',') + ':' + (await fs.list('/workspace/')).join(',');";
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const jsRes = await request("service/service.exec/exec", {
       session_id: session, language: "js", code: jsCode, workspace_deferred: true,
     });
     assert.equal(jsRes.exit_code, 0, JSON.stringify(jsRes));
-    assert.equal(jsRes.stdout, "abc:a,b");
+    assert.equal(jsRes.stdout, "abc:a,b:a,b");
     assert.equal(jsRes.backend_used, "cf-isolate");
   }
   const program = await request("service/service.codemode/run", {
@@ -298,9 +365,24 @@ async function exerciseIsolateReuse(request, session) {
     code: `const defs = await listTools();
       if (!defs.some(t => t.name === 'listener_list')) throw Error('missing tool');
       const result = await tools.listener_list({});
-      return JSON.stringify([fs.read("a"), result.listeners.length]);`,
+      return JSON.stringify([await fs.read("a"), result.listeners.length]);`,
   });
   assert.equal(program.exit_code, 0, JSON.stringify(program));
   assert.deepEqual(JSON.parse(program.stdout), ["abc", 0]);
+  await request("service/service.exec/workspace", {
+    session_id: session, op:"write_file", path:"alias.tmp", content:"existing",
+  });
+  const aliases = await request("service/service.codemode/run", {
+    session_id: session, language: "js",
+    code: `fs.write("/home/user/workspace/alias.tmp","alias");
+      if ((await fs.read("./alias.tmp")) !== "alias") throw Error("alias read");
+      fs.remove("/workspace/alias.tmp");
+      try { fs.write("alias.tmp","x".repeat(1024*1024)); } catch {}
+      if (await fs.exists("alias.tmp")) throw Error("removed path resurrected");
+      throw Error("e".repeat(1024*1024));`,
+  });
+  assert.equal(aliases.exit_code, 1);
+  assert.equal(aliases.stderr, "JavaScript output limit exceeded");
+  assert.deepEqual(aliases.files_deleted, ["alias.tmp"]);
   console.log("Workspace, cached isolates, and CodeMode tool RPC passed");
 }

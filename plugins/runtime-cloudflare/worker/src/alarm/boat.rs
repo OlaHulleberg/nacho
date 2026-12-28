@@ -27,10 +27,26 @@ pub(super) fn read(storage: &Storage, namespace: &str, key: &str) -> Result<Valu
 }
 
 const ACTIVE_RENEW_TTL_SECS: u64 = 900;
-const RENEW_RETRY_DELAY_MS: u64 = 350;
+use nacho_boat_client::host::{Host, HostError, HostFuture, decode, encode};
+struct CfHost;
 
-fn is_retryable_renew_status(status: u16) -> bool {
-    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 520..=524)
+impl Host for CfHost {
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        input: Value,
+    ) -> HostFuture<'a, Result<Value, HostError>> {
+        Box::pin(async move {
+            let response = CfHttpPlugin::request(decode(input)?)
+                .await
+                .map_err(|e| HostError::new("http_transport", e.to_string()))?;
+            encode(&response)
+        })
+    }
+    fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 fn parse_grant(vm: &str, response: &HttpResponse) -> Result<Grant, KernelError> {
@@ -126,19 +142,15 @@ impl Connection {
         if let Some(org) = self.org.as_deref().filter(|s| !s.trim().is_empty()) {
             req.headers.insert("x-boat-org".into(), org.trim().into());
         }
-        CfHttpPlugin::request(req).await
+        use nacho_boat_client::http::{RetryMode, request_with_retry};
+        request_with_retry(&CfHost, &req, RetryMode::Transient)
+            .await
+            .map_err(|e| failure(&e.message))
     }
 
     pub async fn renew(&self, vm: &str) -> Result<Grant, KernelError> {
         let body = json!({"ttlSeconds": ACTIVE_RENEW_TTL_SECS, "extendOnly": true});
-        let first = self.send("PATCH", vm, body.clone()).await;
-        let response = match first {
-            Ok(resp) if !is_retryable_renew_status(resp.status) => resp,
-            Ok(_) | Err(_) => {
-                worker::Delay::from(std::time::Duration::from_millis(RENEW_RETRY_DELAY_MS)).await;
-                self.send("PATCH", vm, body).await?
-            }
-        };
+        let response = self.send("PATCH", vm, body).await?;
         parse_grant(vm, &response)
     }
 }

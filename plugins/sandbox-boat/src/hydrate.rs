@@ -17,6 +17,8 @@ pub(crate) struct BoatSessionState {
     pub generation: u64,
     #[serde(default)]
     pub machine_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_resize: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hydrated: bool,
     #[serde(default)]
@@ -160,6 +162,10 @@ fn conflicting_git_var(key: &str) -> bool {
 }
 
 fn normalize_home(env: &mut BTreeMap<String, String>) {
+    env.entry("CARGO_BUILD_JOBS".into())
+        .or_insert_with(|| "2".into());
+    env.entry("CARGO_TARGET_DIR".into())
+        .or_insert_with(|| "/home/user/.nacho/target".into());
     let invalid = env
         .get("HOME")
         .map(String::as_str)
@@ -173,18 +179,22 @@ pub(crate) fn merged_env(
     base: &BTreeMap<String, String>,
     access: Option<&WorkspaceGitAccessRes>,
 ) -> BTreeMap<String, String> {
-    let Some(access) = access.filter(|a| !a.env.is_empty()) else {
-        let mut env = base.clone();
-        normalize_home(&mut env);
-        return env;
-    };
-    let mediated = access.env.contains_key("NACHO_GIT_CAPABILITY");
+    let mediated = access.is_some_and(|a| a.env.contains_key("NACHO_GIT_CAPABILITY"));
     let mut env: BTreeMap<String, String> = base
         .iter()
-        .filter(|(key, _)| !mediated || !conflicting_git_var(key))
+        .filter(|(key, _)| {
+            !key.starts_with("NACHO_HYDRATE_")
+                && !matches!(
+                    key.as_str(),
+                    "NACHO_GIT_REMOTE_URL" | "NACHO_GIT_CANONICAL_URL"
+                )
+                && (!mediated || !conflicting_git_var(key))
+        })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    env.extend(access.env.clone());
+    if let Some(access) = access {
+        env.extend(access.env.clone());
+    }
     if mediated
         && let Some(system) = env.get("GIT_CONFIG_SYSTEM").cloned()
         && let Some(parent) = Path::new(&system).parent()

@@ -118,6 +118,20 @@ pub struct WorkspaceAttachReq {
     pub seed_manifest: Option<Manifest>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub overlay: bool,
+    #[serde(default)]
+    pub deleted_files: Vec<String>,
+    #[serde(default)]
+    pub git: Option<WorkspaceGitState>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceGitState {
+    #[serde(default)]
+    pub refs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub prerequisites: Vec<String>,
+    pub git_ref: Option<String>,
+    pub head: String,
+    pub bundle: Option<ManifestEntry>,
 }
 pub type WorkspaceAttachRes = WorkspaceInfo;
 
@@ -203,10 +217,24 @@ pub struct WorkspaceFsMutationRes {
     pub error_code: Option<String>,
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceData {
     Content(String),
     Bytes(Vec<u8>),
+}
+
+pub fn normalize_workspace_path(raw: &str) -> Option<&str> {
+    let path = raw
+        .strip_prefix("/home/user/workspace/")
+        .or_else(|| raw.strip_prefix("/workspace/"))
+        .unwrap_or(raw)
+        .trim_start_matches("./");
+    if path.contains(['\\', '\0'])
+        || path.as_bytes().get(1) == Some(&b':')
+        || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+    {
+        return None;
+    }
+    Some(path)
 }
