@@ -150,10 +150,8 @@ pub fn normalize_github_origin(raw: &str) -> Option<String> {
 }
 
 pub fn valid_path(path: &str) -> bool {
-    !path.contains(['\\', '\0'])
-        && !path
-            .split('/')
-            .any(|p| matches!(p, "" | "." | ".." | ".git"))
+    nacho_contracts::workspace::normalize_workspace_path(path)
+        .is_some_and(|v| v == path && !v.split('/').any(|s| s == ".git"))
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {

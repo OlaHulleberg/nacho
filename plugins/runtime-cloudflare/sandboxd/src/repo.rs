@@ -71,13 +71,16 @@ pub async fn hydrate_repo(
         .map_err(|err| (StatusCode::BAD_REQUEST, err))?;
     fs::create_dir_all(&state.workspace_dir)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if state.workspace_dir.join(".git").exists() {
-        return Ok(Json(json!({"hydrated": false})));
-    }
     let remote = non_empty(req.env.get("NACHO_GIT_REMOTE_URL").map(String::as_str))
         .or_else(|| non_empty(req.remote_url.as_deref()));
     let bundle = non_empty(req.bundle_base64.as_deref());
     if remote.is_none() && bundle.is_none() {
+        return Ok(Json(json!({"hydrated": false})));
+    }
+    if state.workspace_dir.join(".git").exists() {
+        configure_repo(&state.workspace_dir, remote, bundle.is_some(), &req, true)
+            .await
+            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
         return Ok(Json(json!({"hydrated": false})));
     }
     let stage = StageDir::create(&state.tmp_dir)
@@ -86,7 +89,7 @@ pub async fn hydrate_repo(
     clone_with_retries(&work, stage.path(), bundle, remote, &req)
         .await
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    configure_repo(&work, remote, bundle.is_some(), &req)
+    configure_repo(&work, remote, bundle.is_some(), &req, false)
         .await
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     move_entries(&work, &state.workspace_dir)
@@ -106,10 +109,7 @@ async fn run_git(
     let mut cmd = Command::new("/usr/bin/git");
     cmd.args(args).current_dir(dir);
     git_env::apply_env(&mut cmd, env);
-    let out = cmd
-        .output()
-        .await
-        .map_err(|e| format!("git failed: {e}"))?;
+    let out = cmd.output().await.map_err(|e| format!("git failed: {e}"))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
@@ -167,7 +167,7 @@ async fn clone_once(
             &[
                 "clone",
                 "--depth",
-                "1",
+                "50",
                 "--no-tags",
                 "--single-branch",
                 "--branch",
@@ -187,7 +187,7 @@ async fn clone_once(
     fs::create_dir_all(work).map_err(|e| e.to_string())?;
     run_git(
         work,
-        &["clone", "--depth", "1", "--no-tags", "--", remote, "."],
+        &["clone", "--depth", "50", "--no-tags", "--", remote, "."],
         &req.env,
     )
     .await
@@ -199,6 +199,7 @@ async fn configure_repo(
     remote: Option<&str>,
     from_bundle: bool,
     req: &HydrateRepoReq,
+    existing: bool,
 ) -> Result<(), String> {
     let origin = non_empty(req.env.get("NACHO_GIT_CANONICAL_URL").map(String::as_str)).or(remote);
     if let Some(url) = origin {
@@ -213,7 +214,33 @@ async fn configure_repo(
     } else if from_bundle {
         let _ = run_git(work, &["remote", "remove", "origin"], &req.env).await;
     }
-    checkout_target(work, req).await?;
+    if existing
+        && origin.is_some()
+        && non_empty(req.commit.as_deref()).is_none()
+        && let Some(branch) = non_empty(req.branch.as_deref()).filter(|v| *v != "HEAD")
+    {
+        run_git(
+            work,
+            &[
+                "fetch",
+                "--depth",
+                "50",
+                "--no-tags",
+                "origin",
+                &format!("refs/heads/{branch}"),
+            ],
+            &req.env,
+        )
+        .await?;
+        run_git(
+            work,
+            &["checkout", "--force", "-B", branch, "FETCH_HEAD"],
+            &req.env,
+        )
+        .await?;
+    } else {
+        checkout_target(work, req).await?;
+    }
     if let Some(patch) = non_empty(req.patch.as_deref()) {
         let patch_path = work.join(".nacho-hydrate.patch");
         fs::write(&patch_path, patch).map_err(|e| e.to_string())?;
@@ -234,7 +261,7 @@ async fn checkout_target(work: &Path, req: &HydrateRepoReq) -> Result<(), String
             .is_err()
             && run_git(
                 work,
-                &["fetch", "--depth", "1", "--no-tags", "origin", commit],
+                &["fetch", "--depth", "50", "--no-tags", "origin", commit],
                 &req.env,
             )
             .await
@@ -280,7 +307,10 @@ async fn ensure_defaults(work: &Path, env: &BTreeMap<String, String>) -> Result<
         if !branch.is_empty() {
             for (k, v) in [
                 (format!("branch.{branch}.remote"), "origin".to_owned()),
-                (format!("branch.{branch}.merge"), format!("refs/heads/{branch}")),
+                (
+                    format!("branch.{branch}.merge"),
+                    format!("refs/heads/{branch}"),
+                ),
             ] {
                 if run_git(work, &["config", "--get", &k], env).await.is_err() {
                     run_git(work, &["config", &k, &v], env).await?;

@@ -3,25 +3,44 @@ async function execute(user, input, invoke, backend) {
   const stdout = [], stderr = [];
   const changes = Object.create(null);
   const removed = new Set();
-  const capture = sink => (...args) => sink.push(args.map(String).join(" "));
+  let remaining = 1024 * 1024;
+  function charge(text) {
+    remaining -= text.length * 3 + 8;
+    if (remaining < 0) throw Error("JavaScript output limit exceeded");
+    return text;
+  }
+  const capture = sink => (...args) => sink.push(charge(args.map(String).join(" ")));
   const console = {
     log: capture(stdout), info: capture(stdout),
     error: capture(stderr), warn: capture(stderr),
   };
   Object.setPrototypeOf(files, null);
+  const load = (op, path) => request("fs:" + JSON.stringify([op, String(path)]));
+  async function read(path) {
+    if (removed.has(path)) return null;
+    if (Object.hasOwn(files, path)) return files[path];
+    const text = await load("read", path);
+    if (text != null && !removed.has(path)) files[path] ??= text;
+    return files[path] ?? null;
+  }
   const fs = {
-    read: path => files[path] ?? "",
-    exists: path => Object.hasOwn(files, path),
+    read: async path => (await read(path)) ?? "",
+    exists: async path => (await read(path)) !== null,
     write(path, text) {
+      charge(String(path));
       removed.delete(path);
-      files[path] = changes[path] = String(text);
+      files[path] = changes[path] = charge(String(text));
     },
     remove(path) {
+      charge(String(path));
       delete files[path];
       delete changes[path];
       removed.add(path);
     },
-    list: (prefix = "") => Object.keys(files).filter(k => k.startsWith(prefix)).sort(),
+    async list(prefix = "") {
+      const paths = new Set([...await load("list", prefix), ...Object.keys(files)]);
+      return [...paths].filter(k => !removed.has(k) && k.startsWith(prefix)).sort();
+    },
   };
 
   let pending;
@@ -43,7 +62,7 @@ async function execute(user, input, invoke, backend) {
   let exit = 0;
   try {
     const value = await user(fs, files, console, tools, callTool, listTools, event);
-    if (value !== undefined) stdout.push(String(value));
+    if (value !== undefined) stdout.push(charge(String(value)));
   } catch (error) {
     exit = 1;
     stderr.push(String(error));

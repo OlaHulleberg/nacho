@@ -19,24 +19,30 @@ impl WorkspaceEngine {
             return Err(invalid("stale_epoch"));
         }
         let path = q["path"].as_str().unwrap_or_default().to_owned();
-        let mut paths = vec![path.clone()];
-        let mut response = json!({"ok":true});
         match method {
+            "fs/git_export" => Ok(serde_json::to_value(self.export_git()?)?),
             "fs/read" => {
-                return self.read_response(&path, q["text_only"] == true, q["bounded"] == true);
+                self.read_response(&path, q["text_only"] == true, q["bounded"] == true)
             }
-            "fs/stat" => return Ok(serde_json::to_value(self.fs.fs_stat(&path)?)?),
+            "fs/stat" => Ok(serde_json::to_value(self.fs.fs_stat(&path)?)?),
             "fs/list" if q["recursive"] == true => {
-                let paths = self
+                let sizes: BTreeMap<_, _> = self
                     .manifest()
                     .entries
                     .iter()
                     .filter(|(_, e)| e.kind == EntryKind::File)
-                    .map(|(p, _)| p)
-                    .collect::<Vec<_>>();
-                return Ok(json!({"paths":paths}));
+                    .map(|(k, v)| (k, v.size))
+                    .collect();
+                Ok(json!({"paths":sizes.keys().collect::<Vec<_>>(),"sizes":sizes}))
             }
-            "fs/list" => return Ok(json!({"paths":self.fs.fs_list(&path)?})),
+            "fs/list" => Ok(json!({"paths":self.fs.fs_list(&path)?})),
+            _ => self.mutate(method, q, path, epoch.is_some()),
+        }
+    }
+    fn mutate(&mut self, method: &str, q: Value, path: String, journal: bool) -> io::Result<Value> {
+        let mut paths = vec![path.clone()];
+        let mut response = json!({"ok":true});
+        match method {
             "fs/delete" => self.fs.fs_delete(&path)?,
             "fs/write" => {
                 let w: WorkspaceFsWrite = from_value(q)?;
@@ -60,7 +66,7 @@ impl WorkspaceEngine {
             "fs/apply_batch" => paths = self.apply_batch(from_value(q)?)?,
             _ => return Err(invalid("unknown_method")),
         }
-        if epoch.is_some() {
+        if journal {
             response["journal"] = serde_json::to_value(self.commit(method, "workspace", paths)?)?;
         }
         Ok(response)

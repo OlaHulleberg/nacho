@@ -5,10 +5,10 @@ mod copy;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nacho_contracts::projects::{
@@ -30,9 +30,16 @@ const DEFAULT_LIST_LIMIT: usize = 200;
 const DEFAULT_SEARCH_LIMIT: usize = 60;
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const MAX_TIMEOUT_MS: u64 = 600_000;
+use nacho_contracts::exec::MAX_COMMAND_TIMEOUT_MS as MAX_TIMEOUT_MS;
 const GIT_CACHE_TTL: Duration = Duration::from_secs(5);
-const SKIP_DIRS: [&str; 6] = [".git", "target", "node_modules", ".next", "dist", ".wrangler"];
+const SKIP_DIRS: [&str; 6] = [
+    ".git",
+    "target",
+    "node_modules",
+    ".next",
+    "dist",
+    ".wrangler",
+];
 
 type ShellHandle = (u64, watch::Sender<bool>);
 
@@ -65,10 +72,7 @@ impl LocalWorkspacePlugin {
     }
 
     fn context(&self) -> Option<Context> {
-        self.ctx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.ctx.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn register_shell(&self, session_id: Option<&str>) -> (u64, watch::Receiver<bool>) {
@@ -246,9 +250,10 @@ impl PluginInstance for LocalWorkspacePlugin {
             match service {
                 services::FS_LOCAL if method == "copy_bytes" => {
                     tokio::task::spawn_blocking(move || copy::run(input))
-                        .await.map_err(|e| KernelError::plugin("fs_io", e.to_string()))?
+                        .await
+                        .map_err(|e| KernelError::plugin("fs_io", e.to_string()))?
                 }
-                services::FS_LOCAL => self.dispatch_fs(method, input),
+                services::FS_LOCAL => self.dispatch_fs(method, input).await,
                 services::SHELL_LOCAL => self.dispatch_shell(method, input).await,
                 services::GIT_LOCAL => self.dispatch_git(method, input).await,
                 _ => Err(KernelError::ServiceNotFound(service.to_owned())),
@@ -272,13 +277,17 @@ impl PluginInstance for LocalWorkspacePlugin {
 }
 
 impl LocalWorkspacePlugin {
-    fn dispatch_fs(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
+    async fn dispatch_fs(&self, method: &str, input: Payload) -> Result<Payload, KernelError> {
         match method {
             "read" => fs_read(input.parse_json()?),
             "read_bytes" => binary::read(input.parse_json()?),
             "write" => {
                 let req: LocalFsWriteReq = input.parse_json()?;
                 let root = req.root.clone();
+                let expected = input.parse_json::<serde_json::Value>()?;
+                let target = resolve_scoped(&req.root, &req.path)?;
+                let _guard = lock_target(&target).await;
+                check_hash(&target, expected.get("expected_sha256"))?;
                 let res = fs_write(req)?;
                 self.invalidate_git_cache(&root);
                 Ok(res)
@@ -286,6 +295,10 @@ impl LocalWorkspacePlugin {
             "edit" => {
                 let req: LocalFsEditReq = input.parse_json()?;
                 let root = req.root.clone();
+                let expected = input.parse_json::<serde_json::Value>()?;
+                let target = resolve_scoped(&req.root, &req.path)?;
+                let _guard = lock_target(&target).await;
+                check_hash(&target, expected.get("expected_sha256"))?;
                 let res = fs_edit(req)?;
                 self.invalidate_git_cache(&root);
                 Ok(res)
@@ -427,22 +440,17 @@ fn is_read_only_shell(command: &str) -> bool {
 fn resolve_scoped(root: &str, rel: &str) -> Result<PathBuf, KernelError> {
     let base = PathBuf::from(root);
     if !base.is_dir() {
-        return Err(KernelError::plugin("fs", format!("workspace directory not found: {root}")));
+        return Err(KernelError::plugin(
+            "fs",
+            format!("workspace directory not found: {root}"),
+        ));
     }
-    let clean = rel.trim().trim_start_matches("./");
-    if clean.is_empty() || clean == "." {
+    if matches!(rel, "" | "." | "./" | "/workspace" | "/home/user/workspace") {
         return Ok(base);
     }
-    let rel_path = Path::new(clean);
-    if rel_path.is_absolute() {
-        return Err(KernelError::plugin("fs", format!("path must be relative: {rel}")));
-    }
-    for component in rel_path.components() {
-        if matches!(component, Component::ParentDir | Component::RootDir | Component::Prefix(_)) {
-            return Err(KernelError::plugin("fs", format!("unsafe path traversal: {rel}")));
-        }
-    }
-    Ok(base.join(rel_path))
+    let clean = nacho_contracts::workspace::normalize_workspace_path(rel)
+        .ok_or_else(|| KernelError::plugin("invalid_path", rel))?;
+    Ok(base.join(clean))
 }
 
 const MAX_FULL_READ_BYTES: usize = 1_536 * 1024;
@@ -487,12 +495,74 @@ fn fs_read(req: LocalFsReadReq) -> Result<Payload, KernelError> {
     })
 }
 
+async fn lock_target(target: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    type Locks = HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>;
+    static LOCKS: std::sync::LazyLock<Mutex<Locks>> = std::sync::LazyLock::new(Mutex::default);
+    let lock = {
+        let mut paths = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        paths.retain(|_, value| value.strong_count() > 0);
+        let slot = paths.entry(target.to_owned()).or_default();
+        slot.upgrade().unwrap_or_else(|| {
+            let lock = Arc::new(tokio::sync::Mutex::new(()));
+            *slot = Arc::downgrade(&lock);
+            lock
+        })
+    };
+    lock.lock_owned().await
+}
+
+fn check_hash(path: &Path, expected: Option<&serde_json::Value>) -> Result<(), KernelError> {
+    use sha2::{Digest, Sha256};
+    if let Some(expected) = expected.filter(|v| !v.is_null()) {
+        let bytes = fs::read(path)
+            .map_err(|_| KernelError::plugin("workspace_conflict", "Expected file unavailable"))?;
+        if expected
+            != &serde_json::Value::String(
+                Sha256::digest(bytes)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect(),
+            )
+        {
+            return Err(KernelError::plugin(
+                "workspace_conflict",
+                "File changed since read",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn atomic_write(target: &Path, data: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let tmp = target.with_file_name(format!(
+        ".nacho-{}-{}.tmp",
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        if let Ok(meta) = target.metadata() {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.write_all(data.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, target)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 fn fs_write(req: LocalFsWriteReq) -> Result<Payload, KernelError> {
     let target = resolve_scoped(&req.root, &req.path)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(io_err)?;
     }
-    fs::write(&target, &req.content).map_err(io_err)?;
+    atomic_write(&target, &req.content).map_err(io_err)?;
     Payload::json(&serde_json::json!({ "ok": true, "path": req.path }))
 }
 
@@ -506,7 +576,7 @@ fn fs_edit(req: LocalFsEditReq) -> Result<Payload, KernelError> {
         ));
     }
     let updated = existing.replacen(&req.old_text, &req.new_text, 1);
-    fs::write(&target, &updated).map_err(io_err)?;
+    atomic_write(&target, &updated).map_err(io_err)?;
     let additions = req.new_text.lines().count() as u32;
     let deletions = req.old_text.lines().count() as u32;
     Payload::json(&serde_json::json!({
@@ -540,7 +610,10 @@ fn walk_entries(root: &Path, dir: &Path, limit: usize, out: &mut Vec<LocalFileEn
         if out.len() >= limit {
             break;
         }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
         if SKIP_DIRS.contains(&name) {
             continue;
         }
@@ -741,7 +814,10 @@ fn signal_process_group(pgid: libc::pid_t, signal: libc::c_int) {
 
 async fn git_worktree_add(req: GitWorktreeAddReq) -> Result<Payload, KernelError> {
     if !Path::new(&req.root).is_dir() {
-        return Err(KernelError::plugin("git", format!("repo root not found: {}", req.root)));
+        return Err(KernelError::plugin(
+            "git",
+            format!("repo root not found: {}", req.root),
+        ));
     }
     if let Some(parent) = Path::new(&req.path).parent() {
         fs::create_dir_all(parent).map_err(io_err)?;

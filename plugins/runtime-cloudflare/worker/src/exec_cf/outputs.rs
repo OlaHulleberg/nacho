@@ -4,7 +4,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use worker::{Bucket, MultipartUpload, Object, UploadedPart};
 
-use super::{CfExecRouterPlugin, ExecWorkspaceReq, container_cf, plugin_err, sandbox_service};
+use super::{CfExecRouterPlugin, container_cf, plugin_err, sandbox_service};
 use crate::output_ticket::nonce;
 
 const PART_BYTES: u64 = 8 * 1024 * 1024;
@@ -13,7 +13,6 @@ const PART_BYTES: u64 = 8 * 1024 * 1024;
 struct Snapshot {
     session_id: String,
     path: String,
-    container: bool,
 }
 
 #[derive(Deserialize)]
@@ -91,11 +90,7 @@ pub(super) async fn snapshot(
     };
     let request: Snapshot = input.parse_json()?;
     let key = format!("{}{}", plugin.tickets.prefix(), nonce()?);
-    let result = if request.container {
-        container(plugin, &bucket, &key, request).await
-    } else {
-        workspace(plugin, &bucket, &key, request).await
-    };
+    let result = workspace(plugin, &bucket, &key, request).await;
     let object = match result {
         Ok(object) => object,
         Err(err) => {
@@ -114,36 +109,31 @@ async fn workspace(
     plugin: &CfExecRouterPlugin,
     bucket: &Bucket,
     key: &str,
-    req: Snapshot,
-) -> Result<Object, KernelError> {
-    let request = ExecWorkspaceReq {
-        session_id: req.session_id,
-        op: "read_files".into(),
-        paths: vec![req.path.clone()],
-        ..Default::default()
-    };
-    let mut result = plugin.handle_workspace(request).await?;
-    let text = result.files.remove(&req.path).ok_or_else(|| {
-        plugin_err(
-            "not_found",
-            "Not in the workspace. For Linux sandbox files use source=container.",
-        )
-    })?;
-    bucket
-        .put(key, text.into_bytes())
-        .execute()
-        .await
-        .map_err(|_| failed())?
-        .ok_or_else(failed)
-}
-
-async fn container(
-    plugin: &CfExecRouterPlugin,
-    bucket: &Bucket,
-    key: &str,
     mut req: Snapshot,
 ) -> Result<Object, KernelError> {
     req.session_id = plugin.workspace_session_id(&req.session_id).await;
+    let _guard = plugin.lock_session(&req.session_id).await;
+    req.path = crate::workspace_broker::canonical(&req.path)?;
+    if crate::workspace_broker::status(&plugin.broker, &req.session_id)
+        .map_err(|_| failed())?
+        .owner_kind
+        == "isolate"
+    {
+        let ctx = plugin.mounted_ctx().ok_or_else(failed)?;
+        let view =
+            crate::workspace_broker::View::open(&plugin.broker, &plugin.env, &ctx, &req.session_id)
+                .await?;
+        let bytes = view
+            .bytes(&req.path)
+            .await?
+            .ok_or_else(|| plugin_err("not_found", "Not in workspace"))?;
+        return bucket
+            .put(key, bytes)
+            .execute()
+            .await
+            .map_err(|_| failed())?
+            .ok_or_else(failed);
+    }
     match sandbox_service(plugin, &req.session_id).await?.as_deref() {
         Some("service.sandbox.cloudflare") | None => {
             container_cf::snapshot_output(&plugin.env, &req.session_id, &req.path, key)
@@ -155,30 +145,38 @@ async fn container(
                 .map_err(|_| failed())?
                 .ok_or_else(failed)
         }
-        Some(service) => {
-            let upload = bucket
-                .create_multipart_upload(key)
+        Some(service) => boat_output(plugin, bucket, key, req, service).await,
+    }
+}
+
+async fn boat_output(
+    plugin: &CfExecRouterPlugin,
+    bucket: &Bucket,
+    key: &str,
+    req: Snapshot,
+    service: &str,
+) -> Result<Object, KernelError> {
+    let upload = bucket
+        .create_multipart_upload(key)
+        .execute()
+        .await
+        .map_err(|_| failed())?;
+    let result = multipart(plugin, service, &upload, key, req).await;
+    match result {
+        Ok(receipt) if receipt.size_bytes == 0 => {
+            let _ = upload.abort().await;
+            bucket
+                .put(key, Vec::<u8>::new())
                 .execute()
                 .await
-                .map_err(|_| failed())?;
-            let result = multipart(plugin, service, &upload, key, req).await;
-            match result {
-                Ok(receipt) if receipt.size_bytes == 0 => {
-                    let _ = upload.abort().await;
-                    bucket
-                        .put(key, Vec::<u8>::new())
-                        .execute()
-                        .await
-                        .map_err(|_| failed())?
-                        .ok_or_else(failed)?;
-                    verified_head(bucket, key, 0).await
-                }
-                Ok(receipt) => complete(bucket, key, upload, receipt).await,
-                Err(err) => {
-                    let _ = upload.abort().await;
-                    Err(err)
-                }
-            }
+                .map_err(|_| failed())?
+                .ok_or_else(failed)?;
+            verified_head(bucket, key, 0).await
+        }
+        Ok(receipt) => complete(bucket, key, upload, receipt).await,
+        Err(err) => {
+            let _ = upload.abort().await;
+            Err(err)
         }
     }
 }

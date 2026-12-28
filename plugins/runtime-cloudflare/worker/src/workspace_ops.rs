@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use nacho_contracts::exec::ExecWorkspaceRes;
-use nacho_contracts::workspace::FileFingerprint;
 use nacho_kernel::KernelError;
 use sha2::{Digest, Sha256};
 
@@ -25,12 +24,7 @@ pub(crate) fn dynamic_worker_id(prefix: &str, parts: &[&[u8]]) -> String {
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn is_valid_workspace_path(path: &str) -> bool {
-    !(path.is_empty()
-        || path.starts_with('/')
-        || path.contains(['\\', '\0'])
-        || path
-            .split(['/', '\\'])
-            .any(|segment| matches!(segment, "" | "." | "..")))
+    nacho_contracts::workspace::normalize_workspace_path(path).is_some()
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
@@ -126,19 +120,6 @@ pub(crate) fn list_files_response(keys: Vec<String>, prefix: &str) -> ExecWorksp
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub(crate) fn snapshot_response(
-    files: BTreeMap<String, String>,
-) -> Result<ExecWorkspaceRes, KernelError> {
-    for path in files.keys() {
-        validate_workspace_path(path)?;
-    }
-    Ok(ExecWorkspaceRes {
-        files,
-        ..ExecWorkspaceRes::default()
-    })
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn file_sizes_response(
     file_sizes: BTreeMap<String, usize>,
 ) -> Result<ExecWorkspaceRes, KernelError> {
@@ -151,42 +132,6 @@ pub(crate) fn file_sizes_response(
     })
 }
 
-const MAX_CACHED_FINGERPRINT_SESSIONS: usize = 4;
-
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-#[derive(Default)]
-pub(crate) struct FingerprintCache {
-    entries: BTreeMap<String, (i64, BTreeMap<String, FileFingerprint>)>,
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-impl FingerprintCache {
-    pub(crate) fn get(
-        &self,
-        session_id: &str,
-        version: i64,
-    ) -> Option<BTreeMap<String, FileFingerprint>> {
-        let (cached_version, files) = self.entries.get(session_id)?;
-        (*cached_version == version).then(|| files.clone())
-    }
-
-    pub(crate) fn put(
-        &mut self,
-        session_id: String,
-        version: i64,
-        files: BTreeMap<String, FileFingerprint>,
-    ) {
-        if !self.entries.contains_key(&session_id)
-            && self.entries.len() >= MAX_CACHED_FINGERPRINT_SESSIONS
-            && let Some(first) = self.entries.keys().next().cloned()
-        {
-            self.entries.remove(&first);
-        }
-        self.entries.insert(session_id, (version, files));
-    }
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn validate_commit_paths(
     files: &BTreeMap<String, String>,
     deleted_files: &[String],
@@ -206,7 +151,7 @@ pub(crate) enum CommitAction {
 }
 
 #[cfg(any(test, target_arch = "wasm32"))]
-fn sha256_hex(text: &str) -> String {
+pub(crate) fn sha256_hex(text: &str) -> String {
     let mut hash = String::with_capacity(64);
     for byte in Sha256::digest(text) {
         let _ = write!(hash, "{byte:02x}");
@@ -230,6 +175,9 @@ pub(crate) fn commit_action(
 }
 
 fn slice_lines(content: &str, start: Option<u32>, end: Option<u32>) -> (String, u32) {
+    if start.is_none() && end.is_none() {
+        return (content.to_owned(), content.lines().count() as u32);
+    }
     let first = start.unwrap_or(1).max(1);
     let last = end.unwrap_or(u32::MAX);
     let mut out = String::new();
@@ -250,11 +198,14 @@ fn slice_lines(content: &str, start: Option<u32>, end: Option<u32>) -> (String, 
 }
 
 fn diff_counts(old_text: &str, new_text: &str) -> (u32, u32) {
+    if old_text.lines().nth(1200).is_some() || new_text.lines().nth(1200).is_some() {
+        return (
+            new_text.lines().count() as u32,
+            old_text.lines().count() as u32,
+        );
+    }
     let old_lines: Vec<&str> = old_text.lines().collect();
     let new_lines: Vec<&str> = new_text.lines().collect();
-    if old_lines.len() > 1200 || new_lines.len() > 1200 {
-        return (new_lines.len() as u32, old_lines.len() as u32);
-    }
     let (rows, cols) = if old_lines.len() >= new_lines.len() {
         (&old_lines, &new_lines)
     } else {

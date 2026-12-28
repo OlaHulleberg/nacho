@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use worker::{SqlStorage, SqlStorageValue};
 
-use crate::storage_overlay::{ProviderOverlay, is_overlay_namespace, PROVIDERS_NAMESPACE};
+use crate::storage_overlay::{PROVIDERS_NAMESPACE, ProviderOverlay, is_overlay_namespace};
 use crate::stream_cf::StreamHub;
 
 pub(crate) const SCHEMA_VERSION: u32 = 1;
@@ -94,10 +94,7 @@ fn char_count(text: &str) -> i64 {
 
 fn value_fingerprint(value_json: &str) -> (String, usize) {
     if let Ok(text) = serde_json::from_str::<String>(value_json) {
-        return (
-            hex_lower(Sha256::digest(text.as_bytes())),
-            text.len(),
-        );
+        return (hex_lower(Sha256::digest(text.as_bytes())), text.len());
     }
     (
         hex_lower(Sha256::digest(value_json.as_bytes())),
@@ -108,7 +105,6 @@ fn value_fingerprint(value_json: &str) -> (String, usize) {
 fn now_ms() -> u64 {
     js_sys::Date::now() as u64
 }
-
 
 fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
     if !crate::pool::access::protected_namespace(namespace) {
@@ -175,29 +171,6 @@ fn provider_caller(caller: &Caller) -> bool {
     )
 }
 
-pub(crate) fn ensure_vfs_version_triggers(sql: &SqlStorage) -> Result<(), KernelError> {
-    for stmt in [
-        "CREATE TABLE IF NOT EXISTS vfs_versions (session_id TEXT PRIMARY KEY, version INTEGER NOT NULL)",
-        "CREATE TRIGGER IF NOT EXISTS vfs_ver_on_insert AFTER INSERT ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN INSERT INTO vfs_versions (session_id, version) VALUES (substr(NEW.namespace, 5), 1) ON CONFLICT (session_id) DO UPDATE SET version = version + 1; END",
-        "CREATE TRIGGER IF NOT EXISTS vfs_ver_on_update AFTER UPDATE ON kv WHEN NEW.namespace LIKE 'vfs:%' BEGIN INSERT INTO vfs_versions (session_id, version) VALUES (substr(NEW.namespace, 5), 1) ON CONFLICT (session_id) DO UPDATE SET version = version + 1; END",
-        "CREATE TRIGGER IF NOT EXISTS vfs_ver_on_delete AFTER DELETE ON kv WHEN OLD.namespace LIKE 'vfs:%' BEGIN INSERT INTO vfs_versions (session_id, version) VALUES (substr(OLD.namespace, 5), 1) ON CONFLICT (session_id) DO UPDATE SET version = version + 1; END",
-    ] {
-        sql.exec(stmt, Vec::new()).map_err(storage_failure)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn vfs_version(sql: &SqlStorage, session_id: &str) -> Result<i64, KernelError> {
-    let rows: Vec<SeqRow> = sql
-        .exec(
-            "SELECT version AS seq FROM vfs_versions WHERE session_id = ? LIMIT 1",
-            vec![session_id.into()],
-        )
-        .and_then(|cursor| cursor.to_array())
-        .map_err(storage_failure)?;
-    Ok(rows.first().map_or(0, |row| row.seq))
-}
-
 pub(crate) fn ensure_tables(sql: &SqlStorage) -> Result<(), KernelError> {
     sql.exec(CREATE_KV, Vec::new()).map_err(storage_failure)?;
     sql.exec(CREATE_LOGS, Vec::new()).map_err(storage_failure)?;
@@ -209,10 +182,13 @@ pub(crate) fn read_kv<T: DeserializeOwned>(
     namespace: &str,
     key: &str,
 ) -> Result<Option<T>, KernelError> {
-    let rows: Vec<ValueRow> = sql.exec(
-        "SELECT value FROM kv WHERE namespace = ? AND key = ? LIMIT 1",
-        vec![namespace.into(), key.into()],
-    ).and_then(|cursor| cursor.to_array()).map_err(storage_failure)?;
+    let rows: Vec<ValueRow> = sql
+        .exec(
+            "SELECT value FROM kv WHERE namespace = ? AND key = ? LIMIT 1",
+            vec![namespace.into(), key.into()],
+        )
+        .and_then(|cursor| cursor.to_array())
+        .map_err(storage_failure)?;
     rows.first().map(|row| decode(&row.value)).transpose()
 }
 
@@ -312,13 +288,18 @@ impl DoSqliteStoragePlugin {
             "SELECT version AS seq FROM nacho_schema WHERE id = 1",
             Vec::new(),
         )?;
-        if versions.first().is_some_and(|row| row.seq != i64::from(SCHEMA_VERSION)) {
-            return Err(KernelError::plugin("storage", "Unsupported Durable Object schema"));
+        if versions
+            .first()
+            .is_some_and(|row| row.seq != i64::from(SCHEMA_VERSION))
+        {
+            return Err(KernelError::plugin(
+                "storage",
+                "Unsupported Durable Object schema",
+            ));
         }
         self.exec(CREATE_KV, Vec::new())?;
         self.exec(CREATE_LOGS, Vec::new())?;
         if !self.pool {
-            ensure_vfs_version_triggers(&self.sql)?;
             self.exec(
                 "DELETE FROM kv WHERE namespace='acp_host_boat' OR (namespace='acp_remote' AND key IN ('config','hosts'))",
                 Vec::new(),
@@ -357,7 +338,11 @@ impl DoSqliteStoragePlugin {
         }
     }
 
-    async fn provider_get(&self, caller: &Caller, req: storage::KvGetReq) -> Result<storage::KvGetRes, KernelError> {
+    async fn provider_get(
+        &self,
+        caller: &Caller,
+        req: storage::KvGetReq,
+    ) -> Result<storage::KvGetRes, KernelError> {
         if !provider_caller(caller) {
             return Ok(storage::KvGetRes { value: None });
         }
@@ -374,12 +359,18 @@ impl DoSqliteStoragePlugin {
         req: KvListKeysReq,
     ) -> Result<KvListKeysRes, KernelError> {
         if !provider_caller(caller) {
-            return Ok(KvListKeysRes { keys: Vec::new(), next: None });
+            return Ok(KvListKeysRes {
+                keys: Vec::new(),
+                next: None,
+            });
         }
         self.refresh_provider_overlay(false).await;
         let overlay = self.overlay.lock().await;
         let after = req.after.as_deref();
-        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_LIST_LIMIT)
+            .clamp(1, MAX_LIST_LIMIT);
         let mut keys: Vec<String> = overlay
             .list(&req.prefix)
             .into_iter()
@@ -405,7 +396,10 @@ impl DoSqliteStoragePlugin {
         self.refresh_provider_overlay(false).await;
         let overlay = self.overlay.lock().await;
         let after = req.after.as_deref();
-        let limit = req.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .clamp(1, MAX_PAGE_LIMIT);
         let mut entries: Vec<KvEntry> = overlay
             .list(&req.prefix)
             .into_iter()
@@ -430,7 +424,10 @@ impl DoSqliteStoragePlugin {
         self.refresh_provider_overlay(false).await;
         let overlay = self.overlay.lock().await;
         let after = req.after.as_deref();
-        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_LIST_LIMIT)
+            .clamp(1, MAX_LIST_LIMIT);
         let mut rows: Vec<KvEntry> = overlay
             .list(&req.prefix)
             .into_iter()
@@ -479,16 +476,10 @@ impl DoSqliteStoragePlugin {
             .into_iter()
             .map(|entry| {
                 let (sha256, size_bytes) = match entry.value.as_str() {
-                    Some(text) => (
-                        hex_lower(Sha256::digest(text.as_bytes())),
-                        text.len(),
-                    ),
+                    Some(text) => (hex_lower(Sha256::digest(text.as_bytes())), text.len()),
                     None => {
                         let raw = serde_json::to_string(&entry.value).unwrap_or_default();
-                        (
-                            hex_lower(Sha256::digest(raw.as_bytes())),
-                            raw.len(),
-                        )
+                        (hex_lower(Sha256::digest(raw.as_bytes())), raw.len())
                     }
                 };
                 KvEntryHash {
@@ -501,9 +492,15 @@ impl DoSqliteStoragePlugin {
         Ok(KvListHashesRes { entries, next })
     }
 
-    async fn provider_list(&self, caller: &Caller, req: KvListReq) -> Result<KvListRes, KernelError> {
+    async fn provider_list(
+        &self,
+        caller: &Caller,
+        req: KvListReq,
+    ) -> Result<KvListRes, KernelError> {
         if !provider_caller(caller) {
-            return Ok(KvListRes { entries: Vec::new() });
+            return Ok(KvListRes {
+                entries: Vec::new(),
+            });
         }
         self.refresh_provider_overlay(false).await;
         let overlay = self.overlay.lock().await;
@@ -512,7 +509,11 @@ impl DoSqliteStoragePlugin {
         })
     }
 
-    async fn provider_write(&self, caller: &Caller, req: storage::KvPutReq) -> Result<serde_json::Value, KernelError> {
+    async fn provider_write(
+        &self,
+        caller: &Caller,
+        req: storage::KvPutReq,
+    ) -> Result<serde_json::Value, KernelError> {
         if provider_caller(caller) {
             let mut overlay = self.overlay.lock().await;
             overlay.put(&req.key, req.value);
@@ -520,7 +521,11 @@ impl DoSqliteStoragePlugin {
         Ok(json!({ "ok": true }))
     }
 
-    async fn provider_delete(&self, caller: &Caller, req: storage::KvDeleteReq) -> Result<serde_json::Value, KernelError> {
+    async fn provider_delete(
+        &self,
+        caller: &Caller,
+        req: storage::KvDeleteReq,
+    ) -> Result<serde_json::Value, KernelError> {
         if provider_caller(caller) {
             let mut overlay = self.overlay.lock().await;
             overlay.remove(&req.key);
@@ -551,10 +556,16 @@ impl DoSqliteStoragePlugin {
         force: bool,
     ) -> Result<serde_json::Value, KernelError> {
         if !self.session {
-            return Err(KernelError::plugin("unknown_method", "providers_overlay_refresh"));
+            return Err(KernelError::plugin(
+                "unknown_method",
+                "providers_overlay_refresh",
+            ));
         }
         if !caller.is_host() && !provider_caller(caller) {
-            return Err(KernelError::plugin("forbidden", "provider overlay refresh is internal"));
+            return Err(KernelError::plugin(
+                "forbidden",
+                "provider overlay refresh is internal",
+            ));
         }
         self.refresh_provider_overlay(force).await;
         let rev = self.overlay.lock().await.rev();
@@ -622,7 +633,10 @@ impl DoSqliteStoragePlugin {
     }
 
     fn kv_list_keys_sync(&self, req: storage::KvListKeysReq) -> Result<KvListKeysRes, KernelError> {
-        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_LIST_LIMIT)
+            .clamp(1, MAX_LIST_LIMIT);
         let rows: Vec<KeyRow> = self.rows(
             "SELECT key FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
             vec![
@@ -640,7 +654,10 @@ impl DoSqliteStoragePlugin {
     }
 
     fn kv_list_page_sync(&self, req: storage::KvListPageReq) -> Result<KvListPageRes, KernelError> {
-        let limit = req.limit.unwrap_or(DEFAULT_PAGE_LIMIT).clamp(1, MAX_PAGE_LIMIT);
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_PAGE_LIMIT)
+            .clamp(1, MAX_PAGE_LIMIT);
         let rows: Vec<KvRow> = self.rows(
             "SELECT key, value FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
             vec![
@@ -659,12 +676,17 @@ impl DoSqliteStoragePlugin {
                 value: decode(&row.value)?,
             });
         }
-        let next = has_more.then(|| entries.last().map(|entry| entry.key.clone())).flatten();
+        let next = has_more
+            .then(|| entries.last().map(|entry| entry.key.clone()))
+            .flatten();
         Ok(KvListPageRes { entries, next })
     }
 
     fn kv_list_sizes_sync(&self, req: KvListSizesReq) -> Result<KvListSizesRes, KernelError> {
-        let limit = req.limit.unwrap_or(DEFAULT_LIST_LIMIT).clamp(1, MAX_LIST_LIMIT);
+        let limit = req
+            .limit
+            .unwrap_or(DEFAULT_LIST_LIMIT)
+            .clamp(1, MAX_LIST_LIMIT);
         let rows: Vec<KeySizeRow> = self.rows(
             "SELECT key, CASE WHEN json_type(value) = 'text' THEN length(CAST(json_extract(value, '$') AS BLOB)) ELSE 0 END AS size_bytes FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
             vec![
@@ -712,7 +734,9 @@ impl DoSqliteStoragePlugin {
                 size_bytes,
             });
         }
-        let next = has_more.then(|| entries.last().map(|entry| entry.key.clone())).flatten();
+        let next = has_more
+            .then(|| entries.last().map(|entry| entry.key.clone()))
+            .flatten();
         Ok(KvListHashesRes { entries, next })
     }
 
@@ -749,10 +773,16 @@ impl DoSqliteStoragePlugin {
             .await
             .map_err(storage_failure)?;
         if result["error"] == "payload_too_large" {
-            return Err(KernelError::plugin("storage", "AGENTS.md exceeds the 64 KiB encoded limit"));
+            return Err(KernelError::plugin(
+                "storage",
+                "AGENTS.md exceeds the 64 KiB encoded limit",
+            ));
         }
         if result.get("value").is_none() && result["ok"] != true {
-            return Err(KernelError::plugin("storage", "Cannot access account setting"));
+            return Err(KernelError::plugin(
+                "storage",
+                "Cannot access account setting",
+            ));
         }
         Ok(result)
     }
@@ -955,11 +985,7 @@ impl DoSqliteStoragePlugin {
         };
         let mut rows: Vec<LogRow> = self.rows(
             sql,
-            vec![
-                req.tail.stream.into(),
-                cursor.into(),
-                (limit as i64).into(),
-            ],
+            vec![req.tail.stream.into(), cursor.into(), (limit as i64).into()],
         )?;
         rows.reverse();
         let entries = rows
@@ -1053,9 +1079,7 @@ impl PluginInstance for DoSqliteStoragePlugin {
                 && caller.plugin_id() == Some("nacho.sandbox-boat")
                 && matches!(method, "kv_get" | "kv_compare_put")
                 && let Some(data) = input.parse_json::<serde_json::Value>()?.as_object()
-                && data
-                    .get("namespace")
-                    .and_then(serde_json::Value::as_str)
+                && data.get("namespace").and_then(serde_json::Value::as_str)
                     == Some("boat_lifecycle")
                 && data
                     .get("key")

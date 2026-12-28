@@ -58,11 +58,13 @@ pub(super) fn response(
                 .insert(path.into(), v["size"].as_u64().unwrap_or_default() as usize);
         }
         "list_files" => {
-            return Ok(ops::list_files_response(
+            let mut list = ops::list_files_response(
                 serde_json::from_value(v["paths"].clone())
                     .map_err(|e| KernelError::plugin("workspace_owner", err(e)))?,
                 &q.prefix,
-            ));
+            );
+            list.file_sizes = serde_json::from_value(v["sizes"].clone()).unwrap_or_default();
+            return Ok(list);
         }
         "write_file" => {
             return ops::write_file_response(

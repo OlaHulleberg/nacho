@@ -82,7 +82,110 @@ pub(crate) async fn send_with_confirmation<H: Host>(
         body: body_str,
         timeout_ms: call.timeout_ms,
     };
-    call_json(host, services::HTTP, "request", &req).await
+    let mode = if call.method == "POST" && call.path.ends_with("/commands") {
+        RetryMode::None
+    } else {
+        RetryMode::Transient
+    };
+    request_with_retry(host, &req, mode).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RetryMode {
+    None,
+    Transient,
+}
+
+fn stopping(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    !lower.contains("does not fit")
+        && !lower.contains("vm is in use")
+        && ["stopping", "archiv", "resuming"]
+            .iter()
+            .any(|s| lower.contains(s))
+}
+
+fn transient(res: &Result<HttpResponse, HostError>) -> bool {
+    match res {
+        Ok(r) if r.status == 409 => stopping(&r.body),
+        Ok(r) => matches!(r.status, 408 | 429 | 500 | 502..=504 | 520..=524),
+        Err(e) => matches!(
+            e.code.as_str(),
+            "http"
+                | "network"
+                | "http_request"
+                | "http_timeout"
+                | "http_transport"
+                | "transport"
+                | "timeout"
+                | "fetch_failed"
+        ),
+    }
+}
+
+fn retry_delay(res: &Result<HttpResponse, HostError>, attempt: u64) -> u64 {
+    if let Ok(r) = res
+        && r.status == 429
+        && let Some((_, raw)) = r
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        && let Ok(seconds) = raw.trim().parse::<u64>()
+    {
+        return seconds.min(5) * 1000;
+    }
+    let jitter = crate::random_bytes_32().map_or(0, |bytes| u64::from(bytes[0]) % 100);
+    (200 << attempt) + jitter
+}
+
+pub async fn request_with_retry<H: Host>(
+    host: &H,
+    req: &HttpRequest,
+    mode: RetryMode,
+) -> Result<HttpResponse, HostError> {
+    send_with_retry(req, mode, || {
+        call_json(host, services::HTTP, "request", req)
+    })
+    .await
+}
+
+pub async fn send_with_retry<F, Fut>(
+    req: &HttpRequest,
+    mode: RetryMode,
+    mut send: F,
+) -> Result<HttpResponse, HostError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<HttpResponse, HostError>>,
+{
+    let path = req
+        .url
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    if mode == RetryMode::None
+        || (req.method.eq_ignore_ascii_case("POST") && path.ends_with("/commands"))
+    {
+        return send().await;
+    }
+    let mut result = send().await;
+    for attempt in 0..2 {
+        if !transient(&result) {
+            break;
+        }
+        crate::lease::sleep_ms(retry_delay(&result, attempt)).await;
+        result = send().await;
+        if req.method == "DELETE"
+            && let Ok(r) = &mut result
+            && r.status == 404
+        {
+            r.status = 200;
+            r.body =
+                json!({"ok":true,"operation":{"targetId":path.rsplit('/').next()}}).to_string();
+        }
+    }
+    result
 }
 
 pub fn map_http_error(status: u16, body: &str) -> HostError {
@@ -94,17 +197,13 @@ pub fn map_http_error(status: u16, body: &str) -> HostError {
         .chars()
         .take(240)
         .collect();
-    let lower = snippet.to_ascii_lowercase();
     let code = match status {
         _ if status == 504 || parsed["code"] == "sandbox_unresponsive" => {
             "boat_sandbox_unresponsive"
         }
-        409 if parsed["code"] == "sandbox_stopping"
-            || lower.contains("stopping")
-            || lower.contains("archiv") =>
-        {
-            "boat_sandbox_stopping"
-        }
+        409 if stopping(body) => "boat_sandbox_stopping",
+        409 if body.to_ascii_lowercase().contains("does not fit") => "boat_tier_rejected",
+        400 | 422 => "boat_invalid_request",
         404 => "boat_not_found",
         401 | 403 => "sandbox_unconfigured",
         402 => "sandbox_quota_exhausted",

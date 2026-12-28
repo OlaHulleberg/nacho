@@ -5,7 +5,7 @@ use nacho_orchestration::{Direction, FileTransfer, TransferSource};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{CfExecRouterPlugin, container_cf, handle_exec, outputs, plugin_err, sandbox_service};
+use super::{CfExecRouterPlugin, container_cf, outputs, plugin_err, sandbox_service};
 use crate::peer_threads::check_account_thread;
 use crate::storage_do::read_kv;
 use crate::worker_app::{SESSION_BINDING, worker_failure};
@@ -117,21 +117,6 @@ impl CfExecRouterPlugin {
         }
     }
 
-    async fn ensure_container(&self, target: &str) -> Result<(), KernelError> {
-        let hydration =
-            read_kv::<nacho_contracts::exec::RepoHydration>(&self.sql, "repo_hydration", target)?;
-        let init = json!({"session_id":target, "backend":"container","language":"shell",
-            "code":":","workspace_deferred":true,"hydration":hydration,"timeout_ms":120000});
-        let ready = handle_exec(self, Payload::json(&init)?).await?;
-        if ready.exit_code != 0 {
-            return Err(plugin_err(
-                "sandbox_unavailable",
-                "Could not hydrate target sandbox",
-            ));
-        }
-        Ok(())
-    }
-
     async fn export(
         &self,
         id: &str,
@@ -140,9 +125,6 @@ impl CfExecRouterPlugin {
     ) -> Result<OutputObject, KernelError> {
         if t.source == TransferSource::Output {
             return self.output_object(id, &t.source_path, object_owner);
-        }
-        if t.source == TransferSource::Container {
-            self.ensure_container(id).await?;
         }
         let input = json!({"session_id":id,"path":t.source_path,
             "container":t.source == TransferSource::Container});
@@ -177,6 +159,38 @@ impl CfExecRouterPlugin {
             .ok_or_else(denied)
     }
 
+    async fn import_overlay(
+        &self,
+        id: &str,
+        path: &str,
+        object: &OutputObject,
+    ) -> Result<(), KernelError> {
+        let bucket = self.env.bucket("NACHO_STORAGE").map_err(|_| denied())?;
+        let item = bucket
+            .get(&object.key)
+            .execute()
+            .await
+            .map_err(|_| denied())?
+            .ok_or_else(denied)?;
+        if item.etag() != object.etag || item.size() != object.size_bytes {
+            return Err(denied());
+        }
+        if item.size() > 8 * 1024 * 1024 {
+            return Err(plugin_err(
+                "workspace_limit",
+                "Transfers over 8 MiB require a running sandbox",
+            ));
+        }
+        let bytes = item
+            .body()
+            .ok_or_else(denied)?
+            .bytes()
+            .await
+            .map_err(|_| denied())?;
+        crate::workspace_broker::import_bytes(&self.broker, id, path, &bytes)
+            .map_err(|e| plugin_err("import_failed", e))
+    }
+
     async fn import(
         &self,
         object_owner: &str,
@@ -185,7 +199,15 @@ impl CfExecRouterPlugin {
         object: &OutputObject,
     ) -> Result<(), KernelError> {
         self.check_object(object_owner, object)?;
-        self.ensure_container(target).await?;
+        let _guard = self.lock_session(target).await;
+        let path = crate::workspace_broker::canonical(path)?;
+        if crate::workspace_broker::status(&self.broker, target)
+            .map_err(|_| denied())?
+            .owner_kind
+            == "isolate"
+        {
+            return self.import_overlay(target, &path, object).await;
+        }
         let mut body = json!({"session_id":target,"path":path,"object":object});
         match sandbox_service(self, target).await?.as_deref() {
             Some("service.sandbox.cloudflare") | None => {
@@ -220,10 +242,8 @@ pub(super) async fn run(
     let t = &mut req.transfer;
     if t.source == TransferSource::Attachment && t.direction == Direction::Push {
         let path = &t.source_path;
-        t.source_path = path
-            .strip_prefix("/home/user/workspace/")
-            .or_else(|| path.strip_prefix("/workspace/"))
-            .unwrap_or(path)
+        t.source_path = nacho_contracts::workspace::normalize_workspace_path(path)
+            .ok_or_else(denied)?
             .to_owned();
         t.source = TransferSource::Container;
     }

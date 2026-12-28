@@ -20,7 +20,7 @@ pub struct Program {
 }
 
 impl Program {
-    pub(crate) fn new(request: &ExecRequest, mut bindings: Value) -> Self {
+    pub fn new(request: &ExecRequest, mut bindings: Value) -> Self {
         Self {
             request: request.clone(),
             event: bindings
@@ -46,6 +46,8 @@ impl Program {
 pub struct Bridge {
     ctx: Context,
     session: String,
+    budget: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    workspace: String,
     guard: Value,
     invocation: Option<ToolInvocation>,
 }
@@ -65,6 +67,8 @@ impl Bridge {
                 .logical_session_id
                 .clone()
                 .unwrap_or_else(|| request.session_id.clone()),
+            budget: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1024 * 1024)),
+            workspace: request.session_id.clone(),
             guard: program.guard.clone(),
             invocation: request.invocation.clone(),
         }
@@ -100,7 +104,60 @@ impl Bridge {
         }
     }
 
+    async fn workspace(&self, input: &str) -> Result<Value, KernelError> {
+        use nacho_contracts::exec::{ExecWorkspaceReq, ExecWorkspaceRes};
+        use std::sync::atomic::Ordering;
+        self.check().await?;
+        let (op, path): (String, String) =
+            serde_json::from_str(input).map_err(|e| KernelError::Serialization(e.to_string()))?;
+        let mut q = ExecWorkspaceReq {
+            session_id: self.workspace.clone(),
+            ..Default::default()
+        };
+        match op.as_str() {
+            "list" => {
+                q.op = "list_files".into();
+                q.prefix = path;
+            }
+            "read" => {
+                q.op = "read_file".into();
+                q.path = Some(path);
+            }
+            _ => return Err(KernelError::plugin("invalid_input", "Invalid fs operation")),
+        }
+        let reply = self
+            .ctx
+            .call_service(services::EXEC, "workspace", Payload::json(&q)?)
+            .await;
+        let result: ExecWorkspaceRes = match reply {
+            Err(KernelError::Plugin { code, .. }) if code == "file_not_found" => {
+                return Ok(json!({"value":null}));
+            }
+            other => other?.parse_json()?,
+        };
+        let value = if op == "list" {
+            json!(result.listed)
+        } else {
+            json!(result.content)
+        };
+        let size = value.to_string().len();
+        self.budget
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(size)
+            })
+            .map_err(|_| {
+                KernelError::plugin(
+                    "workspace_limit",
+                    "JavaScript workspace read limit exceeded",
+                )
+            })?;
+        Ok(json!({"value":value}))
+    }
+
     async fn invoke(&self, input: &str) -> Result<Value, KernelError> {
+        if let Some(fs) = input.strip_prefix("fs:") {
+            return self.workspace(fs).await;
+        }
         if input == "list" {
             self.check().await?;
             let result = self

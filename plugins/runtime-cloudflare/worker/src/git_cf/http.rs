@@ -5,14 +5,12 @@ use nacho_contracts::github::{
     GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudWritePolicy,
 };
 
-use super::gh_policy::{
-    gh_graphql_is_mutation, gh_path_valid, gh_repo_from_path, is_repo_path,
-};
+use super::gh_policy::{gh_graphql_is_mutation, gh_path_valid, gh_repo_from_path, is_repo_path};
 use crate::github_policy::github_branch_push_allowed;
 use nacho_contracts::services;
 use nacho_contracts::workspace_git::{WorkspaceGitProofCommit, WorkspaceGitProofRes};
-use serde::Deserialize;
 use nacho_kernel::{Kernel, KernelError, Payload};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use worker::{Env, Request, Response, State};
 
@@ -89,7 +87,6 @@ impl TurnId {
         }
     }
 }
-
 
 #[derive(Debug, Clone, Deserialize)]
 struct MintReq {
@@ -289,22 +286,29 @@ fn encode_branch_path(branch: &str) -> String {
 
 async fn fetch_upstream(env: &Env) -> Result<UpstreamAuthInfo, GitError> {
     let value = ui_json(env, "/internal/github/upstream", json!({})).await?;
-    serde_json::from_value(value)
-        .map_err(|_| GitError::new(502, "git_authority_unavailable", "Invalid upstream authorization response."))
+    serde_json::from_value(value).map_err(|_| {
+        GitError::new(
+            502,
+            "git_authority_unavailable",
+            "Invalid upstream authorization response.",
+        )
+    })
 }
 
 async fn refresh_capability(
     server: &ServerContext<'_>,
     check: &ScopeCheck<'_>,
 ) -> Result<CapabilityContext, GitError> {
-    let (inv, binding) = server.db.verify_capability(check.capability, server.now)?;
+    let (inv, binding) = server
+        .db
+        .verify_or_renew_capability(check.capability, server.now)?;
     let (require_read, require_intent, allow_other_repo) = check.kind.flags();
     if (require_read && !inv.scope.read) || (require_intent && !inv.scope.intent) {
-        return Err(GitError::denied("Cloud Git capability lacks the required scope."));
+        return Err(GitError::denied(
+            "Cloud Git capability lacks the required scope.",
+        ));
     }
-    if !allow_other_repo
-        && (inv.owner != check.owner || inv.repo != check.repo)
-    {
+    if !allow_other_repo && (inv.owner != check.owner || inv.repo != check.repo) {
         return Err(GitError::denied(
             "Cloud Git capability does not match this repository.",
         ));
@@ -358,10 +362,7 @@ fn authorize_endpoint(req: &AuthorizeReq) -> Result<(String, Option<String>), Gi
             if !matches!(service, "git-upload-pack" | "git-receive-pack") {
                 return Err(GitError::bad_request("Unsupported Git discovery service."));
             }
-            Ok((
-                "info/refs".to_owned(),
-                Some(service.to_owned()),
-            ))
+            Ok(("info/refs".to_owned(), Some(service.to_owned())))
         }
         ("POST", "git-upload-pack") => {
             if req.service.is_some() {
@@ -369,7 +370,9 @@ fn authorize_endpoint(req: &AuthorizeReq) -> Result<(String, Option<String>), Gi
             }
             Ok(("git-upload-pack".to_owned(), None))
         }
-        _ => Err(GitError::denied("Git endpoint is not allowed by this capability.")),
+        _ => Err(GitError::denied(
+            "Git endpoint is not allowed by this capability.",
+        )),
     }
 }
 
@@ -526,7 +529,9 @@ async fn verify_repo_identity(
     .await?;
     let identity: Option<RepoIdentityInfo> = decode(value)?;
     let Some(identity) = identity else {
-        return Err(GitError::denied("Connect GitHub in Cloud settings before pushing."));
+        return Err(GitError::denied(
+            "Connect GitHub in Cloud settings before pushing.",
+        ));
     };
     let expected_name = format!("{owner}/{repo}");
     if !identity.full_name.eq_ignore_ascii_case(&expected_name) {
@@ -585,7 +590,8 @@ async fn verify_remote_ref(
     let value = ui_json(
         server.env,
         "/internal/github/api-request",
-        serde_json::to_value(&api_req).map_err(|_| GitError::bad_request("Invalid API request."))?,
+        serde_json::to_value(&api_req)
+            .map_err(|_| GitError::bad_request("Invalid API request."))?,
     )
     .await?;
     let result: ApiResultInfo = decode(value)?;
@@ -594,14 +600,22 @@ async fn verify_remote_ref(
         return match result.status {
             404 => Ok(()),
             200 => Err(GitError::conflict("Remote ref already exists.")),
-            _ => Err(GitError::new(502, "github_upstream_error", "GitHub ref check failed.")),
+            _ => Err(GitError::new(
+                502,
+                "github_upstream_error",
+                "GitHub ref check failed.",
+            )),
         };
     }
     if result.status == 404 {
         return Err(GitError::conflict("Remote ref is missing."));
     }
     if result.status != 200 {
-        return Err(GitError::new(502, "github_upstream_error", "GitHub ref check failed."));
+        return Err(GitError::new(
+            502,
+            "github_upstream_error",
+            "GitHub ref check failed.",
+        ));
     }
     let parsed: Value = result
         .body
@@ -609,7 +623,9 @@ async fn verify_remote_ref(
         .and_then(|body| serde_json::from_str(body).ok())
         .unwrap_or(Value::Null);
     if parsed["object"]["sha"].as_str() != Some(req.old_oid.as_str()) {
-        return Err(GitError::conflict("Remote ref moved; push preparation is stale."));
+        return Err(GitError::conflict(
+            "Remote ref moved; push preparation is stale.",
+        ));
     }
     Ok(())
 }
@@ -635,10 +651,19 @@ fn plugin_git_error(error: KernelError) -> GitError {
     let status = match code.as_str() {
         "invalid_argument" | "proof_invalid" | "proof_too_large" | "proof_shallow"
         | "proof_incomplete" | "proof_mismatch" => 400,
-        "github_unconfigured" | "github_read_only" | "github_push_denied"
-        | "protected_branch" | "branch_prefix_not_allowed" | "forbidden_caller" => 403,
-        "conflict" | "remote_ref_changed" | "github_account_changed" | "binding_changed"
-        | "workspace_changed" | "github_repo_identity_mismatch" | "push_requires_tool" => 409,
+        "github_unconfigured"
+        | "github_read_only"
+        | "github_push_denied"
+        | "protected_branch"
+        | "branch_prefix_not_allowed"
+        | "forbidden_caller" => 403,
+        "conflict"
+        | "remote_ref_changed"
+        | "github_account_changed"
+        | "binding_changed"
+        | "workspace_changed"
+        | "github_repo_identity_mismatch"
+        | "push_requires_tool" => 409,
         _ => 502,
     };
     let static_code = match status {
@@ -658,10 +683,9 @@ fn build_intent_request(
 ) -> CloudPushIntentReq {
     let binding = ctx.binding.as_ref();
     let repo_id = binding.and_then(|item| {
-        (item.owner.eq_ignore_ascii_case(&req.owner)
-            && item.repo.eq_ignore_ascii_case(&req.repo))
-        .then_some(item.repo_id)
-        .flatten()
+        (item.owner.eq_ignore_ascii_case(&req.owner) && item.repo.eq_ignore_ascii_case(&req.repo))
+            .then_some(item.repo_id)
+            .flatten()
     });
     CloudPushIntentReq {
         invocation_id: ctx.inv.invocation_id.clone(),
@@ -701,13 +725,15 @@ fn pending_output(
     invocation_id: &str,
     response: CloudPushIntentRes,
 ) -> Result<HandlerOutput, GitError> {
-    let pending = response.pending.clone().unwrap_or_else(|| {
-        nacho_contracts::tools::PendingToolCall {
-            request_id: response.write_request_id.clone().unwrap_or_default(),
-            summary: response.message.clone(),
-            detail: response.message.clone(),
-        }
-    });
+    let pending =
+        response
+            .pending
+            .clone()
+            .unwrap_or_else(|| nacho_contracts::tools::PendingToolCall {
+                request_id: response.write_request_id.clone().unwrap_or_default(),
+                summary: response.message.clone(),
+                detail: response.message.clone(),
+            });
     if pending.request_id.trim().is_empty() {
         return Err(GitError::new(
             502,
@@ -759,7 +785,9 @@ async fn handle_intent(
     };
     let ctx = refresh_capability(server, &check).await?;
     if ctx.upstream.anonymous {
-        return Err(GitError::denied("Connect GitHub in Cloud settings before pushing."));
+        return Err(GitError::denied(
+            "Connect GitHub in Cloud settings before pushing.",
+        ));
     }
     let intent = build_intent_request(&req, &ref_name, &proof, &ctx);
     let response = call_push_intent(kernel, &intent).await?;
@@ -796,7 +824,10 @@ async fn authorize_claim(
     ctx: &CapabilityContext,
     req: &ClaimReq,
 ) -> Result<(), GitError> {
-    let binding_generation = ctx.binding.as_ref().map_or(0, |item| item.binding_generation);
+    let binding_generation = ctx
+        .binding
+        .as_ref()
+        .map_or(0, |item| item.binding_generation);
     let permit = server.db.peek_claimable_permit(ClaimTuple {
         invocation_id: &ctx.inv.invocation_id,
         binding_generation,
@@ -824,10 +855,7 @@ async fn authorize_claim(
     Ok(())
 }
 
-async fn handle_claim(
-    server: &ServerContext<'_>,
-    input: Value,
-) -> Result<HandlerOutput, GitError> {
+async fn handle_claim(server: &ServerContext<'_>, input: Value) -> Result<HandlerOutput, GitError> {
     let req: ClaimReq = decode(input)?;
     validate_claim_request(&req)?;
     let check = ScopeCheck {
@@ -838,10 +866,15 @@ async fn handle_claim(
     };
     let ctx = refresh_capability(server, &check).await?;
     if ctx.upstream.anonymous {
-        return Err(GitError::denied("Connect GitHub in Cloud settings before pushing."));
+        return Err(GitError::denied(
+            "Connect GitHub in Cloud settings before pushing.",
+        ));
     }
     authorize_claim(server, &ctx, &req).await?;
-    let binding_generation = ctx.binding.as_ref().map_or(0, |item| item.binding_generation);
+    let binding_generation = ctx
+        .binding
+        .as_ref()
+        .map_or(0, |item| item.binding_generation);
     let claimed = server.db.claim_permit(ClaimTuple {
         invocation_id: &ctx.inv.invocation_id,
         binding_generation,
@@ -865,10 +898,7 @@ async fn handle_claim(
     })))
 }
 
-async fn require_gh_write_policy(
-    server: &ServerContext<'_>,
-    path: &str,
-) -> Result<(), GitError> {
+async fn require_gh_write_policy(server: &ServerContext<'_>, path: &str) -> Result<(), GitError> {
     let denied = || {
         GitError::new(
             403,
@@ -922,17 +952,18 @@ fn gh_authority_request(
     }
 }
 
-async fn handle_gh(
-    server: &ServerContext<'_>,
-    input: Value,
-) -> Result<HandlerOutput, GitError> {
+async fn handle_gh(server: &ServerContext<'_>, input: Value) -> Result<HandlerOutput, GitError> {
     let req: GhReq = decode(input)?;
     if !gh_path_valid(&req.path) {
         return Err(GitError::bad_request("Invalid GitHub API path."));
     }
-    let (inv, _) = server.db.verify_capability(&req.capability, server.now)?;
+    let (inv, _) = server
+        .db
+        .verify_or_renew_capability(&req.capability, server.now)?;
     if !inv.scope.read {
-        return Err(GitError::denied("Cloud Git capability lacks the required scope."));
+        return Err(GitError::denied(
+            "Cloud Git capability lacks the required scope.",
+        ));
     }
     let upstream = fetch_upstream(server.env).await?;
     if upstream.anonymous {
@@ -986,7 +1017,11 @@ async fn run_path(
         "/internal/git/authorize" => handle_authorize(server, input).await,
         "/internal/git/intent" => {
             let kernel = kernel.ok_or_else(|| {
-                GitError::new(503, "git_authority_unavailable", "Session kernel is unavailable.")
+                GitError::new(
+                    503,
+                    "git_authority_unavailable",
+                    "Session kernel is unavailable.",
+                )
             })?;
             handle_intent(server, kernel, input).await
         }
@@ -1009,7 +1044,11 @@ pub(crate) async fn dispatch_internal(
     }
     let db = Db::from_state(state);
     if db.initialize().is_err() {
-        return error_response(GitError::new(500, "git_storage", "Cloud Git storage is unavailable."));
+        return error_response(GitError::new(
+            500,
+            "git_storage",
+            "Cloud Git storage is unavailable.",
+        ));
     }
     let input = match read_body(req).await {
         Ok(value) => value,

@@ -1,0 +1,300 @@
+use super::*;
+use crate::git_cf::{binding::parse_origin, db::Db};
+use futures_util::StreamExt;
+use nacho_contracts::exec::RepoHydration;
+use serde_json::json;
+use worker::{Env, Fetch, Request, RequestInit, RequestRedirect};
+
+const LIMIT: usize = 5 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct Tree {
+    tree: Vec<Node>,
+    truncated: bool,
+}
+#[derive(Deserialize)]
+struct Node {
+    path: String,
+    sha: String,
+    size: Option<usize>,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    mode: String,
+}
+#[derive(Deserialize)]
+struct Blob {
+    content: String,
+}
+
+pub(super) struct Base<'a> {
+    db: &'a Store,
+    env: &'a Env,
+    repo: String,
+    pub(super) revision: String,
+    tree: std::cell::OnceCell<Vec<Node>>,
+    bound: bool,
+    authorization: std::cell::OnceCell<String>,
+}
+
+async fn fetch(repo: &str, path: &str, auth: Option<&str>) -> Result<Vec<u8>> {
+    let mut init = RequestInit::new();
+    init.redirect = RequestRedirect::Manual;
+    init.headers.set("user-agent", "Nacho").map_err(err)?;
+    init.headers
+        .set("accept", "application/vnd.github+json")
+        .map_err(err)?;
+    if let Some(auth) = auth {
+        init.headers.set("authorization", auth).map_err(err)?;
+    }
+    let request = Request::new_with_init(
+        &format!("https://api.github.com/repos/{repo}/{path}"),
+        &init,
+    )
+    .map_err(err)?;
+    let mut response = crate::deadline::within(20000, Fetch::Request(request).send())
+        .await
+        .ok_or("GitHub timeout")?
+        .map_err(err)?;
+    if response.status_code() != 200 {
+        return Err(format!(
+            "GitHub base unavailable: HTTP {}",
+            response.status_code()
+        ));
+    }
+    let mut data = Vec::new();
+    let mut stream = response.stream().map_err(err)?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(err)?;
+        if data.len() + chunk.len() > LIMIT {
+            return Err("GitHub object exceeds isolate budget".into());
+        }
+        data.extend(chunk);
+    }
+    Ok(data)
+}
+
+fn valid_sha(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+impl<'a> Base<'a> {
+    pub(super) async fn open(db: &'a Store, env: &'a Env, id: &str) -> Result<Option<Self>> {
+        let hydration = super::durable::load_repo_hydration(db, id).unwrap_or_default();
+        let binding = Db::from_sql(db.sql())
+            .load_binding_for_workspace(id)
+            .ok()
+            .flatten();
+        let origin = binding
+            .as_ref()
+            .map(|b| b.origin.as_str())
+            .or(hydration.remote_url.as_deref());
+        let Some(origin) = origin else {
+            return Ok(None);
+        };
+        let Ok(parsed) = parse_origin(origin) else {
+            return Ok(None);
+        };
+        let repo = format!("{}/{}", parsed.owner, parsed.repo);
+        let mut base = Self {
+            db,
+            env,
+            repo,
+            revision: String::new(),
+            tree: Default::default(),
+            bound: binding.is_some(),
+            authorization: Default::default(),
+        };
+        base.revision = base.pin(id, &hydration).await?;
+        Ok(Some(base))
+    }
+
+    async fn fetch(&self, path: &str) -> Result<Vec<u8>> {
+        if self.bound && self.authorization.get().is_none() {
+            let response = crate::github_authority::internal::ui_call(
+                self.env,
+                "/internal/github/upstream",
+                json!({}),
+            )
+            .await
+            .map_err(|e| e.message)?;
+            if response.status != 200 {
+                return Err("Git authority unavailable".into());
+            }
+            if let Some(value) = response.value["authorization"].as_str() {
+                let _ = self.authorization.set(value.to_owned());
+            }
+        }
+        fetch(
+            &self.repo,
+            path,
+            self.authorization.get().map(String::as_str),
+        )
+        .await
+    }
+
+    async fn pin(&self, id: &str, h: &RepoHydration) -> Result<String> {
+        let reference = h
+            .commit
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(h.branch.as_deref())
+            .unwrap_or("HEAD");
+        let source = format!("{}@{reference}", self.repo);
+        if let Some(rev) = self
+            .db
+            .query(
+                "SELECT revision AS data FROM workspace_base WHERE session_id=? AND source=?",
+                &[id, &source],
+            )?
+            .pop()
+        {
+            return Ok(rev);
+        }
+        let rev = if valid_sha(reference) {
+            reference.to_owned()
+        } else {
+            let path = format!(
+                "commits/{}",
+                nacho_boat_client::http::percent_encode(reference)
+            );
+            let data = self.fetch(&path).await?;
+            let response: serde_json::Value = serde_json::from_slice(&data).map_err(err)?;
+            response["sha"]
+                .as_str()
+                .filter(|s| valid_sha(s))
+                .ok_or("invalid GitHub revision")?
+                .to_owned()
+        };
+        self.db.query(
+            "INSERT OR REPLACE INTO workspace_base VALUES(?,?,?)",
+            &[id, &source, &rev],
+        )?;
+        Ok(rev)
+    }
+
+    async fn object(&self, path: &str) -> Result<Vec<u8>> {
+        let key = format!("git/{}/{}", self.repo, path);
+        if let Ok(bucket) = self.env.bucket("NACHO_STORAGE") {
+            if let Some(obj) = bucket.get(&key).execute().await.map_err(err)? {
+                if obj.size() > LIMIT as u64 {
+                    return Err("oversize cached Git object".into());
+                }
+                return obj
+                    .body()
+                    .ok_or("empty cached Git object")?
+                    .bytes()
+                    .await
+                    .map_err(err);
+            } else {
+                let data = self.fetch(path).await?;
+                bucket
+                    .put(&key, data.clone())
+                    .execute()
+                    .await
+                    .map_err(err)?;
+                return Ok(data);
+            }
+        }
+        let parts = self.db.query(
+            "SELECT data FROM workspace_cache WHERE key=? ORDER BY part",
+            &[&key],
+        )?;
+        if !parts.is_empty() {
+            return STANDARD.decode(parts.concat()).map_err(err);
+        }
+        let bytes = self.fetch(path).await?;
+        self.db.atomic(|| {
+            for (n, chunk) in bytes.chunks(300000).enumerate() {
+                self.db.query(
+                    "INSERT OR REPLACE INTO workspace_cache VALUES(?,?,?)",
+                    &[&key, &n.to_string(), &STANDARD.encode(chunk)],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(bytes)
+    }
+
+    async fn tree(&self) -> Result<&[Node]> {
+        if let Some(tree) = self.tree.get() {
+            return Ok(tree);
+        }
+        let listing = self
+            .object(&format!("git/trees/{}?recursive=1", self.revision))
+            .await;
+        let nodes = match listing {
+            Ok(data) => {
+                let tree: Tree = serde_json::from_slice(&data).map_err(err)?;
+                if !tree.truncated {
+                    tree.tree
+                } else {
+                    self.subtrees().await?
+                }
+            }
+            Err(e) if e == "GitHub object exceeds isolate budget" => self.subtrees().await?,
+            Err(e) => return Err(e),
+        };
+        Ok(self.tree.get_or_init(|| nodes))
+    }
+
+    async fn subtrees(&self) -> Result<Vec<Node>> {
+        let mut pending = vec![(String::new(), self.revision.clone())];
+        let mut nodes = Vec::new();
+        let mut remaining = 12 * 1024 * 1024usize;
+        while let Some((prefix, sha)) = pending.pop() {
+            let data = self.object(&format!("git/trees/{sha}")).await?;
+            let tree: Tree = serde_json::from_slice(&data).map_err(err)?;
+            if tree.truncated {
+                return Err("GitHub directory listing is incomplete".into());
+            }
+            for mut node in tree.tree {
+                node.path.insert_str(0, &prefix);
+                remaining = remaining
+                    .checked_sub(node.path.len() + 200)
+                    .ok_or("GitHub listing exceeds isolate budget")?;
+                if node.kind == "tree" && valid_sha(&node.sha) {
+                    pending.push((node.path + "/", node.sha));
+                } else if node.size.is_some() {
+                    nodes.push(node);
+                }
+            }
+        }
+        Ok(nodes)
+    }
+
+    pub(super) fn mode(&self, path: &str) -> Option<u32> {
+        self.tree
+            .get()?
+            .iter()
+            .find(|n| n.path == path)
+            .map(|n| if n.mode == "100755" { 0o755 } else { 0o644 })
+    }
+
+    pub(super) async fn sizes(&self) -> Result<BTreeMap<String, usize>> {
+        Ok(self
+            .tree()
+            .await?
+            .iter()
+            .filter_map(|n| Some((n.path.clone(), n.size?)))
+            .collect())
+    }
+
+    pub(super) async fn read(&self, path: &str) -> Result<Option<Vec<u8>>> {
+        let Some(node) = self
+            .tree()
+            .await?
+            .iter()
+            .find(|n| n.path == path && n.size.is_some())
+        else {
+            return Ok(None);
+        };
+        if node.size.unwrap_or_default() > 3 * 1024 * 1024 || !valid_sha(&node.sha) {
+            return Err("Git blob exceeds isolate budget".into());
+        }
+        let data = self.object(&format!("git/blobs/{}", node.sha)).await?;
+        let mut blob: Blob = serde_json::from_slice(&data).map_err(err)?;
+        blob.content.retain(|c| !c.is_ascii_whitespace());
+        STANDARD.decode(blob.content).map(Some).map_err(err)
+    }
+}

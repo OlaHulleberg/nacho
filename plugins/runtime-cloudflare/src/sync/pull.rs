@@ -6,7 +6,10 @@ use super::{
 use crate::workspace::{Receipt, Stamp, valid_path};
 
 fn conflict(path: &str) -> HostError {
-    HostError::new("workspace_sync", format!("Unsafe workspace change: {path}"))
+    HostError::new(
+        "workspace_conflict",
+        format!("Unsafe workspace change: {path}"),
+    )
 }
 
 fn quote(path: &str) -> String {

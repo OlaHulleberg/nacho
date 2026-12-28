@@ -52,6 +52,25 @@ pub(crate) async fn update(
     }
 }
 
+pub(crate) async fn replace_vm(
+    host: &impl Host,
+    id: &str,
+    bound: &BoatSessionState,
+    vm: &str,
+    machine: &str,
+) -> Result<BoatSessionState, HostError> {
+    update(host, id, bound, |state| {
+        *state = BoatSessionState {
+            sandbox_id: vm.to_owned(),
+            machine_type: machine.to_owned(),
+            generation: bound.generation,
+            ..Default::default()
+        };
+        Ok(())
+    })
+    .await
+}
+
 pub(crate) async fn verify(
     host: &impl Host,
     id: &str,
@@ -78,6 +97,8 @@ pub(crate) async fn invalidate(
     bound: &BoatSessionState,
 ) -> Result<(), HostError> {
     update(host, id, bound, |state| {
+        state.helper_signature.clear();
+        state.gh_bridge_revision.clear();
         state.verified_at_ms = 0;
         state.archive_after_ms = None;
         Ok(())

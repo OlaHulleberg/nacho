@@ -6,10 +6,7 @@ use worker::{SqlStorage, SqlStorageValue};
 const SQL_BATCH_ROWS: usize = 25;
 
 fn is_safe_vfs_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.starts_with('\\')
-        && !path.split(['/', '\\']).any(|seg| seg == "..")
+    nacho_contracts::workspace::normalize_workspace_path(path).is_some_and(|v| v == path)
 }
 
 pub(crate) fn write_batch(

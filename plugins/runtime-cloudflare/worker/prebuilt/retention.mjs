@@ -42,7 +42,7 @@ export async function exerciseRetention(config) {
     })).json();
     const prefix = "sessions/time/service/";
     await request(prefix + "service.session/create_session", {id:"time"});
-    await request(prefix + "service.storage/kv_put", {namespace:"vfs:time", key:"file", value:"original"});
+    await request(prefix + "service.exec/workspace", {session_id:"time", op:"write_file", path:"file", content:"original"});
     await request(prefix + "service.tools/invoke", {
       session_id:"time", tool_name:"attach_file", arguments:{path:"file"},
     });

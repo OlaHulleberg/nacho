@@ -1,11 +1,12 @@
 [package]
 name = "nacho-sandboxd"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 license = "MIT"
 description = "Container-side execution and workspace sync daemon for Nacho remote runtimes."
 
 [dependencies]
+nacho-contracts = { path = "../../../crates/nacho-contracts" }
 nacho-workspace = { path = "../../../crates/nacho-workspace" }
 axum = "0.8"
 base64 = "0.23"

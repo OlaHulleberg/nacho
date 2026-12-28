@@ -6,10 +6,9 @@ use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::github::{
     GithubAuthMode, GithubAuthorityApiReq, GithubAuthorityApiRes,
     GithubAuthorityDeleteRepoPolicyReq, GithubAuthoritySetCoauthorReq,
-    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq,
-    GithubAuthoritySetRepoPolicyReq, GithubCloudAccountView,
-    GithubCloudEffectivePolicy, GithubCloudWritePolicy, GithubCloudRepoPolicy,
-    GithubRuntimeAuthRes,
+    GithubAuthoritySetGitIdentityReq, GithubAuthoritySetPolicyReq, GithubAuthoritySetRepoPolicyReq,
+    GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudRepoPolicy,
+    GithubCloudWritePolicy, GithubRuntimeAuthRes,
 };
 
 use crate::github_policy::{effective_cloud_policy, validate_github_repo_policy};
@@ -172,7 +171,9 @@ fn check_expected(row: &AccountRow, generation: Option<u64>, revision: Option<u6
 fn valid_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= MAX_TOKEN_LEN
-        && token.chars().all(|ch| !ch.is_control() && !ch.is_whitespace())
+        && token
+            .chars()
+            .all(|ch| !ch.is_control() && !ch.is_whitespace())
 }
 
 fn clean_optional(value: Option<String>) -> Option<String> {
@@ -313,10 +314,19 @@ fn valid_asset_url(url: &str) -> bool {
     else {
         return false;
     };
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
-    ) && !path.is_empty()
+    let host = host.to_ascii_lowercase();
+    let production = host
+        .strip_prefix("productionresultssa")
+        .and_then(|s| s.strip_suffix(".blob.core.windows.net"))
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+    (production
+        || matches!(
+            host.as_str(),
+            "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "pipelines.actions.githubusercontent.com"
+        ))
+        && !path.is_empty()
         && !path.starts_with('?')
         && url.len() <= 8192
         && !url
@@ -377,10 +387,8 @@ fn parse_json_body(response: &HttpResponse) -> Option<Value> {
 
 fn optional_text(value: &Value, key: &str, max: usize) -> Option<String> {
     let text = value.get(key)?.as_str()?.trim();
-    (!text.is_empty()
-        && text.len() <= max
-        && !text.chars().any(|ch| ch.is_control()))
-    .then(|| text.to_owned())
+    (!text.is_empty() && text.len() <= max && !text.chars().any(|ch| ch.is_control()))
+        .then(|| text.to_owned())
 }
 
 async fn token_login<H: AuthorityHost>(host: &H, token: &str) -> Result<LoginUser> {
@@ -442,9 +450,7 @@ async fn validate_installation_credential<H: AuthorityHost>(
         .ok_or_else(|| invalid("GitHub App authentication requires a numeric app_id."))?;
     let installation_id = clean_optional(installation_id.map(str::to_owned))
         .filter(|value| valid_numeric_id(value))
-        .ok_or_else(|| {
-            invalid("GitHub App authentication requires a numeric installation_id.")
-        })?;
+        .ok_or_else(|| invalid("GitHub App authentication requires a numeric installation_id."))?;
     let response = github_call(
         host,
         "GET",
@@ -500,9 +506,7 @@ async fn validate_credential<H: AuthorityHost>(
         GithubAuthMode::GhCli => Err(invalid(
             "GitHub CLI discovery is not available for Cloud accounts.",
         )),
-        GithubAuthMode::AppUser => Err(invalid(
-            "GitHub App sign-in must use Connect with GitHub.",
-        )),
+        GithubAuthMode::AppUser => Err(invalid("GitHub App sign-in must use Connect with GitHub.")),
         GithubAuthMode::Token => {
             validate_token_credential(
                 host,
@@ -538,8 +542,10 @@ async fn connect<H: AuthorityHost>(
     db: &Db,
     payload: ConnectPayload,
 ) -> Result<GithubCloudAccountView> {
-    let (expected_generation, expected_revision) =
-        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let (expected_generation, expected_revision) = required_expected(
+        payload.expected_generation,
+        payload.expected_policy_revision,
+    )?;
     let current = db.load()?;
     check_expected(&current, Some(expected_generation), Some(expected_revision))?;
     let credential = validate_credential(host, &payload).await?;
@@ -606,7 +612,10 @@ async fn active_token<H: AuthorityHost>(host: &H, db: &Db) -> Result<String> {
         }
     };
     let now = now_ms();
-    let next_refresh = grant.refresh_token.as_deref().or(Some(refresh_token.as_str()));
+    let next_refresh = grant
+        .refresh_token
+        .as_deref()
+        .or(Some(refresh_token.as_str()));
     let updated = db.update_refreshed_token(RefreshRecord {
         old_token: &token,
         new_token: &grant.access_token,
@@ -665,8 +674,10 @@ async fn device_start<H: AuthorityHost>(
     db: &Db,
     payload: StatePayload,
 ) -> Result<AccountRow> {
-    let (generation, revision) =
-        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let (generation, revision) = required_expected(
+        payload.expected_generation,
+        payload.expected_policy_revision,
+    )?;
     let current = db.load()?;
     check_expected(&current, Some(generation), Some(revision))?;
     if current.connected {
@@ -726,8 +737,10 @@ async fn device_poll<H: AuthorityHost>(
     db: &Db,
     payload: StatePayload,
 ) -> Result<AccountRow> {
-    let (generation, revision) =
-        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let (generation, revision) = required_expected(
+        payload.expected_generation,
+        payload.expected_policy_revision,
+    )?;
     let current = db.load()?;
     check_expected(&current, Some(generation), Some(revision))?;
     let Some(flow) = db.load_device_flow()? else {
@@ -764,8 +777,10 @@ async fn device_poll<H: AuthorityHost>(
 }
 
 fn device_cancel(db: &Db, payload: StatePayload) -> Result<AccountRow> {
-    let (generation, revision) =
-        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let (generation, revision) = required_expected(
+        payload.expected_generation,
+        payload.expected_policy_revision,
+    )?;
     let current = db.load()?;
     check_expected(&current, Some(generation), Some(revision))?;
     db.clear_device_flow()?;
@@ -777,8 +792,10 @@ async fn check_installation<H: AuthorityHost>(
     db: &Db,
     payload: StatePayload,
 ) -> Result<AccountRow> {
-    let (generation, revision) =
-        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let (generation, revision) = required_expected(
+        payload.expected_generation,
+        payload.expected_policy_revision,
+    )?;
     let current = db.load()?;
     check_expected(&current, Some(generation), Some(revision))?;
     if !current.connected {
@@ -797,8 +814,10 @@ async fn check_installation<H: AuthorityHost>(
 }
 
 async fn disconnect(db: &Db, payload: StatePayload) -> Result<GithubCloudAccountView> {
-    let (expected_generation, expected_revision) =
-        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let (expected_generation, expected_revision) = required_expected(
+        payload.expected_generation,
+        payload.expected_policy_revision,
+    )?;
     let row = db.disconnect(
         expected_generation,
         expected_revision,
@@ -809,8 +828,10 @@ async fn disconnect(db: &Db, payload: StatePayload) -> Result<GithubCloudAccount
 }
 
 async fn reset(db: &Db, payload: StatePayload) -> Result<GithubCloudAccountView> {
-    let (expected_generation, expected_revision) =
-        required_expected(payload.expected_generation, payload.expected_policy_revision)?;
+    let (expected_generation, expected_revision) = required_expected(
+        payload.expected_generation,
+        payload.expected_policy_revision,
+    )?;
     let row = db.reset(expected_generation, expected_revision, now_ms())?;
     Ok(row.view())
 }
@@ -830,10 +851,7 @@ fn validate_repo_policies(policies: &[GithubCloudRepoPolicy]) -> Result<()> {
     Ok(())
 }
 
-fn set_policy(
-    db: &Db,
-    payload: SetPolicyPayload,
-) -> Result<GithubCloudAccountView> {
+fn set_policy(db: &Db, payload: SetPolicyPayload) -> Result<GithubCloudAccountView> {
     let expected_revision = payload
         .expected_policy_revision
         .ok_or_else(|| invalid("expected_policy_revision is required."))?;
@@ -850,7 +868,10 @@ fn set_policy(
     Ok(row.view())
 }
 
-pub(crate) fn set_repo_policy(db: &Db, req: GithubAuthoritySetRepoPolicyReq) -> Result<GithubCloudAccountView> {
+pub(crate) fn set_repo_policy(
+    db: &Db,
+    req: GithubAuthoritySetRepoPolicyReq,
+) -> Result<GithubCloudAccountView> {
     validate_github_repo_policy(&req.repo_policy).map_err(invalid)?;
     let row = db.set_repo_policy(
         req.repo_policy,
@@ -876,7 +897,11 @@ pub(crate) fn delete_repo_policy(
 }
 
 fn clean_identity_value(value: Option<String>, label: &str, max: usize) -> Result<Option<String>> {
-    let Some(trimmed) = value.as_deref().map(str::trim).filter(|item| !item.is_empty()) else {
+    let Some(trimmed) = value
+        .as_deref()
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+    else {
         return Ok(None);
     };
     if trimmed.len() > max
@@ -960,7 +985,10 @@ pub(crate) fn account_status(db: &Db) -> Result<GithubCloudAccountView> {
     db.view()
 }
 
-pub(crate) fn set_policy_req(db: &Db, req: GithubAuthoritySetPolicyReq) -> Result<GithubCloudAccountView> {
+pub(crate) fn set_policy_req(
+    db: &Db,
+    req: GithubAuthoritySetPolicyReq,
+) -> Result<GithubCloudAccountView> {
     set_policy(
         db,
         SetPolicyPayload {
@@ -999,20 +1027,20 @@ fn validate_method(method: &str) -> Result<&'static str> {
 
 fn path_segment_valid(segment: &str) -> bool {
     let lower = segment.to_ascii_lowercase();
-    !segment.is_empty()
-        && segment != "."
-        && segment != ".."
+    lower.split("%2f").all(|s| !matches!(s, "" | "." | ".."))
         && !segment.contains('@')
         && !segment.contains("://")
         && !segment.contains(['\\', '#', '\0'])
-        && !["%2e", "%2f", "%5c", "%00"].iter().any(|needle| lower.contains(needle))
+        && !["%2e", "%5c", "%00"]
+            .iter()
+            .any(|needle| lower.contains(needle))
 }
 
 fn validate_relative_path(path: &str) -> Result<()> {
     if path.is_empty()
         || path.len() > 2048
         || !path.starts_with('/')
-        || path.starts_with("//")
+        || path.contains("//")
         || path.contains(['\\', '#', '\0'])
         || path.chars().any(|ch| ch.is_control() || ch.is_whitespace())
         || path.contains("://")
@@ -1025,6 +1053,8 @@ fn validate_relative_path(path: &str) -> Result<()> {
     };
     if path_part != "/"
         && path_part
+            .strip_suffix('/')
+            .unwrap_or(path_part)
             .split('/')
             .skip(1)
             .any(|segment| !path_segment_valid(segment))
@@ -1131,11 +1161,7 @@ pub(crate) async fn repo_identity<H: AuthorityHost>(
         return Ok(None);
     }
     let token = active_token(host, db).await?;
-    let path = format!(
-        "/repos/{}/{}",
-        percent_encode(owner),
-        percent_encode(repo)
-    );
+    let path = format!("/repos/{}/{}", percent_encode(owner), percent_encode(repo));
     let response = github_call(host, "GET", &path, Some(&token), None).await?;
     if response.status == 404 {
         return Err(AuthorityError::new(
@@ -1145,16 +1171,25 @@ pub(crate) async fn repo_identity<H: AuthorityHost>(
         ));
     }
     let value = parse_json_body(&response).unwrap_or(Value::Null);
-    let id = value
-        .get("id")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| AuthorityError::new(502, "github_repo_invalid", "GitHub returned an invalid repository."))?;
+    let id = value.get("id").and_then(Value::as_u64).ok_or_else(|| {
+        AuthorityError::new(
+            502,
+            "github_repo_invalid",
+            "GitHub returned an invalid repository.",
+        )
+    })?;
     let full_name = value
         .get("full_name")
         .and_then(Value::as_str)
         .filter(|name| !name.trim().is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| AuthorityError::new(502, "github_repo_invalid", "GitHub returned an invalid repository."))?;
+        .ok_or_else(|| {
+            AuthorityError::new(
+                502,
+                "github_repo_invalid",
+                "GitHub returned an invalid repository.",
+            )
+        })?;
     Ok(Some(RepoIdentity { id, full_name }))
 }
 
@@ -1236,9 +1271,9 @@ async fn settings_action<H: AuthorityHost>(
         "device-start" => device_start(host, db, parse_json(payload)?).await?.view(),
         "device-poll" => device_poll(host, db, parse_json(payload)?).await?.view(),
         "device-cancel" => device_cancel(db, parse_json(payload)?)?.view(),
-        "check-installation" => {
-            check_installation(host, db, parse_json(payload)?).await?.view()
-        }
+        "check-installation" => check_installation(host, db, parse_json(payload)?)
+            .await?
+            .view(),
         "disconnect" => disconnect(db, parse_json(payload)?).await?,
         "reset" => reset(db, parse_json(payload)?).await?,
         "set-policy" => set_policy(db, parse_json(payload)?)?,

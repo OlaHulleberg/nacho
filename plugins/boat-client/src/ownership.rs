@@ -184,6 +184,47 @@ impl Scope {
         })
     }
 
+    pub async fn discard<H: Host>(
+        &self,
+        host: &H,
+        cfg: &Connection,
+        id: &str,
+    ) -> Result<(), HostError> {
+        let mut journal = Journal::default();
+        journal.refresh(host, &self.stream).await?;
+        if !matches!(&journal.state, State::Bound(vm) if vm==id) {
+            return Err(mismatch());
+        }
+        if let Some(record) = self.verify_binding(host, cfg, &mut journal, id).await? {
+            if !crate::lease::is_stopping_state(&record.state) {
+                return Err(mismatch());
+            }
+            let response = crate::http::send_with_confirmation(
+                host,
+                cfg,
+                BoatCall {
+                    method: "DELETE",
+                    path: &format!("/sandboxes/{id}"),
+                    body: None,
+                    idem_key: None,
+                    timeout_ms: Some(DEFAULT_BOAT_TIMEOUT_MS),
+                },
+                Some(id),
+            )
+            .await?;
+            if !(200..300).contains(&response.status) {
+                return Err(map_http_error(response.status, &response.body));
+            }
+        }
+        if !journal
+            .compare_exchange(host, &self.stream, State::Vacant)
+            .await?
+        {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
     pub async fn inspect<H: Host>(
         &self,
         host: &H,

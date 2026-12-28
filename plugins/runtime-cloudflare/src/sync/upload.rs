@@ -118,10 +118,7 @@ async fn head<H: Host>(
     })
 }
 
-async fn bound_project<H: Host>(
-    host: &H,
-    session: &str,
-) -> Result<Option<ProjectInfo>, HostError> {
+async fn bound_project<H: Host>(host: &H, session: &str) -> Result<Option<ProjectInfo>, HostError> {
     let request = GetSessionProjectReq {
         session_id: session.to_owned(),
     };
@@ -225,7 +222,10 @@ impl<'a, H: Host> Uploader<'a, H> {
         };
         if let Some(remote) = &head.receipt {
             if remote.project != self.project.id {
-                return Err(failure("Workspace project changed"));
+                return Err(HostError::new(
+                    "workspace_conflict",
+                    "Workspace project changed",
+                ));
             }
             if !head.owner {
                 rebase(&mut metadata, local.as_ref(), remote);
@@ -252,7 +252,10 @@ impl<'a, H: Host> Uploader<'a, H> {
         if head.owner {
             let mut base = local.cloned().unwrap_or_default();
             if !base.project.is_empty() && base.project != self.project.id {
-                return Err(failure("Workspace project changed"));
+                return Err(HostError::new(
+                    "workspace_conflict",
+                    "Workspace project changed",
+                ));
             }
             base.project = self.project.id.clone();
             base.revision = head
@@ -287,13 +290,8 @@ impl<'a, H: Host> Uploader<'a, H> {
             hydration,
             origin,
         } = upload;
-        let deleted_files = verified_deletions(
-            self.host,
-            &self.project.root_path,
-            &old,
-            &metadata,
-        )
-        .await?;
+        let deleted_files =
+            verified_deletions(self.host, &self.project.root_path, &old, &metadata).await?;
         let pending = head.pending;
         let manifest = Receipt {
             parent: old.revision.clone(),
@@ -503,8 +501,13 @@ fn missing<'a>(
         .filter(move |(p, _)| old.get(p) != next.files.get(p) && staged.get(p) != next.files.get(p))
 }
 
-fn batch_call(config: &CloudflareConfig, url: &str, batch: &Batch) -> Result<ParallelCall, HostError> {
-    let body = serde_json::to_string(batch).map_err(|e| HostError::new("serialize", e.to_string()))?;
+fn batch_call(
+    config: &CloudflareConfig,
+    url: &str,
+    batch: &Batch,
+) -> Result<ParallelCall, HostError> {
+    let body =
+        serde_json::to_string(batch).map_err(|e| HostError::new("serialize", e.to_string()))?;
     let mut headers = auth_headers(config);
     headers.insert("content-type".to_owned(), "application/json".to_owned());
     let req = HttpRequest {
@@ -521,10 +524,14 @@ fn batch_call(config: &CloudflareConfig, url: &str, batch: &Batch) -> Result<Par
     })
 }
 
-fn verify_batch_response(url: &str, batch: &Batch, slot: Result<Value, String>) -> Result<(), HostError> {
+fn verify_batch_response(
+    url: &str,
+    batch: &Batch,
+    slot: Result<Value, String>,
+) -> Result<(), HostError> {
     let value = slot.map_err(|msg| HostError::new("cloudflare_http", msg))?;
-    let response: HttpResponse =
-        serde_json::from_value(value).map_err(|e| HostError::new("cloudflare_decode", e.to_string()))?;
+    let response: HttpResponse = serde_json::from_value(value)
+        .map_err(|e| HostError::new("cloudflare_decode", e.to_string()))?;
     if !(200..300).contains(&response.status) {
         return Err(http_status_error(url, response.status, &response.body));
     }

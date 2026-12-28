@@ -20,7 +20,7 @@ use crate::git_env::{self, HelperReq};
 use crate::state::{AppState, safe_rel_path};
 
 const DEFAULT_TIMEOUT_MS: u64 = 300_000;
-const MAX_TIMEOUT_MS: u64 = 600_000;
+use nacho_contracts::exec::MAX_COMMAND_TIMEOUT_MS as MAX_TIMEOUT_MS;
 const BACKEND_NAME: &str = "cf-container";
 
 #[derive(Debug, Deserialize)]
@@ -96,9 +96,12 @@ async fn validate_request(state: &AppState, req: &ExecReq) -> Result<(), (Status
 
 fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
     let work_dir = resolve_work_dir(&state.workspace_dir, &req.cwd);
+    crate::disk::ensure_headroom(&state);
     let path_env = build_path_env(&state.cargo_home, &req.env);
     let mut cmd = Command::new("/bin/bash");
-    cmd.process_group(0).kill_on_drop(true).arg("-c")
+    cmd.process_group(0)
+        .kill_on_drop(true)
+        .arg("-c")
         .arg(&req.command)
         .current_dir(&work_dir)
         .env("CARGO_HOME", &state.cargo_home)
@@ -167,7 +170,11 @@ async fn supervise(
     out: &mut String,
     err: &mut String,
 ) -> (i32, bool, Option<String>) {
-    let mut group = Group(child.id().and_then(|id| rustix::process::Pid::from_raw(id as i32)));
+    let mut group = Group(
+        child
+            .id()
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32)),
+    );
     let pipes = futures_util::future::join(
         pump_stream(child.stdout.take(), "stdout", sse.clone(), out),
         pump_stream(child.stderr.take(), "stderr", sse, err),
@@ -263,7 +270,11 @@ fn interpret_exit(exit: std::process::ExitStatus) -> (i32, bool, Option<String>)
         return (code, false, None);
     }
     if let Some(sig) = exit.signal() {
-        let hint = if sig == 9 { " (SIGKILL / possible OOM)" } else { "" };
+        let hint = if sig == 9 {
+            " (SIGKILL / possible OOM)"
+        } else {
+            ""
+        };
         return (
             128 + sig,
             false,

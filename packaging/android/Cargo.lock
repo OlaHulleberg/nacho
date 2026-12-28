@@ -3941,7 +3941,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "gloo-timers",
  "nacho-contracts",
@@ -4013,7 +4013,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-local"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -4299,7 +4299,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.85"
+version = "0.1.86"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4365,7 +4365,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-tools-core"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "base64 0.23.1",
  "js-sys",

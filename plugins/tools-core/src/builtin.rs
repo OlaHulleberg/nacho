@@ -140,7 +140,7 @@ fn run_definition() -> ToolDef {
             "properties": {
                 "command": { "type": "string", "description": "Shell command to execute" },
                 "description": { "type": "string", "description": "Short 3-7 word description of what this command does" },
-                "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds (up to 600000 for builds)" },
+                "timeout_ms": { "type": "integer", "description": format!("Optional timeout in milliseconds (up to {} for builds)", nacho_contracts::exec::MAX_COMMAND_TIMEOUT_MS) },
                 "backend": {
                     "type": "string",
                     "enum": ["auto", "isolate", "container"],
@@ -160,7 +160,7 @@ fn run_definition() -> ToolDef {
 fn code_definition() -> ToolDef {
     ToolDef {
         name: CODE_EXEC.to_owned(),
-        description: "Execute JavaScript (language: \"js\", with fs, files, console, await listTools() for schemas, await tools.name(args) or await callTool(name,args) for harness tools, internet fetch() on cloud) or shell commands (language: \"sh\") against the session workspace. Always provide a concise human-readable description."
+        description: "Execute JavaScript (language: \"js\", with await fs.read(path), await fs.exists(path), await fs.list(prefix), fs.write(path,text), fs.remove(path), bounded workspace I/O, console, await listTools() for schemas, await tools.name(args) or await callTool(name,args) for harness tools, internet fetch() on cloud) or shell commands (language: \"sh\") against the session workspace. Always provide a concise human-readable description."
             .to_owned(),
         parameters: json!({
             "type": "object",
@@ -168,7 +168,7 @@ fn code_definition() -> ToolDef {
                 "code": { "type": "string", "description": "Code or shell script to run" },
                 "description": { "type": "string", "description": "Short 3-7 word description of what this execution does" },
                 "language": { "type": "string", "description": "Use \"js\" for JavaScript isolate or \"sh\" for shell" },
-                "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds (up to 600000 for builds)" },
+                "timeout_ms": { "type": "integer", "description": format!("Optional timeout in milliseconds (up to {} for builds)", nacho_contracts::exec::MAX_COMMAND_TIMEOUT_MS) },
                 "backend": {
                     "type": "string",
                     "enum": ["auto", "isolate", "container", "local_wasm"]

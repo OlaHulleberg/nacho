@@ -122,7 +122,13 @@ pub(crate) async fn handle_event(
 
 #[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
-    let _ = host.call("service.ui.shell", "unregister_plugin", json!({"plugin_id":ID})).await;
+    let _ = host
+        .call(
+            "service.ui.shell",
+            "unregister_plugin",
+            json!({"plugin_id":ID}),
+        )
+        .await;
     let req = nacho_contracts::acp_remote::UnregisterAcpHostReq {
         id: HOST_ID.to_owned(),
     };
@@ -567,9 +573,7 @@ async fn check_cached_or_direct_resume<H: Host>(
     let state = ctx.state;
     let now = now_epoch_ms();
     let likely_asleep = state.archive_after_ms.is_none_or(|exp| exp <= now);
-    if likely_asleep
-        && let Some(outcome) = try_direct_resume(host, cfg, ctx).await?
-    {
+    if likely_asleep && let Some(outcome) = try_direct_resume(host, cfg, ctx).await? {
         return Ok(outcome);
     }
     try_active_cached_endpoint(host, cfg, ctx).await
@@ -601,14 +605,7 @@ async fn try_direct_resume<H: Host>(
     let rec = match scope.resume_bound(host, cfg, &resume_req).await {
         Ok(Some(rec)) => rec,
         Ok(None) => return Ok(None),
-        Err(err) if is_stopping_conflict_error(&err) => {
-            let Some(resumed) =
-                wait_and_resume_bound(host, cfg, &scope, &resume_req, ctx.policy).await?
-            else {
-                return Ok(None);
-            };
-            resumed
-        }
+        Err(err) if is_stopping_conflict_error(&err) => return Ok(None),
         Err(err) if is_vm_in_use_error(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
@@ -617,28 +614,6 @@ async fn try_direct_resume<H: Host>(
 
 fn is_vm_in_use_error(err: &HostError) -> bool {
     err.code == "lease" && err.message == "VM is in use"
-}
-
-async fn wait_and_resume_bound<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    scope: &Scope,
-    resume_req: &ResumeBoundReq<'_>,
-    policy: &LeasePolicy,
-) -> Result<Option<SandboxRecord>, HostError> {
-    let Some(current) = scope.inspect(host, cfg, resume_req.id).await? else {
-        return Ok(None);
-    };
-    let settled = if lease::is_stopping_state(&current.state) {
-        lease::wait_for_vm_stopped(host, cfg, &current, policy).await?
-    } else {
-        current
-    };
-    if lease::is_stopped_state(&settled.state) {
-        scope.resume_bound(host, cfg, resume_req).await
-    } else {
-        Ok(Some(settled))
-    }
 }
 
 async fn finish_direct_resume<H: Host>(
@@ -738,7 +713,10 @@ async fn fetch_record_with_optional_probe<H: Host>(
             && state.archive_after_ms.is_some_and(|exp| exp > now)
     });
     if !can_parallel_probe {
-        return Ok((get_sandbox_record(host, cfg, &state.sandbox_id).await?, None));
+        return Ok((
+            get_sandbox_record(host, cfg, &state.sandbox_id).await?,
+            None,
+        ));
     }
     let (record_res, probe) = lease::race_guard(
         get_sandbox_record(host, cfg, &state.sandbox_id),
@@ -843,8 +821,13 @@ async fn finish_active_cached_endpoint<H: Host>(
     {
         if ctx.state.identity.as_ref() != Some(&live_identity) {
             let deadline = record.archive_after_ms.unwrap_or(now.saturating_add(op_ms));
-            save_verified_state(host, cfg, (&ctx.state.sandbox_id, url, live_identity), deadline)
-                .await;
+            save_verified_state(
+                host,
+                cfg,
+                (&ctx.state.sandbox_id, url, live_identity),
+                deadline,
+            )
+            .await;
         }
         return Ok(build_endpoint(cfg, url.to_owned()));
     }
@@ -991,8 +974,7 @@ async fn provision_and_expose<H: Host>(
     cfg: &BoatAcpConfig,
     mut ctx: ProvisionCtx<'_>,
 ) -> Result<Value, HostError> {
-    let (sandbox_id, mut lease_grant) =
-        ensure_vm_running_with_lease(host, cfg, &mut ctx).await?;
+    let (sandbox_id, mut lease_grant) = ensure_vm_running_with_lease(host, cfg, &mut ctx).await?;
     let mut lease_ctx = LeaseRunCtx {
         sandbox_id: &sandbox_id,
         lease: &mut lease_grant,
@@ -1279,9 +1261,11 @@ async fn wake_vm_to_ready<H: Host>(
     policy: &LeasePolicy,
     op_ttl_secs: u64,
 ) -> Result<(SandboxRecord, bool), HostError> {
-    if lease::is_stopping_state(&record.state) {
-        return wake_stopping_vm(host, cfg, record, policy, op_ttl_secs).await;
-    }
+    let record = if lease::is_stopping_state(&record.state) {
+        lease::wait_for_vm_stopped(host, cfg, &record, policy).await?
+    } else {
+        record
+    };
     let sleeping = lease::is_stopped_state(&record.state);
     let resumed = if sleeping {
         resume_sandbox(host, cfg, &record.id, &cfg.machine_type, op_ttl_secs).await?
@@ -1289,28 +1273,6 @@ async fn wake_vm_to_ready<H: Host>(
         None
     };
     finish_wake_record(host, cfg, record, resumed, (sleeping, policy)).await
-}
-
-async fn wake_stopping_vm<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    record: SandboxRecord,
-    policy: &LeasePolicy,
-    op_ttl_secs: u64,
-) -> Result<(SandboxRecord, bool), HostError> {
-    match resume_sandbox(host, cfg, &record.id, &cfg.machine_type, op_ttl_secs).await {
-        Ok(resumed) => return finish_wake_record(host, cfg, record, resumed, (true, policy)).await,
-        Err(err) if is_stopping_conflict_error(&err) => {}
-        Err(err) => return Err(err),
-    }
-    let settled = lease::wait_for_vm_stopped(host, cfg, &record, policy).await?;
-    let sleeping = lease::is_stopped_state(&settled.state);
-    let resumed = if sleeping {
-        resume_sandbox(host, cfg, &settled.id, &cfg.machine_type, op_ttl_secs).await?
-    } else {
-        None
-    };
-    finish_wake_record(host, cfg, settled, resumed, (sleeping, policy)).await
 }
 
 async fn finish_wake_record<H: Host>(

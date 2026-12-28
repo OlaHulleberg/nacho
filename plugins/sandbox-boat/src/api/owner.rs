@@ -63,45 +63,6 @@ pub(super) async fn workspace_rpc_v2(
     }
 }
 
-async fn ensure_live_session(
-    host: &impl Host,
-    cfg: &mut BoatConfig,
-    id: &str,
-    compute_tier: Option<nacho_contracts::exec::ComputeTier>,
-    allow_create: bool,
-) -> Result<(BoatSessionState, bool), HostError> {
-    let policy = LeasePolicy::from_config(cfg);
-    let idle_secs = cfg.ttl_seconds.max(lease::DEFAULT_IDLE_TTL_SECS);
-    let op_ttl_secs = policy.active_ttl_secs(idle_secs);
-    let ready_req = SessionReadyReq {
-        session_id: id,
-        compute_tier,
-        policy: &policy,
-        op_ttl_secs,
-    };
-    if let Some(hot) = sizing::try_hot_session(host, cfg, &ready_req).await? {
-        return Ok((hot, true));
-    }
-    let ready = if allow_create {
-        sizing::ensure_session_ready(host, cfg, &ready_req).await?
-    } else {
-        sizing::ensure_existing_session_ready(host, cfg, &ready_req).await?
-    };
-    let lease_grant = lease::ensure_active_lease(
-        host,
-        cfg,
-        &EnsureLeaseReq {
-            sandbox_id: &ready.state.sandbox_id,
-            record: &ready.record,
-            op_ttl_secs,
-            force_extend: false,
-        },
-    )
-    .await?;
-    session::verify(host, id, &ready.state, &lease_grant).await?;
-    Ok((ready.state, false))
-}
-
 async fn run_live_rpc(
     host: &impl Host,
     cfg: &mut BoatConfig,
@@ -109,22 +70,22 @@ async fn run_live_rpc(
     rpc: &str,
     input: Value,
 ) -> Result<(BoatSessionState, Value), HostError> {
-    let (session, hot) = ensure_live_session(host, cfg, id, None, false).await?;
-    match workspace_rpc_v2(host, cfg, &session.sandbox_id, rpc, input.clone()).await {
-        Ok(res) => Ok((session, res)),
-        Err(err) if hot && is_hot_retry_error(&err) => {
-            let _ = session::invalidate(host, id, &session).await;
-            let (session, _) = ensure_live_session(host, cfg, id, None, false).await?;
-            let res = workspace_rpc_v2(host, cfg, &session.sandbox_id, rpc, input).await?;
-            Ok((session, res))
-        }
-        Err(err) => Err(err),
-    }
+    let (session, _) = sizing::ensure_running(
+        host,
+        cfg,
+        &EnsureRunningReq {
+            session_id: id,
+            compute_tier: None,
+            allow_create: false,
+        },
+    )
+    .await?;
+    let res = workspace_rpc_v2(host, cfg, &session.sandbox_id, rpc, input).await?;
+    Ok((session, res))
 }
 
 fn needs_owner_upgrade(s: &BoatSessionState) -> bool {
-    s.workspaced_version.is_empty()
-        || !s.workspaced_capabilities.iter().any(|c| c == "direct_rpc_v1")
+    s.workspaced_version.is_empty() || !s.workspaced_capabilities.iter().any(|c| c == "handoff_v1")
 }
 
 async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError> {
@@ -136,17 +97,18 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
         .map(decode)
         .transpose()?;
     let mut cfg = require_config(host).await?;
-    let (mut session, hot) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
+    let (mut session, _) = sizing::ensure_running(
+        host,
+        &mut cfg,
+        &EnsureRunningReq {
+            session_id: id,
+            compute_tier: tier,
+            allow_create: true,
+        },
+    )
+    .await?;
     if needs_owner_upgrade(&session) {
-        let bin = match crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await {
-            Ok(v) => v,
-            Err(err) if hot && is_hot_retry_error(&err) => {
-                let _ = session::invalidate(host, id, &session).await;
-                (session, _) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
-                crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await?
-            }
-            Err(err) => return Err(err),
-        };
+        let bin = crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await?;
         session = session::update(host, id, &session, |cur| {
             cur.workspaced_version.clone_from(&bin.version);
             cur.workspaced_capabilities.clone_from(&bin.capabilities);
@@ -154,16 +116,7 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
         })
         .await?;
     }
-    let info_val = match workspace_rpc_v2(host, &cfg, &session.sandbox_id, "info", json!({})).await
-    {
-        Ok(val) => val,
-        Err(err) if hot && is_hot_retry_error(&err) => {
-            let _ = session::invalidate(host, id, &session).await;
-            (session, _) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
-            workspace_rpc_v2(host, &cfg, &session.sandbox_id, "info", json!({})).await?
-        }
-        Err(err) => return Err(err),
-    };
+    let info_val = workspace_rpc_v2(host, &cfg, &session.sandbox_id, "info", json!({})).await?;
     let info: WorkspaceInfo = decode(info_val)?;
     Ok(json!({
         "instance_id": session.sandbox_id,
@@ -187,7 +140,16 @@ async fn hydrate_repo(host: &impl Host, input: Value) -> Result<Value, HostError
         .map(decode)
         .transpose()?;
     let mut cfg = require_config(host).await?;
-    let (mut session, _) = ensure_live_session(host, &mut cfg, &id, None, false).await?;
+    let (mut session, _) = sizing::ensure_running(
+        host,
+        &mut cfg,
+        &EnsureRunningReq {
+            session_id: &id,
+            compute_tier: None,
+            allow_create: false,
+        },
+    )
+    .await?;
     let git = git_access::begin_handle(
         host,
         git_access::HandleBegin {
@@ -247,12 +209,16 @@ async fn owner_status(host: &impl Host, id: &str, restore: bool) -> Result<Value
         .filter(|s| s.workspace_v2_ready && s.generation == cfg.generation)
         .ok_or_else(|| HostError::new("workspace_unavailable", "Owner not attached"))?;
     let epoch = state.owner_epoch;
-    if restore {
-        let (session, recovered) =
-            run_live_rpc(host, &mut cfg, id, "recover", json!({"epoch":epoch})).await?;
-        let commit: WorkspaceCommitRes = decode(recovered)?;
-        advance_owner(host, id, &session, commit.head_seq).await?;
+    if !restore {
+        return Ok(
+            json!({"available":true,"instance_id":state.sandbox_id,"epoch":epoch,
+            "boot_id":state.owner_boot,"head_seq":state.owner_seq,"dirty_count":0}),
+        );
     }
+    let (session, recovered) =
+        run_live_rpc(host, &mut cfg, id, "recover", json!({"epoch":epoch})).await?;
+    let commit: WorkspaceCommitRes = decode(recovered)?;
+    advance_owner(host, id, &session, commit.head_seq).await?;
     let (session, mut info) =
         run_live_rpc(host, &mut cfg, id, "info", json!({"epoch":epoch})).await?;
     info["instance_id"] = json!(session.sandbox_id);
@@ -306,6 +272,11 @@ pub(super) async fn dispatch(
     if let Some(seq) = result["journal"]["head_seq"].as_u64() {
         advance_owner(host, &id, &session, seq).await?;
     }
+    if rpc == "commit"
+        && let Some(seq) = result["head_seq"].as_u64()
+    {
+        advance_owner(host, &id, &session, seq).await?;
+    }
     if rpc == "info" {
         result["instance_id"] = json!(session.sandbox_id);
     }
@@ -318,6 +289,8 @@ fn rpc_method(method: &str) -> Result<&str, HostError> {
     Ok(match method {
         "workspace_info" => "info",
         "workspace_attach" => "attach",
+        "workspace_commit" => "commit",
+        "workspace_fs_git_export" => "fs/git_export",
         "workspace_changes" => "changes",
         "workspace_fs_apply_batch" => "fs/apply_batch",
         "workspace_fs_read" => "fs/read",
@@ -381,7 +354,8 @@ pub(super) async fn prepare(
     }
     crate::bootstrap::install_if_needed(host, cfg, inputs, s).await?;
     let mut repo_hydrated_now = false;
-    if let Some(key) = crate::repo::repo_key(req.exec.hydration.as_ref(), inputs.access)
+    if req.exec.workspace_epoch.is_none()
+        && let Some(key) = crate::repo::repo_key(req.exec.hydration.as_ref(), inputs.access)
         && s.hydrated_repo != key
     {
         repo_hydrated_now = crate::repo::ensure_hydrated(

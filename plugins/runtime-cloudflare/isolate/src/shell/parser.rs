@@ -415,9 +415,16 @@ pub fn resolve_path(cwd: &str, raw: &str) -> String {
     if trimmed.is_empty() || trimmed == "." {
         return cwd.to_owned();
     }
-    let combined = if let Some(rest) = trimmed.strip_prefix("/workspace/") {
+    let combined = if let Some(rest) = trimmed
+        .strip_prefix("/workspace/")
+        .or_else(|| trimmed.strip_prefix("/home/user/workspace/"))
+    {
         rest.to_owned()
-    } else if trimmed == "/workspace" || trimmed == "/" || trimmed == "~" {
+    } else if trimmed == "/home/user/workspace"
+        || trimmed == "/workspace"
+        || trimmed == "/"
+        || trimmed == "~"
+    {
         String::new()
     } else if let Some(rest) = trimmed.strip_prefix('/') {
         rest.to_owned()

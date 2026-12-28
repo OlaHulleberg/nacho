@@ -37,21 +37,20 @@ impl Broker<'_, Connection> {
                 head_seq: m.seq,
                 ..info.clone()
             };
-            self.activate(
-                Owner {
-                    kind,
-                    instance,
-                    info: &attached,
-                },
-                false,
-            )?;
+            self.activate(Owner {
+                kind,
+                instance,
+                info: &attached,
+            })?;
         }
         Ok(seed)
     }
 }
 fn setup() -> Result<Connection> {
     let db = Connection::open_in_memory().map_err(err)?;
-    db.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT,PRIMARY KEY(namespace,key));INSERT INTO kv VALUES('vfs:s','log','\"old\"')").map_err(err)?;
+    let b = Broker { db: &db, id: "s" };
+    b.ensure_state()?;
+    b.write("log", "old")?;
     Ok(db)
 }
 fn remote(epoch: u64, head_seq: u64) -> WorkspaceInfo {
@@ -119,13 +118,13 @@ fn behind_and_reordered_journal_drains_in_order() -> Result<()> {
     assert_eq!(b.status()?.mirror_seq, 0);
     b.apply_commit(&commit(1, None), &Blobs::new())?;
     assert_eq!(b.status()?.mirror_seq, 2);
-    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"new\""]);
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"new");
     assert_eq!(
         db.query("SELECT commit_id FROM workspace_commits ORDER BY seq", &[])?,
         ["1", "2"]
     );
     b.apply_commit(&commit(3, None), &Blobs::new())?;
-    assert!(db.query("SELECT value FROM kv", &[])?.is_empty());
+    assert!(b.lookup("log")?.is_none());
     Ok(())
 }
 #[test]
@@ -142,23 +141,23 @@ fn rollback_on_failed_mirror() -> Result<()> {
             .is_empty()
     );
     assert_eq!(b.status()?.head_seq, 0);
-    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"old\""]);
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"old");
     Ok(())
 }
 
 #[test]
-fn disk_adoption_does_not_clear_vfs_until_replay_succeeds() -> Result<()> {
+fn failed_replay_preserves_overlay() -> Result<()> {
     let db = setup()?;
     let b = Broker { db: &db, id: "s" };
     b.ensure_state()?;
-    b.adopt(owner(&remote(2, 1)))?;
+    b.attach_owner(owner(&remote(0, 0)))?;
     assert!(
         b.apply_commit(&commit(1, Some("bad")), &Blobs::new())
             .is_err()
     );
-    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"old\""]);
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"old");
     b.apply_commit(&commit(1, None), &Blobs::new())?;
-    assert!(db.query("SELECT value FROM kv", &[])?.is_empty());
+    assert!(b.lookup("log")?.is_none());
     Ok(())
 }
 
@@ -212,11 +211,11 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
     )
     .map_err(err)?;
     let seed = b.reserve(owner(&engine.info()))?.ok_or("seed")?;
-    assert_eq!(b.status()?.owner_kind, "attaching");
+    assert_eq!(b.status()?.owner_kind, "isolate");
     let key = &seed.entries["log"].hash;
     engine.cas.put(key, &b.blob(key)?).map_err(err)?;
     let attached = engine.attach(seed.epoch, Some(seed)).map_err(err)?;
-    b.activate(owner(&attached), false)?;
+    b.activate(owner(&attached))?;
     assert_eq!(attached.epoch, 2);
     let mut tool = |op| exercise(&b, &mut engine, op, serde_json::Value::Null);
     tool("write_file")?;
@@ -224,7 +223,7 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
     assert_eq!(tool("read_file")?.content.as_deref(), Some("edited"));
     assert_eq!(tool("stat")?.file_sizes["log"], 6);
     assert_eq!(tool("list_files")?.listed, ["log"]);
-    assert_eq!(db.query("SELECT value FROM kv", &[])?, ["\"edited\""]);
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"edited");
     exercise(&b, &mut engine, "commit", "laptop".into())?;
     let backup = engine
         .manifest()
@@ -241,10 +240,13 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
         b.delta(Some((2, 3)))?.ok_or("delta")?["deleted_files"],
         serde_json::json!(["log"])
     );
-    assert!(
-        db.query("SELECT value FROM kv WHERE key='log'", &[])?
-            .is_empty()
-    );
+    assert!(b.lookup("log")?.is_none());
+    b.demote(2)?;
+    assert_eq!(b.status()?.epoch, 3);
+    let sparse = b.delta(None)?.ok_or("overlay")?;
+    assert_eq!(sparse["full"], false);
+    assert_eq!(sparse["deleted_files"], serde_json::json!(["log"]));
+    assert!(b.apply_commit(&commit(5, None), &Blobs::new()).is_err());
     Ok(())
 }
 

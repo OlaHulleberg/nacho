@@ -18,7 +18,7 @@ pub(super) async fn execute(
     input: Payload,
 ) -> Result<Payload, KernelError> {
     let program: Program = input.parse_json()?;
-    crate::deadline::within(program.request.timeout_ms, run(plugin, program))
+    crate::deadline::within(program.request.timeout_ms, run(plugin, program, true))
         .await
         .ok_or_else(|| plugin_err("timeout", "JavaScript execution timed out"))?
 }
@@ -48,15 +48,24 @@ fn codemode_loader_callback(user: String) -> Closure<dyn FnMut() -> JsValue> {
     }) as Box<dyn FnMut() -> JsValue>)
 }
 
-async fn run(plugin: &CfExecRouterPlugin, mut program: Program) -> Result<Payload, KernelError> {
+pub(super) async fn run(
+    plugin: &CfExecRouterPlugin,
+    mut program: Program,
+    tools: bool,
+) -> Result<Payload, KernelError> {
     let ctx = plugin
         .mounted_ctx()
         .ok_or_else(|| failure("Not mounted".into()))?;
-    plugin.materialize_workspace(&mut program.request).await?;
+    program.request.workspace_files.clear();
     let bridge = Bridge::new(ctx, &program);
     let callback = Closure::wrap(Box::new(move |input: String| {
         let bridge = bridge.clone();
-        future_to_promise(async move { Ok(JsValue::from_str(&bridge.call(input).await)) })
+        future_to_promise(async move {
+            if !tools && !input.starts_with("fs:") {
+                return Err(JsValue::from_str("Tools unavailable"));
+            }
+            Ok(JsValue::from_str(&bridge.call(input).await))
+        })
     }) as Box<dyn Fn(String) -> Promise>);
     let loader =
         lookup_binding(&JsValue::from(plugin.env.clone()), LOADER_BINDING).map_err(failure)?;
@@ -72,8 +81,9 @@ async fn run(plugin: &CfExecRouterPlugin, mut program: Program) -> Result<Payloa
         &Array::of2(&JsValue::from_str(&worker_id), code_cb.as_ref()),
     )
     .map_err(failure)?;
-    let entry_options =
-        entrypoint_options(crate::deadline::request_ms(Some(program.request.timeout_ms)))?;
+    let entry_options = entrypoint_options(crate::deadline::request_ms(Some(
+        program.request.timeout_ms,
+    )))?;
     let entry = call_js(
         &worker,
         "getEntrypoint",

@@ -28,11 +28,7 @@ fn rpc(e: &mut WorkspaceEngine, method: &str, q: Value) -> io::Result<Value> {
             if a.epoch < e.manifest().epoch {
                 return Err(io::Error::other("stale_epoch"));
             }
-            Ok(to_value(e.attach_with_mode(
-                a.epoch,
-                a.seed_manifest,
-                a.overlay,
-            )?)?)
+            Ok(to_value(e.handoff(a)?)?)
         }
         "commit" => {
             let c: WorkspaceCommitReq = from_value(q)?;
@@ -135,7 +131,7 @@ fn main() -> io::Result<()> {
                     "{}",
                     json!({
                         "version": env!("CARGO_PKG_VERSION"),
-                        "capabilities": ["workspace_v2", "direct_rpc_v1", "baseline_overlay_v1"]
+                        "capabilities": ["workspace_v2", "direct_rpc_v1", "baseline_overlay_v1","handoff_v1"]
                     })
                 );
                 return Ok(());

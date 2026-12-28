@@ -60,10 +60,7 @@ impl CfContainerBackendPlugin {
         }
         let start_ms = js_sys::Date::now();
         let ctx = self.mounted_ctx();
-        let handle = req
-            .git_handle
-            .as_deref()
-            .or(req.exec.git_handle.as_deref());
+        let handle = req.git_handle.as_deref().or(req.exec.git_handle.as_deref());
         let git = ctx.as_ref().map(|ctx| GitExecContext {
             ctx,
             session_id: &req.exec.session_id,
@@ -88,8 +85,8 @@ impl CfContainerBackendPlugin {
                 .as_deref()
                 .unwrap_or(&req.exec.session_id),
         )
-            .await
-            .map_err(|err| KernelError::plugin("cf_container", err))?;
+        .await
+        .map_err(|err| KernelError::plugin("cf_container", err))?;
         let elapsed_secs = ((js_sys::Date::now() - start_ms).max(0.0) / 1000.0)
             .ceil()
             .max(1.0) as u64;
@@ -165,7 +162,10 @@ impl PluginInstance for CfContainerBackendPlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             ctx.provide_service(BACKEND_SERVICE)?;
-            *self.ctx.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx);
+            *self
+                .ctx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(ctx);
             Ok(())
         })
     }
@@ -256,11 +256,16 @@ async fn run_pick(
     req: &SandboxExecReq,
     provider: &nacho_contracts::sandbox::SandboxProvider,
 ) -> Result<SandboxExecRes, KernelError> {
+    let _gate = if provider.id == "boat" {
+        Some(router.lock_session(&req.exec.session_id).await)
+    } else {
+        None
+    };
     let mut dispatch_req = req.clone();
     if provider.id == "boat" {
         dispatch_req.exec.workspace_epoch = None;
-        let _gate = router.lock_session(&dispatch_req.exec.session_id).await;
-        crate::workspace_broker::prepare_boat(&router.broker, ctx, &mut dispatch_req.exec).await?;
+        crate::workspace_broker::prepare_boat(env, &router.broker, ctx, &mut dispatch_req.exec)
+            .await?;
     }
     let logical_id = dispatch_req
         .exec
@@ -270,7 +275,11 @@ async fn run_pick(
         .unwrap_or_else(|| dispatch_req.exec.session_id.clone());
     let minted = if dispatch_req.git_handle.is_none() && dispatch_req.exec.git_handle.is_none() {
         router
-            .mint_git_handle(&dispatch_req.exec, &logical_id, &dispatch_req.exec.session_id)
+            .mint_git_handle(
+                &dispatch_req.exec,
+                &logical_id,
+                &dispatch_req.exec.session_id,
+            )
             .await
     } else {
         None
@@ -290,22 +299,19 @@ async fn run_pick(
     if minted.is_some() {
         res.result.pending = pending;
     }
-    if provider.id == "boat" {
-        let _gate = router.lock_session(&req.exec.session_id).await;
-        if let Err(e) = crate::workspace_broker::record_boat(
+    if provider.id == "boat"
+        && let Err(e) = crate::workspace_broker::record_boat(
             &router.broker,
-            env,
             ctx,
             &req.exec.session_id,
             &mut res.result,
         )
         .await
-        {
-            if !res.result.workspace_committed || crate::workspace_broker::is_fencing_error(&e) {
-                return Err(KernelError::plugin("workspace_owner", e));
-            }
-            worker::console_warn!("workspace catch-up pending: {}", e);
+    {
+        if !res.result.workspace_committed || crate::workspace_broker::is_fencing_error(&e) {
+            return Err(KernelError::plugin("workspace_owner", e));
         }
+        worker::console_warn!("workspace catch-up pending: {}", e);
     }
     Ok(res)
 }
@@ -342,11 +348,7 @@ fn is_failover_err(err: &KernelError) -> bool {
     }
 }
 
-pub(crate) async fn pool_call<Req, Res>(
-    env: &Env,
-    method: &str,
-    input: &Req,
-) -> Result<Res, String>
+pub(crate) async fn pool_call<Req, Res>(env: &Env, method: &str, input: &Req) -> Result<Res, String>
 where
     Req: Serialize,
     Res: DeserializeOwned,
@@ -364,9 +366,8 @@ where
     Req: Serialize,
     Res: DeserializeOwned,
 {
-    let url = format!(
-        "https://nacho.internal/sessions/{SANDBOX_POOL_OBJECT}/service/{service}/{method}"
-    );
+    let url =
+        format!("https://nacho.internal/sessions/{SANDBOX_POOL_OBJECT}/service/{service}/{method}");
     pool_request(env, &url, input).await
 }
 

@@ -60,6 +60,16 @@ pub(crate) fn build_command(bundle: &BootstrapBundle) -> Result<String, HostErro
     ))
 }
 
+fn ensure_basics(access: Option<&WorkspaceGitAccessRes>) -> String {
+    let mut command = String::from(
+        "set -e\nmkdir -p /home/user/workspace /home/user/.nacho/target\n[ -e /workspace ] || ln -s /home/user/workspace /workspace || sudo -n ln -s /home/user/workspace /workspace\n",
+    );
+    if access.is_none() {
+        command.push_str("if command -v git >/dev/null; then\ngit config --global --get user.name >/dev/null || git config --global user.name Nacho\ngit config --global --get user.email >/dev/null || git config --global user.email nacho@local\nfi\n");
+    }
+    command
+}
+
 pub(crate) async fn install_if_needed<H: Host>(
     host: &H,
     cfg: &BoatConfig,
@@ -75,9 +85,6 @@ pub(crate) async fn install_if_needed<H: Host>(
     } else {
         None
     };
-    if helper.is_none() && gh.is_none() {
-        return Ok(());
-    }
     let mut bundle = BootstrapBundle {
         dirs: Vec::new(),
         files: Vec::new(),
@@ -102,7 +109,10 @@ pub(crate) async fn install_if_needed<H: Host>(
                 content: file.content.clone(),
             }));
     }
-    let command = build_command(&bundle)?;
+    let mut command = ensure_basics(inputs.access);
+    if !bundle.files.is_empty() {
+        command.push_str(&build_command(&bundle)?);
+    }
     let output = client::run_command(
         host,
         cfg,
@@ -127,12 +137,13 @@ pub(crate) struct OwnerBinary {
 }
 
 const INSTALL_OWNER: &str = r#"set -eu
-mkdir -p /home/user/workspace /home/user/.nacho/bin
+mkdir -p /home/user/workspace /home/user/.nacho/bin /home/user/.nacho/target
+[ -e /workspace ] || ln -s /home/user/workspace /workspace || sudo -n ln -s /home/user/workspace /workspace
 bin=/home/user/.nacho/bin/nacho-workspaced
 if [ -n "${NACHO_WORKSPACED_BIN:-}" ]; then exec "$NACHO_WORKSPACED_BIN" --version; fi
 need_install=1
 if [ -x "$bin" ]; then
-  if "$bin" --version 2>/dev/null | grep -q '"direct_rpc_v1"'; then
+  if "$bin" --version 2>/dev/null | grep -q '"handoff_v1"'; then
     need_install=0
   fi
 fi

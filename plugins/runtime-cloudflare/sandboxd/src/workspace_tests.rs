@@ -107,10 +107,15 @@ async fn binary_writes_and_missing_edits() {
     let (_dir, app) = new_test_app();
     post(&app, "fs/write", json!({"path":"raw","bytes":[255,0]})).await;
     let result = post(&app, "fs/read", json!({"path":"raw"})).await;
-    assert_eq!(result["bytes"], json!([255,0]));
+    assert_eq!(result["bytes"], json!([255, 0]));
     assert!(result["content"].is_null());
     post(&app, "fs/write", json!({"path":"f","content":"text"})).await;
-    let result = post(&app, "fs/edit", json!({"path":"f","old_text":"missing","new_text":"x"})).await;
+    let result = post(
+        &app,
+        "fs/edit",
+        json!({"path":"f","old_text":"missing","new_text":"x"}),
+    )
+    .await;
     assert_eq!(result["error_code"], "old_text_not_found");
 }
 
@@ -135,7 +140,7 @@ async fn stale_owner_cannot_exec_or_commit() {
 }
 
 #[tokio::test]
-async fn checkpoint_restores_journal_after_destroy() -> Result<(), Box<dyn std::error::Error>> {
+async fn overlay_reattaches_after_destroy() -> Result<(), Box<dyn std::error::Error>> {
     let (dir, app) = new_test_app();
     let first = post(&app, "attach", json!({"epoch":4})).await;
     let c = post(
@@ -144,7 +149,6 @@ async fn checkpoint_restores_journal_after_destroy() -> Result<(), Box<dyn std::
         json!({"epoch":4,"path":"log","content":"saved"}),
     )
     .await;
-    let checkpoint = post(&app, "checkpoint", json!({"epoch":0,"seq":0})).await;
     let hash = nacho_workspace::cas::hash(b"saved");
     let path = format!("/ws/v2/blob/{hash}");
     let (_, bytes) = call_json(&app, Method::GET, &path, None).await;
@@ -153,16 +157,14 @@ async fn checkpoint_restores_journal_after_destroy() -> Result<(), Box<dyn std::
     let (_dir, app) = new_test_app();
     let req = Request::put(path).body(Body::from(bytes.as_str().ok_or("blob")?.to_owned()))?;
     assert_eq!(app.clone().oneshot(req).await?.status(), StatusCode::OK);
-    let info = post(&app, "restore", checkpoint).await;
+    let entry = &c["journal"]["commit"]["changes"][0]["entry"];
+    let seed = json!({"epoch":5,"seq":0,"entries":{"log":entry}});
+    let info = post(&app, "attach", json!({"epoch":5,"seed_manifest":seed})).await;
     assert_ne!(info["boot_id"], first["boot_id"]);
-    assert_eq!(info["epoch"], 4);
-    assert_eq!(info["head_seq"], 1);
+    assert_eq!(info["epoch"], 5);
+    assert_eq!(info["head_seq"], 0);
     assert_eq!(
-        post(&app, "changes", json!({"seq":0})).await["commits"][0],
-        c["journal"]["commit"]
-    );
-    assert_eq!(
-        post(&app, "fs/read", json!({"epoch":4,"path":"log"})).await["content"],
+        post(&app, "fs/read", json!({"epoch":5,"path":"log"})).await["content"],
         "saved"
     );
     Ok(())
@@ -185,7 +187,11 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
             .env("GIT_COMMITTER_NAME", "Test")
             .env("GIT_COMMITTER_EMAIL", "test@example.test")
             .output()?;
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         Ok(())
     };
     git(&bare, &["init", "--bare", "--initial-branch=main"])?;
@@ -194,7 +200,10 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
     std::fs::write(seed.join("other.txt"), "keep\n")?;
     git(&seed, &["add", "."])?;
     git(&seed, &["commit", "-m", "init"])?;
-    git(&seed, &["remote", "add", "origin", bare.to_str().ok_or("path")?])?;
+    git(
+        &seed,
+        &["remote", "add", "origin", bare.to_str().ok_or("path")?],
+    )?;
     git(&seed, &["push", "origin", "main"])?;
     let res = post(
         &app,
@@ -207,7 +216,12 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
     assert_eq!(info["head_seq"], 0);
     assert!(dir.path().join("workspace/.git").is_dir());
     std::fs::write(dir.path().join("workspace/README.md"), "changed\n")?;
-    let c = post(&app, "commit", json!({"epoch": 2, "actor": "test", "reason": "exec"})).await;
+    let c = post(
+        &app,
+        "commit",
+        json!({"epoch": 2, "actor": "test", "reason": "exec"}),
+    )
+    .await;
     assert_eq!(c["head_seq"], 1);
     let changes = c["commit"]["changes"].as_array().ok_or("changes")?;
     assert_eq!(changes.len(), 1);

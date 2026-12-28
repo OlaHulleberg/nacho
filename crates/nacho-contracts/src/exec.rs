@@ -237,10 +237,14 @@ impl ExecStreams {
 fn legacy_exec_roundtrip() -> serde_json::Result<()> {
     use serde_json::{from_value, json, to_value};
     let req: ExecRequest = from_value(json!({"session_id":"s","code":"true"}))?;
-    let res: ExecResult = from_value(json!({"stdout":"","stderr":"","exit_code":0,"backend_used":"local"}))?;
+    let res: ExecResult =
+        from_value(json!({"stdout":"","stderr":"","exit_code":0,"backend_used":"local"}))?;
     for value in [to_value(req)?, to_value(res)?] {
         assert!(value.get("workspace_epoch").is_none());
         assert!(value.get("workspace_head_seq").is_none());
     }
     Ok(())
 }
+
+pub const MAX_COMMAND_TIMEOUT_MS: u64 = 1_800_000;
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = MAX_COMMAND_TIMEOUT_MS / 1000;

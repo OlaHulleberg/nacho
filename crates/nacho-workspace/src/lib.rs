@@ -2,6 +2,7 @@
 pub mod apply;
 pub mod cas;
 pub mod engine;
+mod handoff;
 pub mod index;
 pub mod journal;
 pub mod manifest;

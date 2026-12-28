@@ -78,10 +78,11 @@ impl Fixture {
         let root = self.dir.path().join("workspace");
         let dir = self.dir.path().to_str().unwrap();
         let script = code
+            .replace(" /workspace", &format!(" {dir}/alias"))
             .replace("/home/user/.nacho", &format!("{dir}/meta"))
             .replace(WORKSPACE_ROOT, root.to_str().unwrap());
         let mut command = Command::new("sh");
-        command.env_clear();
+        command.env_clear().env("HOME", dir);
         if self.dir.path().join("owner").exists() {
             command.env("NACHO_WORKSPACED_BIN", self.dir.path().join("owner"));
         }
@@ -317,7 +318,11 @@ fn init_bare_repo(bare: &std::path::Path, seed: &std::path::Path) {
             .env("GIT_COMMITTER_EMAIL", "test@example.test")
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     };
     fs::create_dir_all(bare).unwrap();
     fs::create_dir_all(seed).unwrap();

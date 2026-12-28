@@ -12,10 +12,6 @@ use crate::manifest::WORKSPACE_ROOT;
 const HYDRATE_SCRIPT: &str = r#"set -eu
 ws="$NACHO_HYDRATE_WS"
 mkdir -p "$ws" /home/user/.nacho
-if [ -e "$ws/.git" ]; then
-  printf 'already_hydrated\n'
-  exit 0
-fi
 remote="${NACHO_GIT_REMOTE_URL:-${NACHO_HYDRATE_REMOTE:-}}"
 origin="${NACHO_GIT_CANONICAL_URL:-$remote}"
 branch="${NACHO_HYDRATE_BRANCH:-}"
@@ -28,7 +24,7 @@ if [ -z "$remote" ] && [ -z "$bundle" ]; then
 fi
 stage=$(mktemp -d /home/user/.nacho/clone.XXXXXX)
 cleanup() {
-  rm -rf "$stage"
+  if [ "$stage" != "$ws" ]; then rm -rf "$stage"; fi
   if [ -n "$bundle" ]; then rm -f "$bundle"; fi
   if [ -n "$patch" ]; then rm -f "$patch"; fi
 }
@@ -41,14 +37,20 @@ clone_once() {
     return 0
   fi
   if [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
-    if git clone --depth 1 --no-tags --single-branch --branch "$branch" -- "$remote" "$stage"; then
+    if git clone --depth 50 --no-tags --single-branch --branch "$branch" -- "$remote" "$stage"; then
       return 0
     fi
     rm -rf "$stage"
     mkdir -p "$stage"
   fi
-  git clone --depth 1 --no-tags -- "$remote" "$stage"
+  git clone --depth 50 --no-tags -- "$remote" "$stage"
 }
+existing=0
+if [ -e "$ws/.git" ]; then
+  rmdir "$stage"
+  stage="$ws"
+  existing=1
+else
 cloned=0
 for attempt in 1 2 3; do
   if clone_once; then
@@ -62,6 +64,7 @@ done
 if [ "$cloned" -ne 1 ]; then
   exit 1
 fi
+fi
 if [ -n "$origin" ]; then
   if git -C "$stage" remote get-url origin >/dev/null 2>&1; then
     git -C "$stage" remote set-url origin "$origin"
@@ -73,7 +76,7 @@ elif [ -n "$bundle" ]; then
 fi
 if [ -n "$commit" ]; then
   if ! git -C "$stage" cat-file -e "${commit}^{commit}" 2>/dev/null; then
-    git -C "$stage" fetch --depth 1 --no-tags origin "$commit" || git -C "$stage" fetch --no-tags origin "$commit"
+    git -C "$stage" fetch --depth 50 --no-tags origin "$commit" || git -C "$stage" fetch --no-tags origin "$commit"
   fi
   if [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
     git -C "$stage" checkout --force -B "$branch" "$commit"
@@ -81,7 +84,12 @@ if [ -n "$commit" ]; then
     git -C "$stage" checkout --force --detach "$commit"
   fi
 elif [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
-  git -C "$stage" checkout --force "$branch"
+  if [ "$existing" = 1 ] && [ -n "$origin" ]; then
+    git -C "$stage" fetch --depth 50 --no-tags origin "refs/heads/$branch"
+    git -C "$stage" checkout --force -B "$branch" FETCH_HEAD
+  else
+    git -C "$stage" checkout --force "$branch"
+  fi
 fi
 if [ -n "$patch" ]; then
   git -C "$stage" apply --whitespace=nowarn "$patch"
@@ -101,6 +109,10 @@ if git -C "$stage" config --get remote.origin.url >/dev/null 2>&1; then
     set_default "branch.${cur_branch}.merge" "refs/heads/${cur_branch}"
   fi
 fi
+if [ "$existing" = 1 ]; then
+  printf 'already_hydrated\n'
+  exit 0
+fi
 python3 -I -c 'import os,shutil,sys
 src,dst=sys.argv[1],sys.argv[2]
 for name in os.listdir(src):
@@ -117,14 +129,22 @@ pub(crate) fn repo_key(
     access: Option<&WorkspaceGitAccessRes>,
 ) -> Option<String> {
     if let Some(h) = hydration {
-        if h.bundle_base64.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        if h.bundle_base64
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
             return Some(format!(
                 "bundle:{}:{}",
                 h.branch.as_deref().unwrap_or_default(),
                 h.commit.as_deref().unwrap_or_default()
             ));
         }
-        if let Some(remote) = h.remote_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(remote) = h
+            .remote_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             return Some(format!(
                 "remote:{remote}:{}:{}",
                 h.branch.as_deref().unwrap_or_default(),
@@ -201,7 +221,12 @@ pub(crate) async fn ensure_hydrated(
     let mut env = base_env.clone();
     env.insert("NACHO_HYDRATE_WS".to_owned(), WORKSPACE_ROOT.to_owned());
     if let Some(h) = hydration {
-        if let Some(remote) = h.remote_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(remote) = h
+            .remote_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             env.insert("NACHO_HYDRATE_REMOTE".to_owned(), remote.to_owned());
         }
         if let Some(branch) = h.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -210,7 +235,12 @@ pub(crate) async fn ensure_hydrated(
         if let Some(commit) = h.commit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             env.insert("NACHO_HYDRATE_COMMIT".to_owned(), commit.to_owned());
         }
-        if let Some(bundle) = h.bundle_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(bundle) = h
+            .bundle_base64
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             let path = stage_temp_file(
                 host,
                 cfg,

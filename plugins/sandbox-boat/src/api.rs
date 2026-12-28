@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use nacho_contracts::exec::ExecResult;
-use nacho_contracts::tools::PendingToolCall;
 use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::sandbox::{
     RegisterSandboxReq, SandboxActionButton, SandboxBudgetPolicy, SandboxConfigField,
@@ -9,6 +8,7 @@ use nacho_contracts::sandbox::{
     SandboxReadiness, SandboxSessionReq, SandboxUsageDelta,
 };
 use nacho_contracts::services;
+use nacho_contracts::tools::PendingToolCall;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde_json::{Value, json};
@@ -24,12 +24,14 @@ use crate::gh_bridge;
 use crate::git_access;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::hydrate::{self, BoatSessionState};
-use crate::lease::{self, EnsureLeaseReq, LeaseGrant, LeasePolicy, LeaseRunCtx};
+#[cfg(test)]
+use crate::lease::LeaseGrant;
+use crate::lease::{self, LeasePolicy, LeaseRunCtx};
 use crate::manifest::{
     CONFIG_KEY, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE, PROVIDER_ID, SERVICE,
     SESSIONS_NAMESPACE, WORKSPACE_ROOT,
 };
-use crate::sizing::{self, SessionReadyReq};
+use crate::sizing::{self, EnsureRunningReq};
 use crate::{session, store};
 use nacho_boat_client::lifecycle::{self, Operation, Outcome};
 
@@ -250,45 +252,18 @@ async fn execute<H: Host>(
     let policy = LeasePolicy::from_config(&cfg);
     let idle_secs = cfg.ttl_seconds.max(lease::DEFAULT_IDLE_TTL_SECS);
     let op_ttl_secs = policy.active_ttl_secs(idle_secs);
-    let ready_req = SessionReadyReq {
-        session_id: &req.exec.session_id,
-        compute_tier: req.exec.compute_tier,
-        policy: &policy,
-        op_ttl_secs,
-    };
-    if let Some(mut hot_session) = sizing::try_hot_session(host, &cfg, &ready_req).await? {
-        let hot = HotExecPlan {
-            session: &mut hot_session,
-            req: &req,
-            policy: &policy,
-            op_ttl_secs,
-        };
-        match execute_hot(host, &cfg, hot, vm).await {
-            Ok(response) => return Ok(response),
-            Err(err) if is_hot_retry_error(&err) => {
-                let _ = session::invalidate(host, &req.exec.session_id, &hot_session).await;
-                if req.git_handle.is_some() {
-                    return Err(err);
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    let ready = sizing::ensure_session_ready(host, &mut cfg, &ready_req).await?;
-    let mut session = ready.state;
-    let sandbox_id = session.sandbox_id.clone();
-    vm.clone_from(&sandbox_id);
-    let mut lease_grant = lease::ensure_active_lease(
+    let (mut session, mut lease_grant) = sizing::ensure_running(
         host,
-        &cfg,
-        &EnsureLeaseReq {
-            sandbox_id: &sandbox_id,
-            record: &ready.record,
-            op_ttl_secs,
-            force_extend: false,
+        &mut cfg,
+        &EnsureRunningReq {
+            session_id: &req.exec.session_id,
+            compute_tier: req.exec.compute_tier,
+            allow_create: req.exec.workspace_epoch.is_none(),
         },
     )
     .await?;
+    let sandbox_id = session.sandbox_id.clone();
+    vm.clone_from(&sandbox_id);
     let mut lease_ctx = LeaseRunCtx {
         sandbox_id: &sandbox_id,
         lease: &mut lease_grant,
@@ -301,68 +276,6 @@ async fn execute<H: Host>(
     .await?;
     session::verify(host, &req.exec.session_id, &session, &lease_grant).await?;
     build_exec_response(&req.exec.session_id, &cfg, &session, cmd_res, pending)
-}
-
-struct HotExecPlan<'a> {
-    session: &'a mut BoatSessionState,
-    req: &'a SandboxExecReq,
-    policy: &'a LeasePolicy,
-    op_ttl_secs: u64,
-}
-
-async fn execute_hot<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    plan: HotExecPlan<'_>,
-    vm: &mut String,
-) -> Result<Value, HostError> {
-    let sandbox_id = plan.session.sandbox_id.clone();
-    vm.clone_from(&sandbox_id);
-    let deadline_ms = plan.session.archive_after_ms.unwrap_or_default();
-    let now_ms = lease::now_epoch_ms();
-    let mut lease_grant = LeaseGrant {
-        archive_after: None,
-        archive_after_ms: Some(deadline_ms),
-        granted_window_ms: deadline_ms.saturating_sub(now_ms),
-        effective_deadline_ms: deadline_ms,
-    };
-    let mut lease_ctx = LeaseRunCtx {
-        sandbox_id: &sandbox_id,
-        lease: &mut lease_grant,
-        policy: plan.policy,
-        op_ttl_secs: plan.op_ttl_secs,
-    };
-    let (cmd_res, pending) = lease::run_with_lease_renewal(host, cfg, &mut lease_ctx, async {
-        execute_in_lease(host, cfg, plan.session, plan.req, &sandbox_id).await
-    })
-    .await?;
-    session::verify(host, &plan.req.exec.session_id, plan.session, &lease_grant).await?;
-    build_exec_response(&plan.req.exec.session_id, cfg, plan.session, cmd_res, pending)
-}
-
-fn is_hot_retry_error(err: &HostError) -> bool {
-    if matches!(
-        err.code.as_str(),
-        "boat_not_found"
-            | "boat_sandbox_stopping"
-            | "boat_sandbox_unresponsive"
-            | "boat_vm_not_ready"
-            | "boat_vm_not_found"
-            | "boat_lease_denied"
-            | "boat_lease_expired"
-            | "boat_lease_invalid"
-    ) {
-        return true;
-    }
-    if err.code == "boat_http" {
-        let lower = err.message.to_ascii_lowercase();
-        return lower.contains("http 409")
-            || lower.contains("http 410")
-            || lower.contains("not running")
-            || lower.contains("stopped")
-            || lower.contains("archived");
-    }
-    false
 }
 
 struct CommandOutput {
@@ -407,7 +320,8 @@ async fn run_workspace_command<H: Host>(
     };
     owner::prepare(host, cfg, session, req, &inputs).await?;
     let cwd = resolve_cwd(&req.cwd);
-    let timeout_secs = (req.exec.timeout_ms / 1000).clamp(1, 600);
+    let timeout_secs =
+        (req.exec.timeout_ms / 1000).clamp(1, nacho_contracts::exec::MAX_COMMAND_TIMEOUT_SECS);
     let command = helper_path_command(&req.exec.code, &env);
     let cmd_body = json!({
         "command": command,
@@ -554,26 +468,22 @@ async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostE
     encode(&sleeping_status(&req.session_id, machine))
 }
 
-async fn transfer(
-    host: &impl Host,
-    method: &str,
-    input: Value,
-) -> Result<Value, HostError> {
+async fn transfer(host: &impl Host, method: &str, input: Value) -> Result<Value, HostError> {
     let req: nacho_contracts::workspace::ReadFileReq = decode(input.clone())?;
     if method != "read_bytes" && !cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
         return Err(unknown(SERVICE, method));
     }
-    let session = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id)
-        .await?
-        .ok_or_else(|| HostError::new("boat_missing", "Workspace VM unavailable"))?;
-    let cfg = require_config(host).await?;
-    let record = inspect_session(host, &cfg, &req.session_id, &session).await?
-        .ok_or_else(|| HostError::new("boat_missing", "Workspace VM unavailable"))?;
-    if !client::is_active_state(&record.state)
-        || lease::is_record_expired(&record, lease::now_epoch_ms())
-    {
-        return Err(HostError::new("boat_sleeping", "Resume the workspace before attaching files"));
-    }
+    let mut cfg = require_config(host).await?;
+    let (session, _) = sizing::ensure_running(
+        host,
+        &mut cfg,
+        &EnsureRunningReq {
+            session_id: &req.session_id,
+            compute_tier: None,
+            allow_create: false,
+        },
+    )
+    .await?;
     let mut env = BTreeMap::from([("NACHO_READ_PATH".to_owned(), req.path)]);
     if method != "read_bytes" {
         env.insert("NACHO_UPLOAD".to_owned(), input.to_string());
@@ -592,27 +502,18 @@ async fn transfer(
         .map_err(|_| HostError::new("boat_workspace", "Incomplete workspace file response"))
 }
 
-async fn release_workspace<H: Host>(
-    host: &H,
-    req: SandboxSessionReq,
-) -> Result<Value, HostError> {
-    let Some(session) =
-        store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
-    else {
-        return Ok(Value::Null);
-    };
-    let cfg = require_config(host).await?;
-    let Some(record) = inspect_session(host, &cfg, &req.session_id, &session).await? else {
-        return Err(HostError::new("boat_missing", "Workspace VM unavailable"));
-    };
-    if !client::is_active_state(&record.state)
-        || lease::is_record_expired(&record, lease::now_epoch_ms())
-    {
-        return Err(HostError::new(
-            "boat_sleeping",
-            "Resume the workspace before release",
-        ));
-    }
+async fn release_workspace<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostError> {
+    let mut cfg = require_config(host).await?;
+    let (session, _) = sizing::ensure_running(
+        host,
+        &mut cfg,
+        &EnsureRunningReq {
+            session_id: &req.session_id,
+            compute_tier: None,
+            allow_create: false,
+        },
+    )
+    .await?;
     let op = Operation::start(host, &cfg, &req.session_id, true).await?;
     let vm = &session.sandbox_id;
     let result = stop_clean_owner(host, &cfg, &req.session_id, &session).await;
@@ -728,10 +629,18 @@ fn usage_delta(machine_type: &str, cmd: &BoatCommandRes) -> SandboxUsageDelta {
 }
 
 fn command_duration_secs(cmd: &BoatCommandRes) -> u64 {
-    let Some(start) = cmd.started_at.as_deref().and_then(lease::parse_iso_epoch_ms) else {
+    let Some(start) = cmd
+        .started_at
+        .as_deref()
+        .and_then(lease::parse_iso_epoch_ms)
+    else {
         return 1;
     };
-    let Some(end) = cmd.finished_at.as_deref().and_then(lease::parse_iso_epoch_ms) else {
+    let Some(end) = cmd
+        .finished_at
+        .as_deref()
+        .and_then(lease::parse_iso_epoch_ms)
+    else {
         return 1;
     };
     (end.saturating_sub(start) / 1_000).max(1)

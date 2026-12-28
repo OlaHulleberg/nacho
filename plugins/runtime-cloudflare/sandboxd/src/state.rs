@@ -52,23 +52,5 @@ impl AppState {
 }
 
 pub fn safe_rel_path(raw: &str) -> Option<PathBuf> {
-    let trimmed = raw.trim().trim_start_matches("./");
-    if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
-        return None;
-    }
-    let mut out = PathBuf::new();
-    for seg in trimmed.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return None;
-        }
-        out.push(seg);
-    }
-    if out.as_os_str().is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    nacho_contracts::workspace::normalize_workspace_path(raw).map(PathBuf::from)
 }

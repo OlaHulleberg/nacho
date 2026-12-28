@@ -226,7 +226,12 @@ fn is_host_abs_path(arg: &str) -> bool {
     if !arg.starts_with('/') {
         return false;
     }
-    if arg == "/workspace" || arg.starts_with("/workspace/") || arg == "/dev/null" {
+    if arg == "/home/user/workspace"
+        || arg.starts_with("/home/user/workspace/")
+        || arg == "/workspace"
+        || arg.starts_with("/workspace/")
+        || arg == "/dev/null"
+    {
         return false;
     }
     arg == "/"

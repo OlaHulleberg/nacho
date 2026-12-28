@@ -160,6 +160,10 @@ fn conflicting_git_var(key: &str) -> bool {
 }
 
 fn normalize_home(env: &mut BTreeMap<String, String>) {
+    env.entry("CARGO_BUILD_JOBS".into())
+        .or_insert_with(|| "2".into());
+    env.entry("CARGO_TARGET_DIR".into())
+        .or_insert_with(|| "/home/user/.nacho/target".into());
     let invalid = env
         .get("HOME")
         .map(String::as_str)

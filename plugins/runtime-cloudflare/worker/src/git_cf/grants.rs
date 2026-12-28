@@ -129,7 +129,10 @@ fn parse_invocation_row(row: &Value) -> Option<InvocationRow> {
         owner: row["owner"].as_str()?.to_owned(),
         repo: row["repo"].as_str()?.to_owned(),
         provider_id: row["provider_id"].as_str().unwrap_or_default().to_owned(),
-        provider_service: row["provider_service"].as_str().unwrap_or_default().to_owned(),
+        provider_service: row["provider_service"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
         instance_id: row["instance_id"].as_str().unwrap_or_default().to_owned(),
         instance_generation: row["instance_generation"].as_u64().unwrap_or_default(),
         boot_id: row["boot_id"].as_str().map(str::to_owned),
@@ -255,10 +258,7 @@ impl Db {
     ) -> Result<(String, InvocationRow)> {
         let invocation_id = format!("giti_{}", &canonical_hex32()?[..16]);
         let handle = format!("{HANDLE_PREFIX}{}", canonical_hex32()?);
-        let deadline = req
-            .deadline_ms
-            .unwrap_or(300_000)
-            .clamp(1, MAX_DEADLINE_MS);
+        let deadline = req.deadline_ms.unwrap_or(300_000).clamp(1, MAX_DEADLINE_MS);
         self.exec(
             "INSERT INTO git_invocation(invocation_id,handle_digest,kind,logical_session_id,root_session_id,workspace_session_id,binding_generation,owner,repo,turn_id,call_id,external,scope_read,scope_intent,deadline_ms,state,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?)",
             vec![
@@ -282,7 +282,13 @@ impl Db {
         )?;
         let row = self
             .invocation_by("invocation_id", &invocation_id)?
-            .ok_or_else(|| GitError::new(500, "git_invocation", "Cloud Git invocation was not stored."))?;
+            .ok_or_else(|| {
+                GitError::new(
+                    500,
+                    "git_invocation",
+                    "Cloud Git invocation was not stored.",
+                )
+            })?;
         let _ = req.session_id;
         Ok((handle, row))
     }
@@ -316,7 +322,9 @@ impl Db {
         now: i64,
     ) -> Result<()> {
         if row.state != "pending" {
-            return Err(GitError::conflict("Cloud Git provider handle was already redeemed."));
+            return Err(GitError::conflict(
+                "Cloud Git provider handle was already redeemed.",
+            ));
         }
         if row.deadline_ms <= now as u64 {
             self.exec(
@@ -329,7 +337,9 @@ impl Db {
             && !logical.is_empty()
             && logical != row.logical_session_id
         {
-            return Err(GitError::denied("Cloud Git invocation audience does not match."));
+            return Err(GitError::denied(
+                "Cloud Git invocation audience does not match.",
+            ));
         }
         if target.provider_id.trim().is_empty()
             || target.provider_service.trim().is_empty()
@@ -392,15 +402,45 @@ impl Db {
         })?;
         let updated = self
             .invocation_by("invocation_id", &row.invocation_id)?
-            .ok_or_else(|| GitError::new(500, "git_invocation", "Cloud Git invocation disappeared."))?;
+            .ok_or_else(|| {
+                GitError::new(500, "git_invocation", "Cloud Git invocation disappeared.")
+            })?;
         Ok((updated, capability))
     }
 
+    pub(crate) fn verify_or_renew_capability(
+        &self,
+        capability: &str,
+        now: i64,
+    ) -> Result<(InvocationRow, Option<BindingRow>)> {
+        let (mut row, binding) = self.active_capability(capability)?;
+        let deadline = now.saturating_add(300_000);
+        self.exec(
+            "UPDATE git_invocation SET deadline_ms=max(deadline_ms,?) WHERE invocation_id=? AND state='active'",
+            vec![deadline.into(), row.invocation_id.as_str().into()],
+        )?;
+        row.deadline_ms = row.deadline_ms.max(deadline as u64);
+        Ok((row, binding))
+    }
+
+    #[cfg(test)]
     pub(crate) fn verify_capability(
         &self,
         capability: &str,
         now: i64,
     ) -> Result<(InvocationRow, Option<BindingRow>)> {
+        let (row, binding) = self.active_capability(capability)?;
+        if row.deadline_ms <= now as u64 {
+            self.exec(
+                "UPDATE git_invocation SET state='expired', closed_at_ms=? WHERE invocation_id=?",
+                vec![now.into(), row.invocation_id.as_str().into()],
+            )?;
+            return Err(GitError::denied("Cloud Git capability expired."));
+        }
+        Ok((row, binding))
+    }
+
+    fn active_capability(&self, capability: &str) -> Result<(InvocationRow, Option<BindingRow>)> {
         if !valid_capability_shape(capability) {
             return Err(GitError::denied("Invalid Cloud Git capability."));
         }
@@ -420,14 +460,9 @@ impl Db {
             return Err(GitError::denied("Invalid Cloud Git capability."));
         }
         if row.state != "active" {
-            return Err(GitError::denied("Cloud Git capability is no longer active."));
-        }
-        if row.deadline_ms <= now as u64 {
-            self.exec(
-                "UPDATE git_invocation SET state='expired', closed_at_ms=? WHERE invocation_id=?",
-                vec![now.into(), row.invocation_id.as_str().into()],
-            )?;
-            return Err(GitError::denied("Cloud Git capability expired."));
+            return Err(GitError::denied(
+                "Cloud Git capability is no longer active.",
+            ));
         }
         let binding = self
             .load_binding(&row.workspace_session_id)?

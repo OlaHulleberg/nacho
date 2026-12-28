@@ -14,10 +14,6 @@ static LAST_LEN: AtomicUsize = AtomicUsize::new(0);
 struct ShellRpcReq {
     command: String,
     #[serde(default)]
-    cwd: String,
-    #[serde(default)]
-    env: BTreeMap<String, String>,
-    #[serde(default)]
     keys: Vec<String>,
     #[serde(default)]
     sizes: BTreeMap<String, usize>,
@@ -28,14 +24,12 @@ struct ShellRpcReq {
     #[serde(default)]
     network_cache: Vec<shell::net::NetResponse>,
     #[serde(default)]
-    check_container: bool,
+    classify: bool,
 }
 
 #[derive(Serialize)]
 struct ShellOutcomeRpc {
     result: ExecResult,
-    cwd: String,
-    env: BTreeMap<String, String>,
     missing_command: Option<String>,
 }
 
@@ -103,7 +97,7 @@ pub extern "C" fn run_shell(ptr: *const u8, len: usize) -> *mut u8 {
 }
 
 fn shell_response(request: ShellRpcReq) -> ShellRpcRes {
-    if request.check_container
+    if request.classify
         && let Some(reason) = shell::command_needs_container(&request.command)
     {
         return ShellRpcRes {
@@ -115,10 +109,20 @@ fn shell_response(request: ShellRpcReq) -> ShellRpcRes {
             needs_container: Some(reason),
         };
     }
+    if request.classify {
+        return ShellRpcRes {
+            status: "builtin",
+            missing_files: Vec::new(),
+            network: None,
+            network_cache: Vec::new(),
+            outcome: None,
+            needs_container: None,
+        };
+    }
     let conclusion = shell::execute(ShellRequest {
         command: request.command,
-        cwd: request.cwd,
-        env: request.env,
+        cwd: String::new(),
+        env: BTreeMap::new(),
         keys: request.keys,
         sizes: request.sizes,
         files: request.files,
@@ -163,8 +167,6 @@ impl From<ShellRunOutcome> for ShellOutcomeRpc {
     fn from(outcome: ShellRunOutcome) -> Self {
         Self {
             result: outcome.result,
-            cwd: outcome.cwd,
-            env: outcome.env,
             missing_command: outcome.missing_command,
         }
     }

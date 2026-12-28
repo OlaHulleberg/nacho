@@ -289,27 +289,25 @@ pub async fn wait_for_vm_ready<H: Host>(
     ))
 }
 
+pub const ARCHIVING_ESCAPE_MS: u64 = 15_000;
 pub async fn wait_for_vm_stopped<H: Host>(
     host: &H,
     cfg: &Connection,
     expected: &SandboxRecord,
     policy: &LeasePolicy,
 ) -> Result<SandboxRecord, HostError> {
+    let timeout_ms = policy.ready_timeout_ms.min(ARCHIVING_ESCAPE_MS);
     let sandbox_id = &expected.id;
     let started_ms = now_epoch_ms();
     let poll_ms = policy.ready_poll_interval_ms.max(1);
-    let max_attempts = (policy.ready_timeout_ms / poll_ms).clamp(2, 600);
+    let max_attempts = (timeout_ms / poll_ms).clamp(2, 600);
     let mut last_state = expected.state.clone();
     for attempt in 0..=max_attempts {
         let elapsed = now_epoch_ms().saturating_sub(started_ms);
-        if attempt == max_attempts || elapsed >= policy.ready_timeout_ms {
-            return Err(stopping_timeout_error(
-                sandbox_id,
-                policy.ready_timeout_ms,
-                &last_state,
-            ));
+        if attempt == max_attempts || elapsed >= timeout_ms {
+            return Err(stopping_timeout_error(sandbox_id, timeout_ms, &last_state));
         }
-        let remaining = policy.ready_timeout_ms.saturating_sub(elapsed);
+        let remaining = timeout_ms.saturating_sub(elapsed);
         sleep_ms(poll_backoff_ms(poll_ms, attempt).min(remaining)).await;
         let Some(rec) = get_verified(host, cfg, &expected.labels, sandbox_id).await? else {
             return Err(HostError::new(
@@ -328,23 +326,21 @@ pub async fn wait_for_vm_stopped<H: Host>(
         }
         last_state = rec.state;
     }
-    Err(stopping_timeout_error(
-        sandbox_id,
-        policy.ready_timeout_ms,
-        &last_state,
-    ))
+    Err(stopping_timeout_error(sandbox_id, timeout_ms, &last_state))
 }
 
 fn ready_timeout_error(sandbox_id: &str, timeout_ms: u64, state: &str) -> HostError {
     HostError::new(
         "boat_vm_ready_timeout",
-        format!("Boat VM {sandbox_id} did not become ready within {timeout_ms}ms (last state: `{state}`)"),
+        format!(
+            "Boat VM {sandbox_id} did not become ready within {timeout_ms}ms (last state: `{state}`)"
+        ),
     )
 }
 
 fn stopping_timeout_error(sandbox_id: &str, timeout_ms: u64, state: &str) -> HostError {
     HostError::new(
-        "boat_vm_ready_timeout",
+        "boat_vm_stopping_timeout",
         format!(
             "Boat VM {sandbox_id} did not finish stopping within {timeout_ms}ms (last state: `{state}`)"
         ),

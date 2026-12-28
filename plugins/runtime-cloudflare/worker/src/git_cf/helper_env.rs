@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use nacho_contracts::github::{GithubRuntimeAuthRes, NACHO_COAUTHOR_TRAILER};
 
-pub(super) const HELPER_VERSION: &str = "8";
+pub(super) const HELPER_VERSION: &str = "9";
 
 fn config_entries(proxy_base: &str, path: &str) -> Vec<(String, String)> {
     let proxy_url = format!("{proxy_base}/");
@@ -33,10 +33,7 @@ fn config_entries(proxy_base: &str, path: &str) -> Vec<(String, String)> {
     entries
 }
 
-fn apply_git_identity(
-    env: &mut BTreeMap<String, String>,
-    auth: Option<&GithubRuntimeAuthRes>,
-) {
+fn apply_git_identity(env: &mut BTreeMap<String, String>, auth: Option<&GithubRuntimeAuthRes>) {
     let Some(auth) = auth else {
         return;
     };
@@ -62,7 +59,10 @@ fn apply_git_identity(
 
 fn gh_repo_from_canonical_url(url: &str) -> Option<String> {
     let path = url.strip_prefix("https://github.com/")?;
-    let path = path.strip_suffix(".git").unwrap_or(path).trim_end_matches('/');
+    let path = path
+        .strip_suffix(".git")
+        .unwrap_or(path)
+        .trim_end_matches('/');
     let (owner, repo) = path.split_once('/')?;
     if owner.is_empty()
         || repo.is_empty()
