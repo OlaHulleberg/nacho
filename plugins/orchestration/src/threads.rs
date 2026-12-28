@@ -557,14 +557,19 @@ async fn send_to_local_thread<H: Host>(
 
 pub(crate) async fn wait_thread<H: Host>(
     host: &H,
-    request: WaitThreadReq,
+    mut request: WaitThreadReq,
 ) -> Result<WaitThreadRes, HostError> {
+    let max_ms = request
+        .timeout_ms
+        .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+        .min(limits::WAIT_THREAD_MAX_MS);
+    request.timeout_ms = Some(max_ms);
     if lookup_local_session(host, &request.thread_id).await?.is_none()
         && let Some(result) = host.peer_wait_thread(request.clone()).await
     {
         return result;
     }
-    let max_ms = request.timeout_ms.unwrap_or(DEFAULT_WAIT_TIMEOUT_MS).min(120_000);
+    let deadline = host.now_ms().saturating_add(max_ms);
     let max_polls = if host.can_spawn() {
         (max_ms / POLL_INTERVAL_MS).max(1)
     } else {
@@ -583,10 +588,11 @@ pub(crate) async fn wait_thread<H: Host>(
         } else {
             0
         };
-        if !running && active_children == 0 {
+        let remaining = deadline.saturating_sub(host.now_ms());
+        if remaining == 0 || (!running && active_children == 0) {
             break;
         }
-        host.sleep_ms(POLL_INTERVAL_MS).await;
+        host.sleep_ms(remaining.min(POLL_INTERVAL_MS)).await;
     }
     let mut summary = runtime::latest_summary(host, &request.thread_id).await;
     Ok(WaitThreadRes {

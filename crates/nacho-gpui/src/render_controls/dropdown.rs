@@ -572,7 +572,9 @@ fn render_dropdown_menu(
         width.or_else(|| rctx.viewport().tight().then_some(340.)),
     )
     .on_mouse_down_out(rctx.cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-        if !trigger_bounds.get().contains(&ev.position) {
+        if !matches!(ev.button, MouseButton::Navigate(_))
+            && !trigger_bounds.get().contains(&ev.position)
+        {
             this.close_dropdown(cx);
         }
     }));

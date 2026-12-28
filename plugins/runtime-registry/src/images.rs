@@ -16,7 +16,7 @@ pub(crate) async fn prepare(
     let Some(session) = input["session_id"].as_str().map(str::to_owned) else {
         return Ok(());
     };
-    let inline = method == "run_turn" && input["supports_vision"] != false;
+    let inline = input["supports_vision"] != false;
     let body = match method {
         "run_turn" | "steer" => input,
         "followups_apply" if matches!(input["op"]["op"].as_str(), Some("add" | "edit")) => {

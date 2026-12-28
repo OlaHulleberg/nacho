@@ -38,6 +38,17 @@ fn tail_and_exclusive_cursors_page_in_ascending_order() {
 }
 
 #[test]
+fn storage_byte_cutoff_preserves_both_page_cursors() {
+    let mut host = history(4, "large");
+    host.event_page_cap = Some(2);
+    assert_eq!(page(&host, json!({}))["page"]["next_before_seq"], 3);
+    assert_eq!(
+        page(&host, json!({"after_seq":0}))["page"]["next_after_seq"],
+        2
+    );
+}
+
+#[test]
 fn large_limit_fetches_one_extra_for_lookahead() {
     let host = history(510, "hi");
     let many = page(&host, json!({"limit":999,"full":true}));

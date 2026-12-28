@@ -27,35 +27,34 @@ pub(crate) struct Viewport {
 impl NachoApp {
     pub(crate) fn navigate_panes(
         &mut self,
+        forward: bool,
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> bool {
-        if !self.pane_state.viewport.single_pane() {
+        let state = &mut self.pane_state;
+        let request = if state.viewport.single_pane() {
+            if state.active != state.primary && state.primary.is_some() {
+                if forward {
+                    return false;
+                }
+                state.close();
+                if !state.drawer.mounted {
+                    self.focus_handle.focus(window, cx);
+                }
+                cx.notify();
+                return true;
+            }
+            state.history_request(forward)
+        } else {
             let mut panes = Vec::new();
             if let Some(root) = self.ui_root.as_deref() {
-                collect(root, self.pane_state.viewport, &mut panes);
+                collect(root, state.viewport, &mut panes);
             }
-            let request = panes
+            panes
                 .iter()
                 .find(|p| p.hint.primary_selection.is_some())
-                .and_then(|p| back_request(p.key, p.hint));
-            return self.dispatch_pane_back(request, cx);
-        }
-        if self.return_to_primary_pane(window, cx) {
-            return true;
-        }
-        if self.pane_state.restore_drawer() {
-            cx.notify();
-            return true;
-        }
-        false
-    }
-
-    fn dispatch_pane_back(
-        &mut self,
-        request: Option<UiActionReq>,
-        cx: &mut gpui::Context<Self>,
-    ) -> bool {
+                .and_then(|p| pane_history_request(p.key, p.hint, forward))
+        };
         let Some(req) = request else {
             return false;
         };
@@ -70,19 +69,7 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> bool {
-        let state = &mut self.pane_state;
-        if !state.viewport.single_pane() {
-            return false;
-        }
-        if state.active == state.primary || state.primary.is_none() {
-            return self.dispatch_pane_back(self.pane_state.back_request(), cx);
-        }
-        state.close();
-        if !state.drawer.mounted {
-            self.focus_handle.focus(window, cx);
-        }
-        cx.notify();
-        true
+        self.pane_state.viewport.single_pane() && self.navigate_panes(false, window, cx)
     }
 
     pub fn set_viewport_insets(&mut self, insets: Edges<Pixels>, cx: &mut gpui::Context<Self>) {
@@ -283,7 +270,6 @@ pub struct PaneState {
     active: Option<String>,
     primary: Option<String>,
     selection: Option<String>,
-    drawer_origin: Option<String>,
     pub(crate) session_actions: Vec<SessionAction>,
 }
 
@@ -323,10 +309,14 @@ fn collect<'a>(node: &'a UiNode, viewport: Viewport, panes: &mut Vec<Pane<'a>>) 
     }
 }
 
-fn back_request(key: &str, hint: &CompactPane) -> Option<UiActionReq> {
-    let target = hint.back.as_ref()?;
+fn pane_history_request(key: &str, hint: &CompactPane, forward: bool) -> Option<UiActionReq> {
+    let (direction, target) = if forward {
+        ("forward", hint.forward.as_ref()?)
+    } else {
+        ("back", hint.back.as_ref()?)
+    };
     Some(UiActionReq {
-        surface_id: format!("pane-back-{key}"),
+        surface_id: format!("pane-{direction}-{key}"),
         plugin_id: target.plugin_id.clone(),
         service: target.service.clone(),
         action_id: target.action_id.clone(),
@@ -340,9 +330,6 @@ impl PaneState {
     }
 
     fn close(&mut self) {
-        if self.active == self.drawer_origin {
-            self.drawer_origin = None;
-        }
         self.active.clone_from(&self.primary);
         if self.drawer.mounted || self.drawer.dragging() {
             self.drawer
@@ -376,16 +363,8 @@ impl PaneState {
             .map(|(_, hint)| hint)
     }
 
-    fn back_request(&self) -> Option<UiActionReq> {
-        back_request(self.selected()?, self.current()?)
-    }
-
-    fn restore_drawer(&mut self) -> bool {
-        let Some(key) = self.drawer_origin.clone() else {
-            return false;
-        };
-        self.open(&key);
-        self.selected() == Some(&key)
+    fn history_request(&self, forward: bool) -> Option<UiActionReq> {
+        pane_history_request(self.selected()?, self.current()?, forward)
     }
 
     fn open(&mut self, key: &str) {
@@ -419,9 +398,6 @@ impl PaneState {
                 .iter()
                 .any(|a| a.service == req.service && a.action_id == req.action_id)
         {
-            if pane.placement == Some(CompactPlacement::Drawer) {
-                self.drawer_origin = self.active.take();
-            }
             self.close();
         }
         false
@@ -467,24 +443,10 @@ impl PaneState {
             self.primary = key.map(str::to_owned);
         }
         let selection = primary.and_then(|p| p.hint.primary_selection.as_deref());
-        if let Some(origin) = self.drawer_origin.as_deref()
-            && !panes
-                .iter()
-                .any(|p| p.key == origin && p.hint.placement == Some(CompactPlacement::Drawer))
-        {
-            self.drawer_origin = None;
-        }
         if selection != self.selection.as_deref()
             || !panes.iter().any(|p| Some(p.key) == self.selected())
         {
             self.selection = selection.map(str::to_owned);
-            if self.drawer_origin.is_some() && self.active == self.drawer_origin {
-                self.drawer_origin = None;
-                return;
-            }
-            if primary.is_none_or(|p| p.hint.back.is_some()) {
-                self.drawer_origin = None;
-            }
             self.active = primary.or(panes.first()).map(|p| p.key.to_owned());
         }
     }

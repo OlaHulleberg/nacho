@@ -206,6 +206,17 @@ fn drawer_footer_runs_only_the_local_session_action(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| app.read(cx).pending_actions.is_empty()));
 }
 
+fn retrace_seeded_thread(
+    app: &Entity<NachoApp>,
+    cx: &mut VisualTestContext,
+    back: impl Fn(&mut VisualTestContext) -> bool,
+) {
+    assert!(back(cx));
+    assert!(cx.update(|_, cx| app.read(cx).drafts.active["prompt"].contains(THREAD)));
+    assert!(back(cx));
+    assert!(!back(cx));
+}
+
 #[gpui::test]
 fn system_back_retraces_thread_and_settings_navigation_then_propagates(cx: &mut TestAppContext) {
     let (phone, cx) = mount(cx);
@@ -233,18 +244,25 @@ fn system_back_retraces_thread_and_settings_navigation_then_propagates(cx: &mut 
                 .is_some_and(|req| req.service == "client.pane")
         })
     };
-    assert!(!back(cx));
+    retrace_seeded_thread(&app, cx, back);
     navigate(&app, cx, "open", json!({"key":"shell-rail"}));
     assert!(drawer(cx));
+    assert!(back(cx));
+    assert!(!drawer(cx));
+    navigate(&app, cx, "open", json!({"key":"shell-rail"}));
     navigate(&app, cx, "select_session", json!({"session_id": THREAD}));
     assert!(!drawer(cx));
-    assert!(back(cx));
-    assert!(drawer(cx));
     assert!(back(cx));
     assert!(!drawer(cx));
     assert!(!back(cx));
 
     navigate(&app, cx, "open", json!({"key":"shell-rail"}));
+    navigate(
+        &app,
+        cx,
+        "set_view",
+        json!({"view":"settings","tab":"__index"}),
+    );
     navigate(
         &app,
         cx,

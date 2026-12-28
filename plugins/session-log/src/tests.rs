@@ -197,7 +197,7 @@ impl Store for FakeStore {
                 data,
             })
             .filter(|entry| entry.seq > after_seq)
-            .take(limit.unwrap_or(100))
+            .take(limit.unwrap_or(100).min(100))
             .collect())
     }
 
@@ -298,6 +298,36 @@ fn project_remote_batch_falls_back_sequentially_when_batch_storage_is_missing() 
     assert_eq!(stored["events"].as_array().unwrap().len(), 2);
     assert_eq!(stored["events"][0]["payload"]["content"], "hello");
     assert_eq!(stored["events"][1]["payload"]["content"], "world");
+}
+
+#[test]
+fn unbounded_reads_continue_across_short_storage_pages() {
+    let store = FakeStore::default();
+    store.with(|s| {
+        s.logs.insert("events".into(), vec![Value::Null; 205]);
+    });
+    let entries = block_on(store.log_read_all("events", 2, None)).unwrap();
+    assert!(entries.iter().map(|entry| entry.seq).eq(3..=205));
+}
+
+#[test]
+fn fork_copies_across_short_storage_pages_and_stops_at_requested_sequence() {
+    let store = FakeStore::default();
+    store.with(|s| {
+        s.logs.insert(
+            "session:src".into(),
+            vec![json!({"kind":"tool_result"}); 300],
+        );
+    });
+    let fork = call(
+        &store,
+        "fork_session",
+        &json!({
+            "source_session_id":"src","new_session_id":"copy","up_to_seq":275
+        }),
+    );
+    assert_eq!(fork["forked_from_seq"], 275);
+    assert_eq!(store.with(|s| s.logs["session:copy"].len()), 275);
 }
 
 #[test]

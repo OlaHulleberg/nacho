@@ -50,10 +50,14 @@ fn remote_turn_keeps_non_inline_references_for_transport() {
     input["supports_vision"] = json!(false);
     assert_eq!(ok(&host, "run_turn", input.clone()), input);
     let steer = json!({"session_id":"s","content":"read","attachments":[image,zip]});
-    assert_eq!(ok(&host, "steer", steer.clone()), steer);
+    let steered = ok(&host, "steer", steer);
+    assert_eq!(steered["images"], result["images"]);
+    assert_eq!(steered["attachments"], json!([zip]));
     for op in ["add", "edit"] {
         let apply = json!({"session_id":"s","op":{"op":op,"attachments":[image,zip]}});
-        assert_eq!(ok(&host, "followups_apply", apply.clone()), apply);
+        let applied = ok(&host, "followups_apply", apply);
+        assert_eq!(applied["op"]["images"], result["images"]);
+        assert_eq!(applied["op"]["attachments"], json!([zip]));
     }
 }
 

@@ -20,8 +20,7 @@ pub(crate) async fn orchestrator_capabilities<H: Host>(
 ) -> Result<OrchestratorCapabilitiesRes, HostError> {
     let provider_state =
         call_json::<_, _, ProviderStateRes>(host, services::PROVIDERS, "get_state", &Value::Null)
-            .await
-            .ok();
+            .await?;
     let runtimes_res =
         call_json::<_, _, ListRuntimesRes>(host, services::RUNTIMES, "list", &Value::Null)
             .await
@@ -41,9 +40,9 @@ pub(crate) async fn orchestrator_capabilities<H: Host>(
             .map(|r| r.default_runtime_id.clone())
             .filter(|id| !id.is_empty())
     });
-    let inherited = resolve_inherited(parent_cfg.as_ref(), provider_state.as_ref());
+    let inherited = resolve_inherited(parent_cfg.as_ref(), &provider_state);
     let providers = build_provider_caps(
-        provider_state.as_ref(),
+        &provider_state,
         req.provider_id.as_deref(),
         req.search.as_deref(),
     );
@@ -83,17 +82,13 @@ struct InheritedTarget {
 
 fn resolve_inherited(
     parent_cfg: Option<&ModelConfig>,
-    state: Option<&ProviderStateRes>,
+    state: &ProviderStateRes,
 ) -> InheritedTarget {
     if let Some(cfg) = parent_cfg {
-        let provider_id = state
-            .and_then(|s| runtime::find_preset_for_config(&s.providers, cfg))
+        let provider_id = runtime::find_preset_for_config(&state.providers, cfg)
             .map(|preset| preset.id.clone())
             .or_else(|| non_empty(Some(cfg.provider.as_str())));
-        let permission_mode = cfg
-            .permission_mode
-            .or_else(|| state.map(|s| s.active_permission_mode))
-            .unwrap_or_default();
+        let permission_mode = cfg.permission_mode.unwrap_or(state.active_permission_mode);
         return InheritedTarget {
             provider_id,
             model: non_empty(Some(cfg.model.as_str())),
@@ -101,30 +96,19 @@ fn resolve_inherited(
             permission_mode,
         };
     }
-    match state {
-        Some(s) => InheritedTarget {
-            provider_id: non_empty(Some(s.active_provider_id.as_str())),
-            model: non_empty(Some(s.active_model.as_str())),
-            reasoning_effort: s.active_reasoning_effort,
-            permission_mode: s.active_permission_mode,
-        },
-        None => InheritedTarget {
-            provider_id: None,
-            model: None,
-            reasoning_effort: None,
-            permission_mode: PermissionMode::default(),
-        },
+    InheritedTarget {
+        provider_id: non_empty(Some(&state.active_provider_id)),
+        model: non_empty(Some(&state.active_model)),
+        reasoning_effort: state.active_reasoning_effort,
+        permission_mode: state.active_permission_mode,
     }
 }
 
 fn build_provider_caps(
-    state: Option<&ProviderStateRes>,
+    state: &ProviderStateRes,
     provider_filter: Option<&str>,
     search: Option<&str>,
 ) -> Vec<OrchestratorProviderCap> {
-    let Some(state) = state else {
-        return Vec::new();
-    };
     let needle = non_empty(search).map(|s| s.to_ascii_lowercase());
     let target = non_empty(provider_filter).map(|s| s.to_ascii_lowercase());
     let limit = if needle.is_some() || target.is_some() {

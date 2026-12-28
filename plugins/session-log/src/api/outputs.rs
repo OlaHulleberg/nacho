@@ -9,14 +9,9 @@ use crate::{codec, fault::Fault, store::Store};
 
 const COPIES: &str = "session_output_copies";
 const ORIGINS: &str = "session_output_origins";
-type Copies = BTreeMap<String, BTreeSet<String>>;
+pub(super) type Copies = BTreeMap<String, BTreeSet<String>>;
 
-pub(super) async fn fork(
-    store: &(impl Store + Sync),
-    holder: &str,
-    entries: &[LogEntry],
-) -> Result<(), Fault> {
-    let mut copies = Copies::new();
+pub(super) fn collect(copies: &mut Copies, holder: &str, entries: &[LogEntry]) {
     for entry in entries {
         let payload = &entry.data["payload"];
         if entry.data["kind"] == "assistant_attachment"
@@ -29,6 +24,13 @@ pub(super) async fn fork(
             copies.entry(owner.into()).or_default().insert(id.into());
         }
     }
+}
+
+pub(super) async fn fork(
+    store: &(impl Store + Sync),
+    holder: &str,
+    copies: Copies,
+) -> Result<(), Fault> {
     if !copies.is_empty() {
         store
             .kv_put(COPIES, holder, codec::encode(&copies)?)

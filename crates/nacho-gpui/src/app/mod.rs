@@ -607,6 +607,47 @@ impl NachoApp {
         None
     }
 
+    fn on_root_mouse_down(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let gpui::MouseButton::Navigate(direction) = event.button else {
+            return;
+        };
+        let handled = match direction {
+            gpui::NavigationDirection::Back => self.navigate_back_inner(false, window, cx),
+            gpui::NavigationDirection::Forward => self.navigate_forward(window, cx),
+        };
+        if handled {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
+    fn finish_root(&self, mut root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        root = root.children(
+            self.connection_banner(self.palette, cx)
+                .map(|el| gpui::deferred(el).with_priority(layers::CONNECTION_BANNER_PRIORITY)),
+        );
+        if !self.toasts.is_empty() {
+            let toasts = render_toasts_overlay(&self.toasts, self.palette, self.pane_state.viewport);
+            root = root.child(gpui::deferred(toasts).with_priority(layers::TOASTS_PRIORITY));
+        }
+        root.children(self.overlay_mouse_capture(cx))
+    }
+
+    fn overlay_mouse_capture(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        self.navigation_blocked().then(|| {
+            let capture = div()
+                .absolute()
+                .inset_0()
+                .capture_any_mouse_down(cx.listener(Self::on_root_mouse_down));
+            gpui::deferred(capture).with_priority(layers::TOASTS_PRIORITY + 1)
+        })
+    }
+
     fn sync_layers(&mut self, visible: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.pane_state.overlay_visible = visible;
         if !self.dropdown.mounted && (self.dropdown.id.is_some() || self.dropdown.closing.is_some())
@@ -696,6 +737,7 @@ impl Render for NachoApp {
                 .relative()
                 .size_full()
                 .track_focus(&self.focus_handle)
+                .capture_any_mouse_down(cx.listener(Self::on_root_mouse_down))
                 .on_key_down(cx.listener(Self::on_root_key_down))
                 .child(content)
                 .children(overlays)
@@ -729,15 +771,7 @@ impl Render for NachoApp {
             );
         }
         self.sync_layers(has_overlays, window, cx);
-        root = root.children(
-            self.connection_banner(palette, cx)
-                .map(|el| gpui::deferred(el).with_priority(layers::CONNECTION_BANNER_PRIORITY)),
-        );
-        if !self.toasts.is_empty() {
-            let toasts = render_toasts_overlay(&self.toasts, palette, self.pane_state.viewport);
-            root = root.child(gpui::deferred(toasts).with_priority(layers::TOASTS_PRIORITY));
-        }
-        root
+        self.finish_root(root, cx)
     }
 }
 

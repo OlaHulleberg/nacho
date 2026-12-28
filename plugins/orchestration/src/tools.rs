@@ -389,7 +389,7 @@ fn delegate_tool_def() -> ToolDef {
 fn task_status_def() -> ToolDef {
     ToolDef {
         name: "task_status".to_owned(),
-        description: "Check the state and final summary of a delegated subagent by task_id. Summary: 8000 chars; override with max_chars (0 unlimited) or full=true.".to_owned(),
+        description: "Check the state and final summary of a delegated subagent by task_id (also accepts a child_session_id as task_id). Summary: 8000 chars; override with max_chars (0 unlimited) or full=true.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {
@@ -514,7 +514,7 @@ fn wait_thread_def() -> ToolDef {
                 "until_delegated_work_settled": { "type": "boolean" },
                 "full": { "type": "boolean", "default": false },
                 "max_chars": { "type": "integer", "minimum": 0, "default": 8000 },
-                "timeout_ms": { "type": "integer" }
+                "timeout_ms": { "type": "integer", "maximum": crate::limits::WAIT_THREAD_MAX_MS }
             },
             "required": ["thread_id"]
         }),
