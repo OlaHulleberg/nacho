@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 use nacho_contracts::agent::AgentSource;
 use nacho_contracts::exec::RepoHydration;
 use nacho_contracts::llm::ModelConfig;
@@ -136,7 +134,7 @@ pub(crate) fn sanitize_inherited_hydration(
             commit: None,
             bundle_base64: None,
             patch: None,
-            untracked_files: BTreeMap::new(),
+            ..RepoHydration::default()
         });
     }
     let parent = parent?;
@@ -150,7 +148,7 @@ pub(crate) fn sanitize_inherited_hydration(
         commit: parent.commit.clone(),
         bundle_base64: Some(bundle.to_owned()),
         patch: None,
-        untracked_files: BTreeMap::new(),
+        ..RepoHydration::default()
     })
 }
 

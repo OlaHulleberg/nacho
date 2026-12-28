@@ -257,7 +257,10 @@ async fn execute<H: Host>(
         &mut cfg,
         &EnsureRunningReq {
             session_id: &req.exec.session_id,
-            compute_tier: req.exec.compute_tier,
+            compute_tier: req
+                .exec
+                .compute_tier
+                .filter(|_| req.exec.workspace_epoch.is_none()),
             allow_create: req.exec.workspace_epoch.is_none(),
         },
     )
@@ -459,6 +462,12 @@ async fn sleep<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, HostE
             .await?
             .is_some()
     {
+        if session.workspace_v2_ready {
+            return Err(HostError::new(
+                "workspace_conflict",
+                "Workspace handoff required before stopping",
+            ));
+        }
         let _ = client::stop_sandbox(host, &cfg, &session.sandbox_id).await?;
         let _ = session::invalidate(host, &req.session_id, session).await;
     }

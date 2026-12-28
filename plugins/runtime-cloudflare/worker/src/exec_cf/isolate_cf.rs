@@ -287,8 +287,15 @@ struct ShellLoop<'a> {
 impl ShellLoop<'_> {
     async fn run(mut self) -> Result<ShellIsolateOutcome, KernelError> {
         for _ in 0..16 {
-            if let Some(outcome) = self.step().await? {
-                return Ok(outcome);
+            match self.step().await {
+                Err(e) if self.flags.abort_on_missing && workspace_broker::unsupported_text(&e) => {
+                    return Ok(ShellIsolateOutcome::NeedsContainer(
+                        "non-text or large input".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+                Ok(Some(outcome)) => return Ok(outcome),
+                Ok(None) => {}
             }
         }
         Err(plugin_err(

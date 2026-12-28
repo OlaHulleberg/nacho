@@ -4,6 +4,8 @@ use super::{
     run_git, services, store, upload,
 };
 use crate::workspace::{Receipt, Stamp, valid_path};
+use nacho_contracts::projects::{LocalFsDeleteReq, LocalFsMutation};
+use std::collections::BTreeMap;
 
 fn conflict(path: &str) -> HostError {
     HostError::new(
@@ -46,13 +48,15 @@ async fn preflight<H: Host>(
     root: &str,
     receipt: &Receipt,
     payload: &RemoteChangesPayload,
-) -> Result<(), HostError> {
+) -> Result<BTreeMap<String, Option<String>>, HostError> {
+    let mut expected = BTreeMap::new();
     let ts = crate::release::now_ms();
     for path in payload.files.keys().chain(&payload.deleted_files) {
         if payload.files.contains_key(path) && payload.deleted_files.contains(path) {
             return Err(conflict(path));
         }
         let local = current(host, root, path).await?;
+        expected.insert(path.clone(), local.as_ref().map(|s| s.sha256.clone()));
         let incoming = payload.files.get(path).map(|text| Stamp::new(text));
         let base = receipt.files.get(path);
         if local.is_some() && local != incoming && local.as_ref() != base {
@@ -60,15 +64,19 @@ async fn preflight<H: Host>(
             if current(host, root, &backup).await?.is_some() {
                 return Err(conflict(&backup));
             }
-            let req = LocalFsWriteReq {
-                root: root.into(),
-                path: backup,
-                content: read_local_file(host, root, path).await?,
+            let req = LocalFsMutation {
+                expected_absent: true,
+                expected_sha256: None,
+                file: LocalFsWriteReq {
+                    root: root.into(),
+                    path: backup,
+                    content: read_local_file(host, root, path).await?,
+                },
             };
             call_void(host, services::FS_LOCAL, "write", &req).await?;
         }
     }
-    Ok(())
+    Ok(expected)
 }
 
 pub(crate) async fn pull_changes<H: Host>(
@@ -92,14 +100,25 @@ pub(crate) async fn pull_changes<H: Host>(
     if payload.full {
         diff_manifest(&mut payload, &receipt);
     }
-    preflight(host, &project.root_path, &receipt, &payload).await?;
+    payload
+        .files
+        .retain(|path, text| receipt.files.get(path) != Some(&Stamp::new(text)));
+    payload
+        .deleted_files
+        .retain(|path| receipt.files.contains_key(path));
+    let mut expected = preflight(host, &project.root_path, &receipt, &payload).await?;
     let mut applied = Vec::new();
     for (path, content) in payload.files {
         receipt.files.insert(path.clone(), Stamp::new(&content));
-        let req = LocalFsWriteReq {
-            root: project.root_path.clone(),
-            path: path.clone(),
-            content,
+        let expected_sha256 = expected.remove(&path).ok_or_else(|| conflict(&path))?;
+        let req = LocalFsMutation {
+            expected_absent: expected_sha256.is_none(),
+            expected_sha256,
+            file: LocalFsWriteReq {
+                root: project.root_path.clone(),
+                path: path.clone(),
+                content,
+            },
         };
         call_void(host, services::FS_LOCAL, "write", &req).await?;
         applied.push(path);
@@ -107,12 +126,16 @@ pub(crate) async fn pull_changes<H: Host>(
     let deleted = payload.deleted_files;
     for path in &deleted {
         receipt.files.remove(path);
-        run_git(
-            host,
-            &project.root_path,
-            &format!("rm -f -- {}", quote(path)),
-        )
-        .await?;
+        let expected_sha256 = expected.remove(path).ok_or_else(|| conflict(path))?;
+        let req = LocalFsMutation {
+            expected_absent: expected_sha256.is_none(),
+            expected_sha256,
+            file: LocalFsDeleteReq {
+                root: project.root_path.clone(),
+                path: path.clone(),
+            },
+        };
+        call_void(host, services::FS_LOCAL, "delete", &req).await?;
     }
     if let Some(cursor) = payload.cursor {
         let key = upload::key(config, session_id);
@@ -150,7 +173,4 @@ fn diff_manifest(payload: &mut RemoteChangesPayload, receipt: &Receipt) {
             .filter(|p| !payload.files.contains_key(*p) && !payload.skipped.contains(*p))
             .cloned(),
     );
-    payload
-        .files
-        .retain(|path, text| receipt.files.get(path) != Some(&Stamp::new(text)));
 }

@@ -12,6 +12,10 @@ fn failure(message: impl Into<String>) -> KernelError {
     KernelError::plugin("workspace", message.into())
 }
 
+pub(crate) fn unsupported_text(e: &KernelError) -> bool {
+    matches!(e,KernelError::Plugin{code,message} if code=="binary_file" || code=="workspace_limit" || message=="file too large" || message=="Git blob exceeds isolate budget")
+}
+
 pub(crate) fn canonical(path: &str) -> Reply<String> {
     normalize_workspace_path(path)
         .filter(|v| !v.split('/').any(|s| s == ".git"))
@@ -71,6 +75,27 @@ impl<'a> View<'a> {
             base,
             remote,
         })
+    }
+
+    pub(crate) async fn check_create(&self, path: &str) -> Reply<()> {
+        let prefix = format!("{path}/");
+        let entries = self.broker.manifest().map_err(failure)?.entries;
+        if entries.iter().any(|(k, e)| {
+            k == path
+                || k.starts_with(&prefix)
+                || (e.kind != EntryKind::Dir
+                    && path.strip_prefix(k).is_some_and(|s| s.starts_with('/')))
+        }) || self.sizes().await?.keys().any(|k| {
+            k == path
+                || k.starts_with(&prefix)
+                || path.strip_prefix(k).is_some_and(|s| s.starts_with('/'))
+        }) {
+            return Err(KernelError::plugin(
+                "workspace_conflict",
+                "Destination already exists",
+            ));
+        }
+        Ok(())
     }
 
     fn save(&self, path: &str, text: &str) -> Reply<()> {
@@ -170,7 +195,13 @@ impl<'a> View<'a> {
         }
         self.bytes(path)
             .await?
-            .map(String::from_utf8)
+            .map(|v| {
+                if v.contains(&0) {
+                    Err(())
+                } else {
+                    String::from_utf8(v).map_err(|_| ())
+                }
+            })
             .transpose()
             .map_err(|_| KernelError::plugin("binary_file", path))
     }
@@ -228,6 +259,11 @@ impl<'a> View<'a> {
             filtered.deleted_files.clone_from(&out.deleted);
             return owner_file(b.db, target, b.id, &filtered, None).await;
         }
+        if let Some(base) = &self.base
+            && !out.modified.is_empty()
+        {
+            base.tree().await.map_err(failure)?;
+        }
         b.db.atomic(|| {
             for path in &out.modified {
                 b.write_bytes(
@@ -249,8 +285,11 @@ impl<'a> View<'a> {
         let mut out = ExecWorkspaceRes::default();
         let mut bytes = 0;
         for path in paths {
-            let Some(text) = self.read(&path).await? else {
-                continue;
+            let text = match self.read(&path).await {
+                Ok(Some(text)) => text,
+                Ok(None) => continue,
+                Err(e) if op != "read_files" && unsupported_text(&e) => continue,
+                Err(e) => return Err(e),
             };
             bytes += text.len() + path.len();
             if bytes > READ_LIMIT {

@@ -23,36 +23,80 @@ impl WorkspaceEngine {
             return Ok(None);
         };
         let git_ref = self.git(&["symbolic-ref", "-q", "HEAD"]).ok();
-        let pending = self.git(&["rev-list", "-1", "HEAD", "--not", "--remotes=origin"])?;
+        let refs = self
+            .git(&[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                "refs/tags",
+            ])?
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .map(|(r, h)| (r.to_owned(), h.to_owned()))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let pending = self.git(&[
+            "rev-list",
+            "-1",
+            "HEAD",
+            "--branches",
+            "--tags",
+            "--not",
+            "--remotes=origin",
+        ])?;
+        let mut prerequisites = refs
+            .values()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        prerequisites.insert(head.clone());
         let bundle = if pending.is_empty() {
             None
         } else {
-            let tmp = tempfile::tempdir_in(&self.fs.meta)?;
-            let file = tmp.path().join("unpublished.bundle");
-            let name = file.to_str().ok_or_else(|| invalid("bundle path"))?;
-            self.git(&[
-                "bundle",
-                "create",
-                name,
-                "HEAD",
-                "--not",
-                "--remotes=origin",
-            ])?;
-            if file.metadata()?.len() > MAX_BUNDLE {
-                return Err(invalid(
-                    "unpublished commits exceed 8 MiB; push before sleeping",
-                ));
-            }
-            Some(
-                self.cas
-                    .ingest(fs::File::open(file)?, EntryKind::File, 0o600)?,
-            )
+            Some(self.bundle(&mut prerequisites)?)
         };
         Ok(Some(WorkspaceGitState {
             git_ref,
+            refs,
+            prerequisites: prerequisites.into_iter().collect(),
             head,
             bundle,
         }))
+    }
+
+    fn bundle(
+        &self,
+        prerequisites: &mut std::collections::BTreeSet<String>,
+    ) -> io::Result<ManifestEntry> {
+        let tmp = tempfile::tempdir_in(&self.fs.meta)?;
+        let file = tmp.path().join("unpublished.bundle");
+        let name = file.to_str().ok_or_else(|| invalid("bundle path"))?;
+        self.git(&[
+            "bundle",
+            "create",
+            name,
+            "HEAD",
+            "--branches",
+            "--tags",
+            "--not",
+            "--remotes=origin",
+        ])?;
+        if file.metadata()?.len() > MAX_BUNDLE {
+            return Err(invalid(
+                "unpublished commits exceed 8 MiB; push before sleeping",
+            ));
+        }
+        let bytes = fs::read(&file)?;
+        let mut required = Vec::new();
+        for line in bytes.split(|b| *b == b'\n').take_while(|v| !v.is_empty()) {
+            let id = String::from_utf8_lossy(line.split(|b| *b == b' ').next().unwrap_or_default());
+            if let Some(oid) = id.strip_prefix('-') {
+                required.push(oid.to_owned());
+            } else {
+                prerequisites.remove(id.as_ref());
+            }
+        }
+        prerequisites.extend(required);
+        self.cas
+            .ingest(fs::File::open(file)?, EntryKind::File, 0o600)
     }
 
     fn restore_git(&self, git: &WorkspaceGitState) -> io::Result<()> {
@@ -63,21 +107,28 @@ impl WorkspaceEngine {
         if !self.fs.root.join(".git").exists() {
             self.git(&["init"])?;
         }
-        if self.git(&["cat-file", "-e", head]).is_err() {
-            if let Some(bundle) = &git.bundle {
-                if bundle.size > MAX_BUNDLE {
-                    return Err(invalid("bundle too large"));
-                }
-                let file = tempfile::NamedTempFile::new_in(&self.fs.meta)?;
-                self.cas.restore(bundle, file.as_file())?;
-                self.git(&[
-                    "bundle",
-                    "unbundle",
-                    file.path().to_str().ok_or_else(|| invalid("bundle path"))?,
-                ])?;
-            } else {
-                self.git(&["fetch", "--depth", "50", "--no-tags", "origin", head])?;
+        if let Some(bundle) = &git.bundle {
+            if bundle.size > MAX_BUNDLE {
+                return Err(invalid("bundle too large"));
             }
+            let file = tempfile::NamedTempFile::new_in(&self.fs.meta)?;
+            self.cas.restore(bundle, file.as_file())?;
+            self.git(&[
+                "bundle",
+                "unbundle",
+                file.path().to_str().ok_or_else(|| invalid("bundle path"))?,
+            ])?;
+        }
+        self.git(&["cat-file", "-e", head])?;
+        for (reference, oid) in &git.refs {
+            if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/tags/"))
+                || oid.len() != 40
+                || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(invalid("invalid local ref"));
+            }
+            self.git(&["check-ref-format", reference])?;
+            self.git(&["update-ref", reference, oid])?;
         }
         if let Some(reference) = &git.git_ref {
             if !reference.starts_with("refs/heads/") {

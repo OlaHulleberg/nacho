@@ -224,10 +224,14 @@ async fn write_file_tool<H: Host>(
     let args: WriteArgs = decode_args(&request.arguments)?;
     if let Some(project) = project_info(host, &request.session_id).await {
         let previous = read_local_optional(host, &project.root_path, &args.path).await;
-        let local = LocalFsWriteReq {
-            root: project.root_path,
-            path: args.path.clone(),
-            content: args.content.clone(),
+        let local = nacho_contracts::projects::LocalFsMutation {
+            expected_sha256: args.expected_sha256.clone(),
+            expected_absent: args.expected_absent,
+            file: LocalFsWriteReq {
+                root: project.root_path,
+                path: args.path.clone(),
+                content: args.content.clone(),
+            },
         };
         match call_json::<_, _, Value>(host, services::FS_LOCAL, "write", &local).await {
             Ok(_) => {
@@ -316,11 +320,15 @@ async fn edit_file_tool<H: Host>(
         ));
     }
     if let Some(project) = project_info(host, &request.session_id).await {
-        let local = LocalFsEditReq {
-            root: project.root_path,
-            path: args.path.clone(),
-            old_text: args.old_text.clone(),
-            new_text: args.new_text.clone(),
+        let local = nacho_contracts::projects::LocalFsMutation {
+            expected_sha256: args.expected_sha256.clone(),
+            expected_absent: args.expected_absent,
+            file: LocalFsEditReq {
+                root: project.root_path,
+                path: args.path.clone(),
+                old_text: args.old_text.clone(),
+                new_text: args.new_text.clone(),
+            },
         };
         match call_json::<_, _, Value>(host, services::FS_LOCAL, "edit", &local).await {
             Ok(_) => {
@@ -456,7 +464,7 @@ fn command_result(response: &ShellRunRes, description: Option<&str>) -> InvokeTo
         backend_used: Some("local".to_owned()),
         exit_code: Some(response.exit_code),
         images: Vec::new(),
-    pending: None,
+        pending: None,
     }
 }
 
@@ -573,7 +581,7 @@ pub(crate) fn failure(message: impl Into<String>) -> InvokeToolRes {
         backend_used: None,
         exit_code: None,
         images: Vec::new(),
-    pending: None,
+        pending: None,
     }
 }
 

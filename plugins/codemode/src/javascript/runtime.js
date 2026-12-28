@@ -38,6 +38,7 @@ async function execute(user, input, invoke, backend) {
       removed.add(path);
     },
     async list(prefix = "") {
+      prefix = String(prefix).replace(/^\/(?:home\/user\/)?workspace(?:\/|$)/, "").replace(/^(?:\.\/)+|^\.$/, "");
       const paths = new Set([...await load("list", prefix), ...Object.keys(files)]);
       return [...paths].filter(k => !removed.has(k) && k.startsWith(prefix)).sort();
     },

@@ -11,7 +11,7 @@ export async function storeContainerFile(port, bucket, request) {
   const {key, path} = await request.json();
   if (!bucket || !OUTPUT_KEY.test(key)) return failure();
   const response = await port.fetch(new Request("http://sandbox.internal/stream-file", {
-    method: "POST", headers: {"content-type": "application/json"}, body: JSON.stringify({path}),
+    method: "POST", headers: {"content-type": "application/json", "x-nacho-session-id": request.headers.get("x-nacho-session-id") ?? ""}, body: JSON.stringify({path}),
   }));
   if (!response.ok) return failure(response.status);
   const size = Number(response.headers.get("content-length") ?? -1);
@@ -38,7 +38,7 @@ export async function importContainerFile(port, bucket, request) {
     await object?.body?.cancel();
     return failure();
   }
-  const headers = {"content-type": "application/octet-stream", "x-file-size": String(size)};
+  const headers = {"content-type": "application/octet-stream", "x-file-size": String(size), "x-nacho-session-id": request.headers.get("x-nacho-session-id") ?? ""};
   const url = "http://sandbox.internal/import-file?path=" + encodeURIComponent(path);
   if (!size) {
     await object.body.cancel();

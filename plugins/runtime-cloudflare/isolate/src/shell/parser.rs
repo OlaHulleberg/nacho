@@ -426,8 +426,8 @@ pub fn resolve_path(cwd: &str, raw: &str) -> String {
         || trimmed == "~"
     {
         String::new()
-    } else if let Some(rest) = trimmed.strip_prefix('/') {
-        rest.to_owned()
+    } else if trimmed.starts_with('/') {
+        return trimmed.to_owned();
     } else if cwd.is_empty() {
         trimmed.to_owned()
     } else {

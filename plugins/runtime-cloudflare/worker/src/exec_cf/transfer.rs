@@ -206,16 +206,18 @@ impl CfExecRouterPlugin {
             .owner_kind
             == "isolate"
         {
+            let ctx = self.mounted_ctx().ok_or_else(denied)?;
+            let view =
+                crate::workspace_broker::View::open(&self.broker, &self.env, &ctx, target).await?;
+            view.check_create(&path).await?;
             return self.import_overlay(target, &path, object).await;
         }
         let mut body = json!({"session_id":target,"path":path,"object":object});
-        match sandbox_service(self, target).await?.as_deref() {
-            Some("service.sandbox.cloudflare") | None => {
-                container_cf::import_file(&self.env, target, body)
-                    .await
-                    .map_err(|e| plugin_err("import_failed", e))
-            }
-            Some(service) => {
+        match sandbox_service(self, target)? {
+            "service.sandbox.cloudflare" => container_cf::import_file(&self.env, target, body)
+                .await
+                .map_err(|e| plugin_err("import_failed", e)),
+            service => {
                 let ctx = self.mounted_ctx().ok_or_else(denied)?;
                 let (url, token) = self
                     .tickets

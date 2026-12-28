@@ -53,6 +53,27 @@ fn pr_accept_selects_json_or_diff() {
 }
 
 #[test]
+fn encoded_refs_must_be_nonempty_subsegments() {
+    let (host, db) = connected();
+    for path in [
+        "/repos/%2Fadmin",
+        "/repos/x%2F%2fy",
+        "/repos/a%2F..",
+        "/repos/x//y",
+    ] {
+        assert!(block_on(service::api_request(&host, &db, request(path, None))).is_err());
+    }
+    assert!(host.requests.lock().unwrap().is_empty());
+    host.enqueue(200, json!({}));
+    block_on(service::api_request(
+        &host,
+        &db,
+        request("/repos/o/r/branches/release%2F1.0/", None),
+    ))
+    .unwrap();
+}
+
+#[test]
 fn invalid_accept_never_reaches_github() {
     let (host, db) = connected();
     for accept in ["text/plain\r\nx: y", &"a".repeat(1025)] {
@@ -113,6 +134,17 @@ fn check_asset(domain: &str, media: &str, bytes: &[u8], digest: &str) {
 
 #[test]
 fn asset_handoff_preserves_bytes_without_credentials() {
+    for domain in [
+        "pipelines.actions.githubusercontent.com",
+        "productionresultssa123.blob.core.windows.net",
+    ] {
+        check_asset(
+            domain,
+            BINARY,
+            b"{\"version\":\"1.0\"}\n",
+            "5MXipBsqE20O4xL7tW86HDhgjyG3JQNDW4h30DS6j50=",
+        );
+    }
     check_asset(
         "release-assets.githubusercontent.com",
         BINARY,
@@ -147,6 +179,8 @@ fn direct_json_metadata_fails_but_json_errors_pass_through() {
 fn invalid_asset_locations_never_receive_requests() {
     let (host, db) = connected();
     for url in [
+        "https://productionresultssa.blob.core.windows.net/file",
+        "https://productionresultssa1x.blob.core.windows.net/file",
         "https://objects.githubusercontent.com.example/file",
         "http://objects.githubusercontent.com/file",
         "https://user@objects.githubusercontent.com/file",

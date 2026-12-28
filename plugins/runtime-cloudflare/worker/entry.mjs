@@ -29,6 +29,7 @@ export class SandboxContainer extends DurableObject {
     const container = ctx.container;
     ctx.blockConcurrencyWhile(async () => {
       try {
+        this.owner = await ctx.storage.get("workspace-owner");
         const stored = await ctx.storage.get(SESSION_ID_KEY);
         if (typeof stored === "string" && stored.length > 0) {
           this.sessionId = stored;
@@ -65,7 +66,8 @@ export class SandboxContainer extends DurableObject {
 
   async rememberSession(request) {
     const raw = request.headers.get("x-nacho-session-id");
-    const clean = sanitizeKeyPart(raw);
+    const clean = raw?.trim();
+    if (clean && this.sessionId && clean !== this.sessionId) throw new Error("workspace identity mismatch");
     if (!clean || clean === this.sessionId) {
       return;
     }
@@ -195,7 +197,7 @@ export class SandboxContainer extends DurableObject {
     } else {
       if (!this.bootId) {
         await this.waitUntilReady(container);
-        }
+      }
       await this.renewTimeout(container);
     }
     return container;
@@ -209,7 +211,6 @@ export class SandboxContainer extends DurableObject {
         return null;
       }
       const value = await resp.json();
-      this.v2 = Boolean(value?.capabilities?.includes("workspace_v2"));
       if (typeof value?.boot_id === "string" && value.boot_id.length > 0) {
         this.bootId = value.boot_id;
         return value.boot_id;
@@ -226,7 +227,6 @@ export class SandboxContainer extends DurableObject {
         const resp = await port.fetch(new Request("http://sandbox.internal/health", {headers: {"x-nacho-session-id": this.sessionId}}));
         if (resp.ok) {
           const value = await resp.json();
-          this.v2 = Boolean(value?.capabilities?.includes("workspace_v2"));
           if (typeof value?.boot_id === "string" && value.boot_id.length > 0) {
             this.bootId = value.boot_id;
           }
@@ -242,15 +242,28 @@ export class SandboxContainer extends DurableObject {
     if (this.stopping) return this.stopping;
     if (this.starting || this.inFlight) throw new Error("container busy");
     if (!this.sessionId) throw new Error("missing workspace identity");
+    this.stopping = this.retire(container, this.owner, this.bootId)
+      .finally(() => { this.stopping = null; });
+    return this.stopping;
+  }
+
+  async retire(container, owner, boot) {
+    const expectedBoot = boot ?? await this.healthBootId(container);
+    if (!expectedBoot) throw new Error("unknown retiring generation");
     const sessions = this.env.NACHO_SESSION;
-    const session = sessions.get(sessions.idFromName(this.sessionId));
+    const session = sessions.get(owner?.id ? sessions.idFromString(owner.id) : sessions.idFromName(this.sessionId));
+    const headers = {"x-nacho-session-id": this.sessionId};
+    if (owner?.epoch) headers["x-nacho-owner-epoch"] = owner.epoch;
     const result = await session.fetch("https://nacho.internal/internal/workspace/demote", {
-      method:"POST", headers:{"x-nacho-session-id":this.sessionId},
-      body:JSON.stringify({session_id:this.sessionId}),
+      method:"POST", headers, body:JSON.stringify({session_id:this.sessionId}),
     });
-    if (!result.ok || this.inFlight || this.starting) throw new Error("workspace handoff failed");
-    this.stopping = this.snapshotToR2(container).then(() => container.destroy());
-    try { await this.stopping; } finally { this.stopping = null; }
+    if (!result.ok) throw new Error("workspace handoff failed");
+    await this.snapshotToR2(container);
+    if (await this.healthBootId(container) !== expectedBoot || this.owner !== owner || this.inFlight || this.starting || container !== this.ctx.container) {
+      throw new Error("retiring workspace changed");
+    }
+    await container.destroy();
+    this.bootId = null;
   }
 
   async alarm() {
@@ -305,6 +318,12 @@ export class SandboxContainer extends DurableObject {
   async fetch(request) {
     await this.rememberSession(request);
     const url = new URL(request.url);
+    if (this.stopping) {
+      const handoff = /^\/ws\/v2\/(?:commit|changes|fs\/git_export|blob\/[a-f0-9]+)$/.test(url.pathname);
+      if (!handoff || !this.ctx.container?.running) return new Response("workspace stopping", {status:409});
+      return this.ctx.container.getTcpPort(SANDBOX_PORT).fetch(
+        new Request("http://sandbox.internal" + url.pathname + url.search, request));
+    }
     if (url.pathname === "/__sandbox/status") {
       const payload = await this.statusPayload();
       return this.withBootHeader(Response.json(payload));
@@ -331,6 +350,7 @@ export class SandboxContainer extends DurableObject {
     if (attachment && !this.ctx.container?.running) return new Response(null, {status: 409});
     const container = attachment ? this.ctx.container : await this.ensureRunning();
     const port = container.getTcpPort(SANDBOX_PORT);
+    if (this.stopping) return new Response("workspace stopping",{status:409});
     const targetUrl = `http://sandbox.internal${url.pathname}${url.search}`;
     const proxied = new Request(targetUrl, request);
     this.inFlight += 1;
@@ -341,6 +361,12 @@ export class SandboxContainer extends DurableObject {
       const response = attachment
         ? await (importing ? importContainerFile : storeContainerFile)(port, this.r2Bucket(), proxied)
         : await port.fetch(proxied);
+      if (url.pathname === "/ws/v2/attach" && response.ok) {
+        const id = request.headers.get("x-nacho-owner-do");
+        const epoch = request.headers.get("x-nacho-owner-epoch");
+        this.owner = {id, epoch};
+        await this.ctx.storage.put("workspace-owner", this.owner);
+      }
       if (url.pathname === "/exec/stream" && response.body) {
         const { readable, writable } = new TransformStream();
         const done = response.body.pipeTo(writable).finally(() => {

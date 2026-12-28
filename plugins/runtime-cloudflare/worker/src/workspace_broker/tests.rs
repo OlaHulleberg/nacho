@@ -232,18 +232,18 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
         .find(|path| path.starts_with(".nacho/conflicts/laptop/") && path.ends_with("/log"))
         .ok_or("missing preserved change")?;
     assert_eq!(engine.fs.fs_read(backup).map_err(err)?, b"edited");
-    let delta = b.delta(Some((2, 2)))?.ok_or("delta")?;
+    let delta = b.delta(Some((2, 2)), None)?.ok_or("delta")?;
     assert_eq!(delta["cursor"], serde_json::json!([2, 3]));
     assert_eq!(delta["files"], serde_json::json!({"log":"local"}));
     exercise(&b, &mut engine, "delete_file", serde_json::Value::Null)?;
     assert_eq!(
-        b.delta(Some((2, 3)))?.ok_or("delta")?["deleted_files"],
+        b.delta(Some((2, 3)), None)?.ok_or("delta")?["deleted_files"],
         serde_json::json!(["log"])
     );
     assert!(b.lookup("log")?.is_none());
     b.demote(2)?;
     assert_eq!(b.status()?.epoch, 3);
-    let sparse = b.delta(None)?.ok_or("overlay")?;
+    let sparse = b.delta(None, None)?.ok_or("overlay")?;
     assert_eq!(sparse["full"], false);
     assert_eq!(sparse["deleted_files"], serde_json::json!(["log"]));
     assert!(b.apply_commit(&commit(5, None), &Blobs::new()).is_err());
@@ -254,6 +254,11 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
 fn session_gates_allow_sibling_concurrency_and_serialize_same_session() -> Result<()> {
     use futures_util::FutureExt;
     let gates = SessionGates::default();
+    let command = gates
+        .execution("root")
+        .now_or_never()
+        .ok_or("command blocked")?;
+    assert!(gates.idle("root").is_none());
     let g_root = gates.lock("root").now_or_never().ok_or("root unlocked")?;
     let g_child = gates
         .lock("isolated-child")
@@ -268,5 +273,50 @@ fn session_gates_allow_sibling_concurrency_and_serialize_same_session() -> Resul
         .ok_or("root gate did not release")?;
     drop(g_root2);
     drop(g_child);
+    drop(command);
+    assert!(gates.idle("root").is_some());
+    Ok(())
+}
+
+#[test]
+fn interrupted_attach_keeps_overlay_and_recovers_missing_paths() -> Result<()> {
+    let db = setup()?;
+    db.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT);
+        CREATE TABLE vfs_clean_state(session_id TEXT);
+        CREATE TRIGGER vfs_dirty_on_delete AFTER DELETE ON kv BEGIN DELETE FROM vfs_clean_state; END;
+        UPDATE workspace_state SET owner_kind='attaching',owner_instance_id='old';
+        INSERT INTO kv VALUES('workspace_receipts','s','{\"files\":{\"gone\":{},\"log\":{}},\"deleted_files\":[\"removed\"]}');
+        INSERT INTO kv VALUES('vfs:s','extra','\"kept\"');
+        INSERT INTO workspace_commits VALUES('s',1,1,0,'x','a','r',0,'[{\"path\":\"deleted\",\"entry\":null}]')").map_err(err)?;
+    migration::migrate_overlay(&db)?;
+    migration::migrate_overlay(&db)?;
+    let b = Broker { db: &db, id: "s" };
+    let status = b.status()?;
+    assert_eq!(status.owner_kind, "isolate");
+    assert_eq!(status.epoch, 2);
+    assert!(status.owner_instance_id.is_none());
+    assert_eq!(b.manifest()?.entries.len(), 2);
+    let mut paths = b.deleted()?;
+    paths.sort();
+    assert_eq!(paths, ["deleted", "gone", "removed"]);
+    Ok(())
+}
+
+#[test]
+fn sparse_pages_cover_more_than_eight_mib() -> Result<()> {
+    let db = setup()?;
+    let b = Broker { db: &db, id: "s" };
+    let text = "x".repeat(1024 * 1024);
+    for i in 0..9 {
+        b.write(&format!("f{i}"), &text)?;
+    }
+    let first = b.delta(None, None)?.ok_or("page")?;
+    let key = first["next"].as_str().ok_or("next")?;
+    let second = b.delta(None, Some(key))?.ok_or("second")?;
+    assert!(second["next"].is_null());
+    let one = first["files"].as_object().ok_or("files")?;
+    let two = second["files"].as_object().ok_or("files")?;
+    assert!(one.keys().all(|k| !two.contains_key(k)));
+    assert_eq!(one.len() + two.len(), 10);
     Ok(())
 }

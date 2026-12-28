@@ -107,11 +107,11 @@ fn sandbox_capability_pins_only_the_child_workspace() {
     let (row, binding) = db.verify_capability(&capability, 4).unwrap();
     assert_eq!(row.root_session_id, "parent");
     assert_eq!(row.workspace_session_id, "child");
-    let expired=row.deadline_ms as i64+1;
-    let renewed=db.verify_or_renew_capability(&capability,expired).unwrap().0;
-    assert!(renewed.deadline_ms>expired as u64);
-    db.close_invocation(&capability,expired+1).unwrap();
-    assert_eq!(db.verify_or_renew_capability(&capability,expired+2).unwrap_err().status,403);
+    let before_expiry = row.deadline_ms as i64 - 1;
+    let renewed = db.verify_or_renew_capability(&capability, before_expiry).unwrap().0;
+    assert!(renewed.deadline_ms > row.deadline_ms);
+    db.close_invocation(&capability, before_expiry + 1).unwrap();
+    assert_eq!(db.verify_or_renew_capability(&capability, before_expiry + 2).unwrap_err().status, 403);
     let binding = binding.unwrap();
     assert_eq!(binding.session_id, "child");
     assert_eq!(binding.instance_id, "child");
@@ -152,7 +152,7 @@ fn capability_is_single_audience_bound_and_expires() {
     }
     let wrong = format!("ngit1_{}", "a".repeat(64));
     assert_eq!(db.verify_capability(&wrong, 20).unwrap_err().status, 403);
-    assert_eq!(db.verify_capability(&capability, 2000).unwrap_err().status, 403);
+    assert_eq!(db.verify_or_renew_capability(&capability, 2000).unwrap_err().status, 403);
 }
 
 #[test]

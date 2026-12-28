@@ -74,25 +74,41 @@ if [ -n "$origin" ]; then
 elif [ -n "$bundle" ]; then
   git -C "$stage" remote remove origin >/dev/null 2>&1 || true
 fi
+if [ "$existing" = 1 ] && [ -n "$bundle" ]; then
+  heads=$(git -C "$stage" bundle unbundle "$bundle")
+  if [ -z "$commit" ]; then
+    ref=HEAD
+    if [ -n "$branch" ] && [ "$branch" != HEAD ]; then ref="refs/heads/$branch"; fi
+    commit=$(printf '%s\n' "$heads" | awk -v ref="$ref" '$2==ref { print $1; exit }')
+    [ -n "$commit" ] || exit 1
+  fi
+fi
+for oid in ${NACHO_HYDRATE_PREREQUISITES:-}; do
+  git -C "$stage" cat-file -e "$oid" 2>/dev/null || git -C "$stage" fetch --no-tags origin "$oid"
+done
 if [ -n "$commit" ]; then
   if ! git -C "$stage" cat-file -e "${commit}^{commit}" 2>/dev/null; then
     git -C "$stage" fetch --depth 50 --no-tags origin "$commit" || git -C "$stage" fetch --no-tags origin "$commit"
   fi
   if [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
-    git -C "$stage" checkout --force -B "$branch" "$commit"
+    git -C "$stage" checkout -B "$branch" "$commit"
   else
-    git -C "$stage" checkout --force --detach "$commit"
+    git -C "$stage" checkout --detach "$commit"
   fi
 elif [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
   if [ "$existing" = 1 ] && [ -n "$origin" ]; then
     git -C "$stage" fetch --depth 50 --no-tags origin "refs/heads/$branch"
-    git -C "$stage" checkout --force -B "$branch" FETCH_HEAD
+    git -C "$stage" checkout -B "$branch" FETCH_HEAD
   else
-    git -C "$stage" checkout --force "$branch"
+    git -C "$stage" checkout "$branch"
   fi
 fi
 if [ -n "$patch" ]; then
-  git -C "$stage" apply --whitespace=nowarn "$patch"
+  if git -C "$stage" apply --check "$patch"; then
+    git -C "$stage" apply --whitespace=nowarn "$patch"
+  else
+    git -C "$stage" apply --reverse --check "$patch"
+  fi
 fi
 set_default() {
   if ! git -C "$stage" config --get "$1" >/dev/null 2>&1; then
@@ -221,6 +237,16 @@ pub(crate) async fn ensure_hydrated(
     let mut env = base_env.clone();
     env.insert("NACHO_HYDRATE_WS".to_owned(), WORKSPACE_ROOT.to_owned());
     if let Some(h) = hydration {
+        if h.prerequisites
+            .iter()
+            .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(HostError::new("invalid_hydration", "Invalid prerequisite"));
+        }
+        env.insert(
+            "NACHO_HYDRATE_PREREQUISITES".into(),
+            h.prerequisites.join(" "),
+        );
         if let Some(remote) = h
             .remote_url
             .as_deref()

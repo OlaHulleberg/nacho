@@ -21,12 +21,18 @@ pub(crate) struct ReadArgs {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct WriteArgs {
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_absent: bool,
     pub path: String,
     pub content: String,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct EditArgs {
+    pub expected_sha256: Option<String>,
+    #[serde(default)]
+    pub expected_absent: bool,
     pub path: String,
     pub old_text: String,
     pub new_text: String,
@@ -107,6 +113,8 @@ fn write_definition() -> ToolDef {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
+                "expected_sha256": {"type":"string","description":"Local file SHA-256 precondition"},
+                "expected_absent": {"type":"boolean","description":"Require absent local file"},
                 "content": { "type": "string" }
             },
             "required": ["path", "content"]
@@ -123,6 +131,8 @@ fn edit_definition() -> ToolDef {
             "type": "object",
             "properties": {
                 "path": { "type": "string" },
+                "expected_sha256": {"type":"string","description":"Local file SHA-256 precondition"},
+                "expected_absent": {"type":"boolean","description":"Require absent local file"},
                 "old_text": { "type": "string" },
                 "new_text": { "type": "string" }
             },

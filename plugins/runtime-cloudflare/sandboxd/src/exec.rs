@@ -96,7 +96,7 @@ async fn validate_request(state: &AppState, req: &ExecReq) -> Result<(), (Status
 
 fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
     let work_dir = resolve_work_dir(&state.workspace_dir, &req.cwd);
-    crate::disk::ensure_headroom(&state);
+    crate::disk::ensure_headroom(state);
     let path_env = build_path_env(&state.cargo_home, &req.env);
     let mut cmd = Command::new("/bin/bash");
     cmd.process_group(0)

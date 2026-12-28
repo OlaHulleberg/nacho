@@ -79,3 +79,10 @@ fn lazy_shell_tracks_edits_to_unloaded_files() {
     let requested = runner.requests.lock().unwrap().clone();
     assert_eq!(requested, vec![vec!["README.md".to_owned()]]);
 }
+
+#[test]
+fn host_redirect_requires_real_filesystem() {
+    assert!(super::command_needs_container("echo saved > /persist/result").is_some());
+    assert!(super::command_needs_container("cat /custom/mount/file").is_some());
+    assert!(super::command_needs_container("echo saved > /workspace/result").is_none());
+}

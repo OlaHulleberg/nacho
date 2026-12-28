@@ -146,7 +146,7 @@ impl CfExecRouterPlugin {
         env: Env,
         hub: StreamHub,
         tickets: crate::output_ticket::Tickets,
-        storage: worker::Storage,
+        state: &worker::State,
         peers: std::sync::Arc<crate::peer_threads::CfPeerThreads>,
     ) -> Self {
         Self {
@@ -154,8 +154,9 @@ impl CfExecRouterPlugin {
             tickets,
             env,
             hub,
-            sql: storage.sql(),
-            broker: crate::workspace_broker::Store::new(storage),
+            sql: state.storage().sql(),
+            broker: crate::workspace_broker::Store::new(state.storage())
+                .with_owner(state.id().to_string()),
             gates: SessionGates::default(),
             ctx: Mutex::new(None),
         }
@@ -307,13 +308,11 @@ impl CfExecRouterPlugin {
         };
         match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req, self).await {
             Ok(res) => Ok(Some(res.result)),
-            Err(KernelError::ServiceNotFound(_)) => Ok(None),
-            Err(KernelError::Plugin { code, message })
-                if code != "no_sandboxes" && code != "service_not_found" =>
-            {
-                Err(message)
+            Err(KernelError::ServiceNotFound(service)) if service == services::SANDBOXES => {
+                Ok(None)
             }
-            Err(_) => Ok(None),
+            Err(KernelError::Plugin { code, .. }) if code == "no_sandboxes" => Ok(None),
+            Err(e) => Err(e.to_string()),
         }
     }
 
@@ -534,17 +533,14 @@ async fn read_container_file(
     Payload::json(&json!({"size_bytes":bytes.len(),"bytes_base64":STANDARD.encode(bytes)}))
 }
 
-async fn sandbox_service(
-    plugin: &CfExecRouterPlugin,
-    id: &str,
-) -> Result<Option<String>, KernelError> {
+fn sandbox_service(plugin: &CfExecRouterPlugin, id: &str) -> Result<&'static str, KernelError> {
     match crate::workspace_broker::status(&plugin.broker, id)
         .map_err(|e| plugin_err("workspace", e))?
         .owner_kind
         .as_str()
     {
-        "boat" => Ok(Some("service.sandbox.boat".into())),
-        "container" => Ok(Some("service.sandbox.cloudflare".into())),
+        "boat" => Ok("service.sandbox.boat"),
+        "container" => Ok("service.sandbox.cloudflare"),
         _ => Err(plugin_err("workspace", "No sandbox owner")),
     }
 }

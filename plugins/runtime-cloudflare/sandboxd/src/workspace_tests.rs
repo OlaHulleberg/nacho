@@ -170,12 +170,9 @@ async fn overlay_reattaches_after_destroy() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-#[tokio::test]
-async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
--> Result<(), Box<dyn std::error::Error>> {
-    let (dir, app) = new_test_app();
-    let bare = dir.path().join("bare.git");
-    let seed = dir.path().join("seed");
+fn seed_remote(dir: &std::path::Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    let bare = dir.join("bare.git");
+    let seed = dir.join("seed");
     std::fs::create_dir_all(&bare)?;
     std::fs::create_dir_all(&seed)?;
     git(&bare, &["init", "--bare", "--initial-branch=main"])?;
@@ -189,6 +186,14 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
         &["remote", "add", "origin", bare.to_str().ok_or("path")?],
     )?;
     git(&seed, &["push", "origin", "main"])?;
+    Ok(bare)
+}
+
+#[tokio::test]
+async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, app) = new_test_app();
+    let bare = seed_remote(dir.path())?;
     let res = post(
         &app,
         "hydrate-repo",
@@ -213,8 +218,9 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
     let root = dir.path().join("workspace");
     git(&root, &["checkout", "-b", "unpublished"])?;
     git(&root, &["commit", "-am", "local"])?;
+    git(&root, &["checkout", "main"])?;
     let state = post(&app, "fs/git_export", json!({"epoch":2})).await;
-    assert_eq!(state["git_ref"], "refs/heads/unpublished");
+    assert_eq!(state["git_ref"], "refs/heads/main");
     assert!(
         state["bundle"]["size"]
             .as_u64()
@@ -232,7 +238,10 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
         std::fs::read_to_string(root.join("README.md"))?,
         "changed\n"
     );
-    git(&root, &["diff", "--quiet", "HEAD", "--", "README.md"])?;
+    git(
+        &root,
+        &["diff", "--quiet", "unpublished", "--", "README.md"],
+    )?;
     git(&root, &["show-ref", "--verify", "refs/heads/unpublished"])?;
     Ok(())
 }
@@ -251,5 +260,41 @@ fn git(cwd: &std::path::Path, args: &[&str]) -> Result<(), Box<dyn std::error::E
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn existing_repo_imports_bundle_and_applies_patch_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine;
+    let (dir, app) = new_test_app();
+    let bare = seed_remote(dir.path())?;
+    let seed = dir.path().join("seed");
+    post(
+        &app,
+        "hydrate-repo",
+        json!({"remote_url":bare.to_str(),"branch":"main"}),
+    )
+    .await;
+    std::fs::write(seed.join("README.md"), "local\n")?;
+    git(&seed, &["commit", "-am", "unpushed"])?;
+    let bundle = dir.path().join("repo.bundle");
+    git(
+        &seed,
+        &["bundle", "create", bundle.to_str().ok_or("path")?, "HEAD"],
+    )?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(std::fs::read(bundle)?);
+    let patch = "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-local\n+patched\n";
+    let req = json!({"bundle_base64":b64,"patch":patch});
+    let readme = dir.path().join("workspace/README.md");
+    for _ in 0..2 {
+        let res = post(&app, "hydrate-repo", req.clone()).await;
+        assert_eq!(res["hydrated"], false);
+        assert_eq!(std::fs::read_to_string(&readme)?, "patched\n");
+    }
+    std::fs::write(&readme, "unrelated\n")?;
+    let (status, _) = call_json(&app, Method::POST, "/ws/v2/hydrate-repo", Some(req)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(std::fs::read_to_string(readme)?, "unrelated\n");
     Ok(())
 }

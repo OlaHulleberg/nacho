@@ -234,13 +234,7 @@ fn is_host_abs_path(arg: &str) -> bool {
     {
         return false;
     }
-    arg == "/"
-        || [
-            "/tmp", "/etc", "/usr", "/proc", "/sys", "/var", "/opt", "/home", "/root", "/bin",
-            "/sbin", "/lib", "/dev", "/cache",
-        ]
-        .iter()
-        .any(|prefix| arg == *prefix || arg.starts_with(&format!("{prefix}/")))
+    true
 }
 
 pub fn is_builtin(cmd: &str) -> bool {

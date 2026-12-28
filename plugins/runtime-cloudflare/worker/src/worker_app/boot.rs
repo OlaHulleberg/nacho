@@ -193,7 +193,7 @@ impl NachoSessionDo {
                     self.env.clone(),
                     self.hub.clone(),
                     crate::output_ticket::Tickets::new(&self.state, self.origin.clone()),
-                    self.state.storage(),
+                    &self.state,
                     peers,
                 )
                 .with_gates(self.session_gates.clone()),
@@ -251,7 +251,7 @@ impl NachoSessionDo {
             Arc::new(storage),
             Arc::new(CfHttpPlugin::new(self.alarms.clone())),
             Arc::new(sandbox_cf::CfContainerBackendPlugin::new(
-                self.state.storage(),
+                &self.state,
                 self.env.clone(),
                 self.hub.clone(),
                 self.session_gates.clone(),
@@ -304,6 +304,7 @@ impl NachoSessionDo {
                 self.state.clone(),
                 self.env.clone(),
                 self.state.id().to_string(),
+                self.session_gates.clone(),
             ),
         ));
         plugins.push(Arc::new(GithubNativePlugin::cloud()));

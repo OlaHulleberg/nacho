@@ -376,9 +376,7 @@ pub(crate) async fn sync_project_workspace<H: Host>(
             session,
             project: &project,
         };
-        if uploader.sync(local).await.is_err() {
-            return Ok(());
-        }
+        uploader.sync(local).await?;
     }
     store::put(host, NAMESPACE, &initialized, &true).await
 }
@@ -423,7 +421,8 @@ async fn publish_remote_only<H: Host>(
         return Ok(());
     }
     if local != remote {
-        return Err(failure(
+        return Err(HostError::new(
+            "workspace_conflict",
             "Workspace revision changed on another device. Reconcile changes before uploading.",
         ));
     }
@@ -595,7 +594,8 @@ async fn publish<H: Host>(
     let receipt: Receipt = serde_json::from_value(response["committed"].clone())
         .map_err(|e| failure(e.to_string()))?;
     if receipt != commit.manifest {
-        return Err(failure(
+        return Err(HostError::new(
+            "workspace_conflict",
             "Worker did not commit the requested workspace revision",
         ));
     }

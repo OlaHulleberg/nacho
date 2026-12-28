@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use nacho_contracts::projects::{
     GitChangedFile, GitDiffReq, GitDiffRes, GitIsAncestorReq, GitPushExactReq, GitPushExactRes,
     GitRefShaReq, GitStatusReq, GitStatusRes, GitWorktreeAddReq, GitWorktreeAddRes,
-    GitWorktreeRemoveReq, LocalFileEntry, LocalFsEditReq, LocalFsListReq, LocalFsListRes,
-    LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq, SearchHit,
-    ShellCancelReq, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
+    GitWorktreeRemoveReq, LocalFileEntry, LocalFsDeleteReq, LocalFsEditReq, LocalFsListReq,
+    LocalFsListRes, LocalFsMutation, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq,
+    LocalFsSearchRes, LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes,
+    ShellRunWithLimitsReq,
 };
 use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
@@ -282,26 +283,43 @@ impl LocalWorkspacePlugin {
             "read" => fs_read(input.parse_json()?),
             "read_bytes" => binary::read(input.parse_json()?),
             "write" => {
-                let req: LocalFsWriteReq = input.parse_json()?;
+                let LocalFsMutation {
+                    file: req,
+                    expected_sha256,
+                    expected_absent,
+                }: LocalFsMutation<LocalFsWriteReq> = input.parse_json()?;
                 let root = req.root.clone();
-                let expected = input.parse_json::<serde_json::Value>()?;
                 let target = resolve_scoped(&req.root, &req.path)?;
                 let _guard = lock_target(&target).await;
-                check_hash(&target, expected.get("expected_sha256"))?;
+                check_hash(&target, expected_sha256.as_deref(), expected_absent)?;
                 let res = fs_write(req)?;
                 self.invalidate_git_cache(&root);
                 Ok(res)
             }
             "edit" => {
-                let req: LocalFsEditReq = input.parse_json()?;
+                let LocalFsMutation {
+                    file: req,
+                    expected_sha256,
+                    expected_absent,
+                }: LocalFsMutation<LocalFsEditReq> = input.parse_json()?;
                 let root = req.root.clone();
-                let expected = input.parse_json::<serde_json::Value>()?;
                 let target = resolve_scoped(&req.root, &req.path)?;
                 let _guard = lock_target(&target).await;
-                check_hash(&target, expected.get("expected_sha256"))?;
+                check_hash(&target, expected_sha256.as_deref(), expected_absent)?;
                 let res = fs_edit(req)?;
                 self.invalidate_git_cache(&root);
                 Ok(res)
+            }
+            "delete" => {
+                let req: LocalFsMutation<LocalFsDeleteReq> = input.parse_json()?;
+                let target = resolve_scoped(&req.file.root, &req.file.path)?;
+                let _guard = lock_target(&target).await;
+                check_hash(&target, req.expected_sha256.as_deref(), req.expected_absent)?;
+                if !req.expected_absent {
+                    fs::remove_file(target).map_err(io_err)?;
+                    self.invalidate_git_cache(&req.file.root);
+                }
+                Payload::json(&serde_json::json!({"ok":true}))
             }
             "list" => fs_list(input.parse_json()?),
             "search" => fs_search(input.parse_json()?),
@@ -511,23 +529,23 @@ async fn lock_target(target: &Path) -> tokio::sync::OwnedMutexGuard<()> {
     lock.lock_owned().await
 }
 
-fn check_hash(path: &Path, expected: Option<&serde_json::Value>) -> Result<(), KernelError> {
+fn check_hash(path: &Path, expected: Option<&str>, absent: bool) -> Result<(), KernelError> {
     use sha2::{Digest, Sha256};
-    if let Some(expected) = expected.filter(|v| !v.is_null()) {
-        let bytes = fs::read(path)
-            .map_err(|_| KernelError::plugin("workspace_conflict", "Expected file unavailable"))?;
-        if expected
-            != &serde_json::Value::String(
-                Sha256::digest(bytes)
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect(),
-            )
-        {
-            return Err(KernelError::plugin(
-                "workspace_conflict",
-                "File changed since read",
-            ));
+    let conflict = || KernelError::plugin("workspace_conflict", "File changed since read");
+    if absent
+        && (expected.is_some()
+            || !matches!(path.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound))
+    {
+        return Err(conflict());
+    }
+    if let Some(expected) = expected {
+        let bytes = fs::read(path).map_err(|_| conflict())?;
+        let actual = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        if actual != expected {
+            return Err(conflict());
         }
     }
     Ok(())

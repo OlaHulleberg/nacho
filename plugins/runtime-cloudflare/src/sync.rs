@@ -29,6 +29,8 @@ const GIT_TIMEOUT_MS: u64 = 25_000;
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct RemoteChangesPayload {
     #[serde(default)]
+    next: Option<String>,
+    #[serde(default)]
     cursor: Option<(u64, u64)>,
     #[serde(default)]
     full: bool,
@@ -83,7 +85,8 @@ async fn run_git_with_limit<H: Host>(
 }
 
 fn is_ephemeral_mount_path(root: &str) -> bool {
-    root.split(['/', '\\']).any(|part| part.starts_with(".mount_"))
+    root.split(['/', '\\'])
+        .any(|part| part.starts_with(".mount_"))
 }
 
 pub(crate) async fn active_project<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
@@ -198,8 +201,29 @@ pub(crate) async fn fetch_remote_changes<H: Host>(
     if let Some((epoch, seq)) = cursor {
         url.push_str(&format!("&epoch={epoch}&seq={seq}"));
     }
-    get_json_with_timeout::<_, RemoteChangesPayload>(host, config, &url, Some(CHANGES_TIMEOUT_MS))
-        .await
+    let mut out = get_json_with_timeout::<_, RemoteChangesPayload>(
+        host,
+        config,
+        &url,
+        Some(CHANGES_TIMEOUT_MS),
+    )
+    .await?;
+    while let Some(after) = out.next.take() {
+        let page_url = format!("{url}&after={}", encode_query_value(&after));
+        let page: RemoteChangesPayload =
+            get_json_with_timeout(host, config, &page_url, Some(CHANGES_TIMEOUT_MS)).await?;
+        if page.cursor != out.cursor || page.next.as_ref().is_some_and(|k| k <= &after) {
+            return Err(HostError::new(
+                "workspace_conflict",
+                "Workspace changed during pull",
+            ));
+        }
+        out.files.extend(page.files);
+        out.deleted_files.extend(page.deleted_files);
+        out.skipped.extend(page.skipped);
+        out.next = page.next;
+    }
+    Ok(out)
 }
 
 pub(crate) async fn remote_git_status<H: Host>(

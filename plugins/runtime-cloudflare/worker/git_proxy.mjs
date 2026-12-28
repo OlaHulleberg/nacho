@@ -713,26 +713,24 @@ async function uploadBody(stream, signal) {
   const reader = stream.getReader();
   const parts = [];
   let length = 0;
-  for (;;) {
-    signal?.throwIfAborted();
-    const { value, done } = await reader.read();
-    if (done) {
-      reader.releaseLock();
-      return () => new Blob(parts).stream();
+  const abort = () => { void reader.cancel(signal.reason).catch(() => {}); };
+  signal?.addEventListener("abort", abort, {once:true});
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      const { value, done } = await reader.read();
+      signal?.throwIfAborted();
+      if (done) return () => new Blob(parts).stream();
+      length += value.byteLength;
+      if (length > 1024 * 1024) {
+        await reader.cancel();
+        throw new Error("Git upload exceeds declared size");
+      }
+      parts.push(value);
     }
-    parts.push(value);
-    length += value.byteLength;
-    if (length > 1024 * 1024) {
-      return new ReadableStream({
-        async pull(controller) {
-          if (parts.length) return controller.enqueue(parts.shift());
-          const next = await reader.read();
-          if (next.done) controller.close();
-          else controller.enqueue(next.value);
-        },
-        cancel(reason) { return reader.cancel(reason); },
-      });
-    }
+  } finally {
+    signal?.removeEventListener("abort",abort);
+    reader.releaseLock();
   }
 }
 
@@ -785,6 +783,7 @@ async function forwardUpstream(request, endpoint, service, owner, repo, authoriz
     }
     return init;
   }, replayable, signal);
+  if (!upstream.ok) await upstream.body?.cancel().catch(() => {});
   return safeUpstreamResponse(upstream, endpoint);
 }
 

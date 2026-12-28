@@ -369,6 +369,7 @@ pub fn changes(
             deleted.insert(path.clone());
         }
     }
+    payload["next"] = overlay["next"].clone();
     payload["files"] = json!(files);
     payload["deleted_files"] = json!(deleted);
     payload["conflicts"] = json!(conflicts);

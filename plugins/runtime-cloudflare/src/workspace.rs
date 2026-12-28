@@ -8,7 +8,7 @@ pub type Files = BTreeMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
-    sha256: String,
+    pub(crate) sha256: String,
     size: usize,
 }
 

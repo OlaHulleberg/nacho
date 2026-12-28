@@ -146,12 +146,24 @@ mod wasm {
         body: Value,
     ) -> Result<T, String> {
         let stub = container_stub(env, id)?;
-        let req = build_request(
+        let mut req = build_request(
             id,
             Method::Post,
             &format!("/ws/v2/{method}"),
             Some(body.to_string()),
         )?;
+        if method == "attach" {
+            let headers = req.headers_mut().map_err(|e| e.to_string())?;
+            headers
+                .set(
+                    "x-nacho-owner-do",
+                    body["owner_do"].as_str().ok_or("missing owner")?,
+                )
+                .map_err(|e| e.to_string())?;
+            headers
+                .set("x-nacho-owner-epoch", &body["epoch"].to_string())
+                .map_err(|e| e.to_string())?;
+        }
         let mut response = stub_fetch(&stub, req).await?;
         let text = response_text(&mut response).await?;
         if response.status_code() >= 400 {
@@ -612,6 +624,7 @@ mod wasm {
         event_session_id: &str,
     ) -> Result<ExecResult, String> {
         let git = ctx.git.as_ref();
+        let _command = ctx.gates.execution(&req.session_id).await;
         let probe = select_probe(env, req, git).await?;
         let attach_ctx = crate::workspace_broker::ContainerAttachCtx {
             ctx: git.map(|g| g.ctx),
@@ -627,6 +640,7 @@ mod wasm {
             &attach_ctx,
         )
         .await?;
+        drop(_gate);
         let handoff = begin_access(git, &req.session_id, probe.boot_id.as_deref()).await?;
         let access = handoff.as_ref().map(|(_, res)| res);
         let target = StreamTarget {
@@ -639,21 +653,15 @@ mod wasm {
         let finish = finish_access(git, handoff).await;
         match (work, finish) {
             (Ok(mut result), Ok(finished)) => {
-                if let Err(e) = crate::workspace_broker::commit_container(
+                let _gate = ctx.gates.lock(&req.session_id).await;
+                crate::workspace_broker::commit_container(
                     ctx.broker,
                     env,
                     &req.session_id,
                     epoch,
                     &mut result,
                 )
-                .await
-                {
-                    if !result.workspace_committed || crate::workspace_broker::is_fencing_error(&e)
-                    {
-                        return Err(e);
-                    }
-                    worker::console_warn!("workspace catch-up pending: {}", e);
-                }
+                .await?;
                 result.pending = finished.pending;
                 Ok(result)
             }

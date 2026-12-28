@@ -106,7 +106,6 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
         "head_seq": info.head_seq,
         "dirty_count": info.dirty_count,
         "capabilities": session.workspaced_capabilities,
-        "legacy_hydrated": session.hydrated && !session.workspace_v2_ready,
     }))
 }
 
@@ -207,6 +206,29 @@ async fn owner_status(host: &impl Host, id: &str, restore: bool) -> Result<Value
     Ok(info)
 }
 
+async fn retire(host: &impl Host, input: Value) -> Result<Value, HostError> {
+    let id = input["session_id"].as_str().unwrap_or_default();
+    let state = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, id)
+        .await?
+        .ok_or_else(|| HostError::new("boat_missing", "Owner not found"))?;
+    session::update(host, id, &state, |current| {
+        if input["instance_id"] != current.sandbox_id
+            || input["epoch"] != current.owner_epoch
+            || input["head_seq"] != current.owner_seq
+            || input["boot_id"] != current.owner_boot
+        {
+            return Err(HostError::new(
+                "stale_epoch",
+                "Workspace generation changed",
+            ));
+        }
+        current.workspace_v2_ready = false;
+        Ok(())
+    })
+    .await?;
+    Ok(Value::Null)
+}
+
 pub(super) async fn dispatch(
     host: &impl Host,
     method: &str,
@@ -218,13 +240,23 @@ pub(super) async fn dispatch(
             .await
             .unwrap_or_else(|_| json!({"session_id":id,"available":false})));
     }
+    if method == "workspace_retire" {
+        return retire(host, input).await;
+    }
     if method == "workspace_binding" {
+        let tier = input
+            .get("compute_tier")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .map(decode)
+            .transpose()?;
         let id = input["session_id"].as_str().unwrap_or_default();
         let state = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, id).await?;
         return Ok(state
             .filter(|s| s.workspace_v2_ready)
             .map_or(Value::Null, |s| {
                 json!({
+                    "resize":tier.is_some_and(|t|sizing::needs_resize(&s,t)),
                     "instance_id": s.sandbox_id,
                     "epoch": s.owner_epoch,
                     "boot_id": s.owner_boot,

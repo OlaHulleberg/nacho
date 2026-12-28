@@ -125,6 +125,10 @@ pub struct WorkspaceAttachReq {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceGitState {
+    #[serde(default)]
+    pub refs: BTreeMap<String, String>,
+    #[serde(default)]
+    pub prerequisites: Vec<String>,
     pub git_ref: Option<String>,
     pub head: String,
     pub bundle: Option<ManifestEntry>,

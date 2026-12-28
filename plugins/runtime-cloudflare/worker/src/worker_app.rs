@@ -181,6 +181,7 @@ pub(crate) fn json_response<T: Serialize>(value: &T, status: u16) -> Result<Resp
 fn error_status(error: &KernelError) -> u16 {
     match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
+        KernelError::Plugin { code, .. } if code == "workspace_conflict" => 409,
         KernelError::Plugin { code, .. } if code == "file_expired" => 410,
         KernelError::Plugin { code, .. } if code == "file_unavailable" => 404,
         _ => 500,
@@ -192,6 +193,7 @@ fn error_response(error: &KernelError, pool_env: Option<&Env>) -> worker::Result
     let status = error_status(error);
     let body = match pool_env {
         Some(env) => pool::error::response(error, |s| pool::error::sanitize(env, s)),
+        None if status == 409 => json!({"code":"workspace_conflict","error":error.to_string()}),
         None => json!({"error":error.to_string()}),
     };
     Response::from_json(&body).map(|response| response.with_status(status))
@@ -648,7 +650,12 @@ impl NachoSessionDo {
         let body: crate::workspace::Commit = read_json(req).await?;
         let repo_id = match bind_repo_id(&self.env, &body).await {
             Ok(id) => id,
-            Err(err) => return json_response(&json!({"error": err.to_string()}), 409),
+            Err(err) => {
+                return json_response(
+                    &json!({"code":"workspace_conflict","error": err.to_string()}),
+                    409,
+                );
+            }
         };
         self.kernel().await?;
         let exec = self
@@ -671,7 +678,10 @@ impl NachoSessionDo {
         .await
         {
             Ok(ack) => json_response(&ack, 200),
-            Err(err) => json_response(&json!({"error": err.to_string()}), 409),
+            Err(err) => json_response(
+                &json!({"code":"workspace_conflict","error": err.to_string()}),
+                409,
+            ),
         }
     }
 
@@ -769,7 +779,12 @@ impl NachoSessionDo {
         json_response(&status, 200)
     }
 
-    async fn demote(&self, id: &str, expected: Option<&str>) -> Result<(), KernelError> {
+    async fn demote(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        generation: Option<u64>,
+    ) -> Result<(), KernelError> {
         self.kernel().await?;
         let exec = self
             .exec
@@ -778,18 +793,28 @@ impl NachoSessionDo {
         let ctx = exec
             .mounted_ctx()
             .ok_or_else(|| KernelError::plugin("workspace", "Missing context"))?;
+        let _command = exec
+            .gates()
+            .idle(id)
+            .ok_or_else(|| KernelError::plugin("workspace_busy", "Command still running"))?;
         let _gate = exec.lock_session(id).await;
         let failure = |e| KernelError::plugin("workspace_owner", e);
         let state = crate::workspace_broker::status(&exec.broker, id).map_err(failure)?;
-        if state.owner_kind == "isolate"
-            || expected.is_some_and(|vm| Some(vm) != state.owner_instance_id.as_deref())
-        {
+        if state.owner_kind == "isolate" {
             return Ok(());
+        }
+        if expected.is_some_and(|vm| Some(vm) != state.owner_instance_id.as_deref())
+            || generation.is_some_and(|epoch| epoch != state.epoch)
+        {
+            return Err(KernelError::plugin(
+                "workspace_conflict",
+                "Retiring owner changed",
+            ));
         }
         crate::workspace_broker::demote(&exec.broker, &self.env, &ctx, id)
             .await
             .map_err(failure)?;
-        if state.owner_kind == "boat" {
+        if state.owner_kind == "boat" && expected.is_none() {
             ctx.call_service(
                 "service.sandbox.boat",
                 "sleep",
@@ -805,11 +830,33 @@ impl NachoSessionDo {
             return Ok(());
         }
         let db = crate::workspace_broker::Store::new(self.state.storage());
-        for vm in self.alarms.idle_workspaces().await? {
+        for (vm, generation) in self.alarms.idle_workspaces().await? {
             if let Some(id) = crate::workspace_broker::workspace_for_vm(&db, &vm)
                 .map_err(|e| KernelError::plugin("workspace_owner", e))?
             {
-                self.demote(&id, Some(&vm)).await?;
+                let Some(_command) = self.session_gates.idle(&id) else {
+                    continue;
+                };
+                let _gate = self.session_gates.lock(&id).await;
+                if crate::workspace_broker::workspace_for_vm(&db, &vm)
+                    .map_err(|e| KernelError::plugin("workspace_owner", e))?
+                    .as_deref()
+                    != Some(&id)
+                {
+                    continue;
+                }
+                self.kernel().await?;
+                let ctx = self
+                    .exec
+                    .get()
+                    .and_then(|exec| exec.mounted_ctx())
+                    .ok_or_else(|| KernelError::plugin("workspace", "Missing context"))?;
+                crate::workspace_broker::demote(&db, &self.env, &ctx, &id)
+                    .await
+                    .map_err(|e| KernelError::plugin("workspace_owner", e))?;
+                self.alarms.stop_idle_generation(&vm, generation).await?;
+            } else {
+                self.alarms.stop_idle_generation(&vm, generation).await?;
             }
         }
         Ok(())
@@ -824,7 +871,7 @@ impl NachoSessionDo {
         let state = crate::workspace_broker::status(&db, session_id)
             .map_err(|e| KernelError::plugin("workspace_owner", e))?;
         if state.owner_kind != "container" {
-            self.demote(session_id, None).await?;
+            self.demote(session_id, None, None).await?;
             return self.compute_status(kernel, session_id).await;
         }
         match container_cf::sleep(&self.env, session_id).await {
@@ -844,8 +891,13 @@ impl NachoSessionDo {
         let cursor = query_str(url, "epoch")
             .and_then(|v| v.parse().ok())
             .zip(query_str(url, "seq").and_then(|v| v.parse().ok()));
-        crate::workspace_broker::pull(&exec.broker, session_id, cursor)
-            .map_err(|e| KernelError::plugin("workspace_sync", e))
+        crate::workspace_broker::pull(
+            &exec.broker,
+            session_id,
+            cursor,
+            query_str(url, "after").as_deref(),
+        )
+        .map_err(|e| KernelError::plugin("workspace_sync", e))
     }
     async fn remote_changes(
         &self,
@@ -1268,7 +1320,13 @@ impl NachoSessionDo {
             && req.method().as_ref() == "POST"
         {
             let q: SandboxSessionReq = read_json(req).await?;
-            self.demote(&q.session_id, Some(&q.session_id)).await?;
+            let generation = req
+                .headers()
+                .get("x-nacho-owner-epoch")
+                .map_err(worker_failure)?
+                .and_then(|s| s.parse().ok());
+            self.demote(&q.session_id, Some(&q.session_id), generation)
+                .await?;
             return json_response(&json!({"ok":true}), 200);
         }
         if self.role == Role::Session && path == "/internal/output-ticket" {
@@ -1536,7 +1594,7 @@ impl DurableObject for NachoSessionDo {
                 if role == Role::Pool {
                     updates.idle_action_for_vm(&sql, vm, now)
                 } else {
-                    alarm::IdleAction::Stop
+                    alarm::IdleAction::Hold
                 }
             })
             .await

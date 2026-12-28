@@ -218,7 +218,7 @@ impl Db {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn purge_expired(&self, now: i64) -> Result<()> {
         self.exec(
-            "DELETE FROM git_invocation WHERE invocation_id IN (SELECT invocation_id FROM git_invocation WHERE state != 'active' AND deadline_ms < ? LIMIT 64)",
+            "DELETE FROM git_invocation WHERE invocation_id IN (SELECT invocation_id FROM git_invocation WHERE deadline_ms <= ? LIMIT 64)",
             vec![now.into()],
         )?;
         self.exec(

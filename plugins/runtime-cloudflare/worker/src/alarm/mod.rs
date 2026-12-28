@@ -593,7 +593,18 @@ impl Owner {
         Ok(Reply::Acquired(ticket, grant))
     }
 
-    pub(crate) async fn idle_workspaces(&self) -> Result<Vec<String>, KernelError> {
+    pub(crate) async fn stop_idle_generation(
+        &self,
+        vm: &str,
+        epoch: u64,
+    ) -> Result<(), KernelError> {
+        self.transition
+            .run(TRANSITION_LEASE_MS, self.check(vm, epoch, IdleAction::Stop))
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn idle_workspaces(&self) -> Result<Vec<(String, u64)>, KernelError> {
         let at = now();
         if self.pool || self.is_turn_active(at).await {
             return Ok(Vec::new());
@@ -603,7 +614,12 @@ impl Owner {
             .await?
             .leases
             .into_iter()
-            .filter_map(|(vm, lease)| lease.idle_at.is_some_and(|idle| idle <= at).then_some(vm))
+            .filter_map(|(vm, lease)| {
+                lease
+                    .idle_at
+                    .is_some_and(|idle| idle <= at)
+                    .then_some((vm, lease.owner_epoch))
+            })
             .collect())
     }
 

@@ -95,13 +95,14 @@ async fn replace_archiving<H: Host>(
         .await?
         .ok_or_else(|| HostError::new("boat_missing", "Missing VM"))?;
     let scope = Scope::new(host, cfg, Some(req.session_id)).await?;
+    let cleared = session::replace_vm(host, req.session_id, &old, "", "").await?;
     scope.discard(host, cfg, &old.sandbox_id).await?;
     let candidates = candidate_machines(
         tier_to_machine(req.compute_tier, &cfg.machine_type),
         &cfg.available_machine_types,
     );
     let (record, machine) = acquire_with_fallback(host, cfg, req, None, &candidates).await?;
-    let state = session::replace_vm(host, req.session_id, &old, &record.id, &machine).await?;
+    let state = session::replace_vm(host, req.session_id, &cleared, &record.id, &machine).await?;
     reuse_active_session(host, cfg, req, state, &record).await
 }
 
@@ -139,7 +140,7 @@ async fn ensure_session_ready<H: Host>(
             "Workspace generation mismatch",
         ));
     }
-    if existing.is_none() && !allow_create {
+    if existing.as_ref().is_none_or(|s| s.sandbox_id.is_empty()) && !allow_create {
         return Err(HostError::new(
             "boat_missing",
             "Workspace session unavailable",
@@ -150,11 +151,18 @@ async fn ensure_session_ready<H: Host>(
         requested: existing.as_ref().and(req.compute_tier),
         candidates: candidate_machines(desired, &cfg.available_machine_types),
     };
-    let cached = existing.as_ref().map(|state| state.sandbox_id.as_str());
+    let cached = existing
+        .as_ref()
+        .map(|state| state.sandbox_id.as_str())
+        .filter(|id| !id.is_empty());
     let (record, resolved) =
         acquire_with_fallback(host, cfg, req, cached, &intent.candidates).await?;
     let state = if let Some(state) = existing {
-        state
+        if state.sandbox_id.is_empty() {
+            session::replace_vm(host, req.session_id, &state, &record.id, &resolved).await?
+        } else {
+            state
+        }
     } else {
         let target = intent.candidates.first().map_or("small", String::as_str);
         record_fallback_cap(host, cfg, target, &resolved).await;
@@ -260,13 +268,17 @@ async fn stop_before_resize<H: Host>(
     existing: &BoatSessionState,
     record: &BoatSandboxRecord,
 ) -> Result<bool, HostError> {
+    let current = session::load(host, req.session_id, existing).await?.1;
+    if current.workspace_v2_ready || current.owner_epoch != existing.owner_epoch {
+        return Ok(false);
+    }
     let stopped = match client::stop_sandbox(host, cfg, &record.id).await {
         Err(error) if nacho_boat_client::http::is_vm_in_use_error(&error) => return Ok(false),
         other => other?,
     };
     let _ = session::invalidate(host, req.session_id, existing).await;
     if stopped.is_some_and(|rec| lease::is_stopping_state(&rec.state)) {
-        let _ = lease::wait_for_vm_stopped(host, cfg, record, req.policy).await?;
+        let _ = lease::wait_for_planned_stop(host, cfg, record, req.policy).await?;
     }
     Ok(true)
 }
@@ -370,10 +382,14 @@ async fn record_fallback_cap<H: Host>(
     }
 }
 
+pub(crate) fn needs_resize(state: &BoatSessionState, tier: ComputeTier) -> bool {
+    machine_rank(tier_to_machine(Some(tier), "small")) > machine_rank(&state.machine_type)
+}
+
 fn is_tier_fallback_error(err: &HostError) -> bool {
     matches!(
         err.code.as_str(),
-        "boat_tier_rejected" | "boat_invalid_request"
+        "boat_tier_rejected" | "boat_invalid_request" | "sandbox_unconfigured"
     )
 }
 

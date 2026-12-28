@@ -151,6 +151,11 @@ async function exerciseBase(headers) {
   assert.equal(result.backend_used, "cf-shell");
   await workspace("delete_file",{path});
   assert.deepEqual((await workspace("list_files")).listed, []);
+  const offline = {...hydration, commit:"c".repeat(40)};
+  const localRevision = createHash("sha256").update(JSON.stringify([session_id, revision, "test", {}, [], offline])).digest("hex");
+  await post("workspace/commit", {manifest:{files:{},parent:revision,project:"test",deleted_files:[],revision:localRevision}, hydration:offline});
+  await workspace("write_file",{path:"local.txt",content:"offline"});
+  assert.deepEqual((await workspace("list_files")).listed, ["local.txt"]);
   console.log("Lazy repository, overlay and tombstones passed without sandbox");
 }
 
@@ -317,13 +322,13 @@ async function exerciseIsolateReuse(request, session) {
   assert.ok(shellSecond.stdout.includes("a") && shellSecond.stdout.includes("b"), JSON.stringify(shellSecond));
   assert.equal(shellSecond.backend_used, "cf-shell");
 
-  const jsCode = "return await fs.read('a') + ':' + (await fs.list()).join(',');";
+  const jsCode = "return await fs.read('a') + ':' + (await fs.list('.')).join(',') + ':' + (await fs.list('/workspace/')).join(',');";
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const jsRes = await request("service/service.exec/exec", {
       session_id: session, language: "js", code: jsCode, workspace_deferred: true,
     });
     assert.equal(jsRes.exit_code, 0, JSON.stringify(jsRes));
-    assert.equal(jsRes.stdout, "abc:a,b");
+    assert.equal(jsRes.stdout, "abc:a,b:a,b");
     assert.equal(jsRes.backend_used, "cf-isolate");
   }
   const program = await request("service/service.codemode/run", {

@@ -1148,7 +1148,7 @@ async fn restart_sandbox<H: Host>(
     if let Some(stopped) = stop_sandbox(host, cfg, sandbox_id).await?
         && lease::is_stopping_state(&stopped.state)
     {
-        let _ = lease::wait_for_vm_stopped(host, cfg, &record, policy).await?;
+        let _ = lease::wait_for_planned_stop(host, cfg, &record, policy).await?;
     }
     if let Some(mut resumed) =
         resume_sandbox(host, cfg, sandbox_id, &cfg.machine_type, ttl_seconds).await?
@@ -1260,7 +1260,7 @@ async fn wake_vm_to_ready<H: Host>(
     op_ttl_secs: u64,
 ) -> Result<(SandboxRecord, bool), HostError> {
     let record = if lease::is_stopping_state(&record.state) {
-        lease::wait_for_vm_stopped(host, cfg, &record, policy).await?
+        lease::wait_for_planned_stop(host, cfg, &record, policy).await?
     } else {
         record
     };

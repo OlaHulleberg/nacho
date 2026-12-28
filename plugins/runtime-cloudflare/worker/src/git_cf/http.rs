@@ -299,9 +299,7 @@ async fn refresh_capability(
     server: &ServerContext<'_>,
     check: &ScopeCheck<'_>,
 ) -> Result<CapabilityContext, GitError> {
-    let (inv, binding) = server
-        .db
-        .verify_or_renew_capability(check.capability, server.now)?;
+    let (inv, binding) = server.db.verify_capability(check.capability, server.now)?;
     let (require_read, require_intent, allow_other_repo) = check.kind.flags();
     if (require_read && !inv.scope.read) || (require_intent && !inv.scope.intent) {
         return Err(GitError::denied(
@@ -347,6 +345,9 @@ async fn refresh_capability(
         }
         None => None,
     };
+    let (inv, _) = server
+        .db
+        .verify_or_renew_capability(check.capability, js_sys::Date::now() as i64)?;
     Ok(CapabilityContext {
         inv,
         binding: updated,
@@ -957,15 +958,17 @@ async fn handle_gh(server: &ServerContext<'_>, input: Value) -> Result<HandlerOu
     if !gh_path_valid(&req.path) {
         return Err(GitError::bad_request("Invalid GitHub API path."));
     }
-    let (inv, _) = server
-        .db
-        .verify_or_renew_capability(&req.capability, server.now)?;
-    if !inv.scope.read {
-        return Err(GitError::denied(
-            "Cloud Git capability lacks the required scope.",
-        ));
-    }
-    let upstream = fetch_upstream(server.env).await?;
+    let upstream = refresh_capability(
+        server,
+        &ScopeCheck {
+            capability: &req.capability,
+            owner: "",
+            repo: "",
+            kind: ScopeKind::Read,
+        },
+    )
+    .await?
+    .upstream;
     if upstream.anonymous {
         return Err(GitError::denied(
             "Connect GitHub in Cloud settings before using gh.",

@@ -296,7 +296,40 @@ pub async fn wait_for_vm_stopped<H: Host>(
     expected: &SandboxRecord,
     policy: &LeasePolicy,
 ) -> Result<SandboxRecord, HostError> {
-    let timeout_ms = policy.ready_timeout_ms.min(ARCHIVING_ESCAPE_MS);
+    wait_stopped(
+        host,
+        cfg,
+        expected,
+        policy,
+        policy.ready_timeout_ms.min(ARCHIVING_ESCAPE_MS),
+    )
+    .await
+}
+
+pub async fn wait_for_planned_stop<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    expected: &SandboxRecord,
+    policy: &LeasePolicy,
+) -> Result<SandboxRecord, HostError> {
+    wait_stopped(host, cfg, expected, policy, policy.ready_timeout_ms)
+        .await
+        .map_err(|e| {
+            if e.code == "boat_vm_stopping_timeout" {
+                HostError::new("boat_planned_stop_timeout", e.message)
+            } else {
+                e
+            }
+        })
+}
+
+async fn wait_stopped<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    expected: &SandboxRecord,
+    policy: &LeasePolicy,
+    timeout_ms: u64,
+) -> Result<SandboxRecord, HostError> {
     let sandbox_id = &expected.id;
     let started_ms = now_epoch_ms();
     let poll_ms = policy.ready_poll_interval_ms.max(1);

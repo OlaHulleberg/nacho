@@ -72,6 +72,7 @@ struct MintRequest {
 }
 
 pub struct WorkspaceGitPlugin {
+    gates: crate::workspace_broker::SessionGates,
     state: std::sync::Arc<State>,
     env: Env,
     do_id: String,
@@ -168,8 +169,14 @@ impl MintRequest {
 }
 
 impl WorkspaceGitPlugin {
-    pub fn new(state: std::sync::Arc<State>, env: Env, do_id: String) -> Self {
+    pub fn new(
+        state: std::sync::Arc<State>,
+        env: Env,
+        do_id: String,
+        gates: crate::workspace_broker::SessionGates,
+    ) -> Self {
         Self {
+            gates,
             state,
             env,
             do_id,
@@ -527,23 +534,34 @@ impl WorkspaceGitPlugin {
             target: binding_target(&binding),
             workspace_session_id: binding.workspace_session_id.clone(),
         };
-        self.inspect_owner(&binding, &mut info).await;
+        self.inspect_owner(&binding, &mut info).await?;
         Ok(info)
     }
 
-    async fn inspect_owner(&self, binding: &BindingRow, info: &mut WorkspaceGitInfoRes) {
+    async fn inspect_owner(
+        &self,
+        binding: &BindingRow,
+        info: &mut WorkspaceGitInfoRes,
+    ) -> Result<(), GitError> {
         let store = crate::workspace_broker::Store::new(self.state.storage());
         let id = &binding.workspace_session_id;
-        if let Ok(Some((state, dirty))) = crate::workspace_broker::isolate_git(&store, id) {
+        let snapshot = {
+            let _gate = self.gates.lock(id).await;
+            crate::workspace_broker::isolate_git(&store, id)
+                .map_err(|e| GitError::new(500, "workspace_owner", e))?
+        };
+        if let Some((state, dirty)) = snapshot {
             if let Some(head) = state["head"].as_str() {
                 info.head_sha = Some(head.to_owned());
+                info.branch = None;
+                info.ref_name = None;
             }
             if let Some(reference) = state["git_ref"].as_str() {
                 info.branch = reference.strip_prefix("refs/heads/").map(str::to_owned);
                 info.ref_name = Some(reference.to_owned());
             }
             info.dirty = dirty;
-            return;
+            return Ok(());
         }
         if let Ok(inspected) = self.inspect_via_provider(binding).await {
             info.branch = inspected.branch;
@@ -552,6 +570,7 @@ impl WorkspaceGitPlugin {
             info.root = inspected.root;
             info.dirty = inspected.dirty;
         }
+        Ok(())
     }
 
     async fn inspect_via_provider(

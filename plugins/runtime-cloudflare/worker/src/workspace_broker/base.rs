@@ -13,7 +13,7 @@ struct Tree {
     truncated: bool,
 }
 #[derive(Deserialize)]
-struct Node {
+pub(super) struct Node {
     path: String,
     sha: String,
     size: Option<usize>,
@@ -34,6 +34,7 @@ pub(super) struct Base<'a> {
     pub(super) revision: String,
     tree: std::cell::OnceCell<Vec<Node>>,
     bound: bool,
+    desktop: bool,
     authorization: std::cell::OnceCell<String>,
 }
 
@@ -103,9 +104,16 @@ impl<'a> Base<'a> {
             revision: String::new(),
             tree: Default::default(),
             bound: binding.is_some(),
+            desktop: hydration.commit.is_some()
+                || crate::workspace_commit::receipt(&db.sql(), id)
+                    .map_err(err)?
+                    .is_some_and(|r| !r.files.is_empty()),
             authorization: Default::default(),
         };
-        base.revision = base.pin(id, &hydration).await?;
+        base.revision = match base.pin(id, &hydration).await {
+            Err(e) if base.unavailable(&e) => return Ok(None),
+            other => other?,
+        };
         Ok(Some(base))
     }
 
@@ -216,7 +224,17 @@ impl<'a> Base<'a> {
         Ok(bytes)
     }
 
-    async fn tree(&self) -> Result<&[Node]> {
+    fn unavailable(&self, e: &str) -> bool {
+        self.desktop
+            && matches!(
+                e,
+                "GitHub base unavailable: HTTP 404"
+                    | "GitHub base unavailable: HTTP 409"
+                    | "GitHub base unavailable: HTTP 422"
+            )
+    }
+
+    pub(super) async fn tree(&self) -> Result<&[Node]> {
         if let Some(tree) = self.tree.get() {
             return Ok(tree);
         }
@@ -232,6 +250,7 @@ impl<'a> Base<'a> {
                     self.subtrees().await?
                 }
             }
+            Err(e) if self.unavailable(&e) => Vec::new(),
             Err(e) if e == "GitHub object exceeds isolate budget" => self.subtrees().await?,
             Err(e) => return Err(e),
         };

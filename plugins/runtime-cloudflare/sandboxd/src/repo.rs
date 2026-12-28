@@ -19,6 +19,8 @@ type Error = (StatusCode, String);
 #[derive(Debug, Deserialize)]
 pub struct HydrateRepoReq {
     #[serde(default)]
+    pub prerequisites: Vec<String>,
+    #[serde(default)]
     pub remote_url: Option<String>,
     #[serde(default)]
     pub branch: Option<String>,
@@ -194,14 +196,12 @@ async fn clone_once(
     .map(|_| ())
 }
 
-async fn configure_repo(
+async fn configure_origin(
     work: &Path,
-    remote: Option<&str>,
+    origin: Option<&str>,
     from_bundle: bool,
     req: &HydrateRepoReq,
-    existing: bool,
 ) -> Result<(), String> {
-    let origin = non_empty(req.env.get("NACHO_GIT_CANONICAL_URL").map(String::as_str)).or(remote);
     if let Some(url) = origin {
         if run_git(work, &["remote", "get-url", "origin"], &req.env)
             .await
@@ -214,7 +214,24 @@ async fn configure_repo(
     } else if from_bundle {
         let _ = run_git(work, &["remote", "remove", "origin"], &req.env).await;
     }
+    Ok(())
+}
+
+async fn configure_repo(
+    work: &Path,
+    remote: Option<&str>,
+    from_bundle: bool,
+    req: &HydrateRepoReq,
+    existing: bool,
+) -> Result<(), String> {
+    let origin = non_empty(req.env.get("NACHO_GIT_CANONICAL_URL").map(String::as_str)).or(remote);
+    configure_origin(work, origin, from_bundle, req).await?;
+    if existing && from_bundle {
+        import_bundle(work, req).await?;
+    }
+    fetch_prerequisites(work, req).await?;
     if existing
+        && !from_bundle
         && origin.is_some()
         && non_empty(req.commit.as_deref()).is_none()
         && let Some(branch) = non_empty(req.branch.as_deref()).filter(|v| *v != "HEAD")
@@ -232,24 +249,79 @@ async fn configure_repo(
             &req.env,
         )
         .await?;
-        run_git(
-            work,
-            &["checkout", "--force", "-B", branch, "FETCH_HEAD"],
-            &req.env,
-        )
-        .await?;
+        run_git(work, &["checkout", "-B", branch, "FETCH_HEAD"], &req.env).await?;
     } else {
         checkout_target(work, req).await?;
     }
-    if let Some(patch) = non_empty(req.patch.as_deref()) {
-        let patch_path = work.join(".nacho-hydrate.patch");
-        fs::write(&patch_path, patch).map_err(|e| e.to_string())?;
-        let path_str = patch_path.to_string_lossy().into_owned();
-        let res = run_git(work, &["apply", "--whitespace=nowarn", &path_str], &req.env).await;
-        let _ = fs::remove_file(&patch_path);
-        res?;
-    }
+    apply_patch(work, req).await?;
     ensure_defaults(work, &req.env).await
+}
+
+async fn fetch_prerequisites(work: &Path, req: &HydrateRepoReq) -> Result<(), String> {
+    for oid in &req.prerequisites {
+        if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid prerequisite".into());
+        }
+        if run_git(work, &["cat-file", "-e", oid], &req.env)
+            .await
+            .is_err()
+        {
+            run_git(work, &["fetch", "--no-tags", "origin", oid], &req.env).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn import_bundle(work: &Path, req: &HydrateRepoReq) -> Result<(), String> {
+    let dir = StageDir::create(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let file = dir.path().join("repo.bundle");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(req.bundle_base64.as_deref().unwrap_or_default().trim())
+        .map_err(|e| e.to_string())?;
+    fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    let heads = run_git(
+        work,
+        &["bundle", "unbundle", &file.to_string_lossy()],
+        &req.env,
+    )
+    .await?;
+    if non_empty(req.commit.as_deref()).is_none() {
+        let reference = req
+            .branch
+            .as_ref()
+            .filter(|b| !b.is_empty() && *b != "HEAD")
+            .map_or_else(|| "HEAD".to_owned(), |b| format!("refs/heads/{b}"));
+        let oid = heads
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(_, r)| *r == reference)
+            .ok_or("Missing bundle ref")?
+            .0;
+        run_git(work, &["checkout", "--detach", oid], &req.env).await?;
+        if reference != "HEAD" {
+            run_git(work, &["update-ref", &reference, oid], &req.env).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn apply_patch(work: &Path, req: &HydrateRepoReq) -> Result<(), String> {
+    let Some(patch) = req.patch.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(());
+    };
+    let dir = StageDir::create(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+    let path = dir.path().join("patch");
+    fs::write(&path, patch).map_err(|e| e.to_string())?;
+    let file = path.to_string_lossy();
+    if run_git(work, &["apply", "--check", &file], &req.env)
+        .await
+        .is_ok()
+    {
+        run_git(work, &["apply", "--whitespace=nowarn", &file], &req.env).await?;
+    } else {
+        run_git(work, &["apply", "--reverse", "--check", &file], &req.env).await?;
+    }
+    Ok(())
 }
 
 async fn checkout_target(work: &Path, req: &HydrateRepoReq) -> Result<(), String> {
@@ -270,17 +342,12 @@ async fn checkout_target(work: &Path, req: &HydrateRepoReq) -> Result<(), String
             run_git(work, &["fetch", "--no-tags", "origin", commit], &req.env).await?;
         }
         if let Some(branch) = branch {
-            run_git(
-                work,
-                &["checkout", "--force", "-B", branch, commit],
-                &req.env,
-            )
-            .await?;
+            run_git(work, &["checkout", "-B", branch, commit], &req.env).await?;
         } else {
-            run_git(work, &["checkout", "--force", "--detach", commit], &req.env).await?;
+            run_git(work, &["checkout", "--detach", commit], &req.env).await?;
         }
     } else if let Some(branch) = branch {
-        run_git(work, &["checkout", "--force", branch], &req.env).await?;
+        run_git(work, &["checkout", branch], &req.env).await?;
     }
     Ok(())
 }

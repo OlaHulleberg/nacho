@@ -13,6 +13,7 @@ mod overlay;
 pub(crate) use overlay::*;
 mod files;
 mod gates;
+mod migration;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use durable::*;
 pub(crate) use gates::SessionGates;
@@ -365,8 +366,11 @@ impl<D: Database> Broker<'_, D> {
 }
 
 impl<D: Database> Broker<'_, D> {
-    fn delta(&self, cursor: Option<(u64, u64)>) -> Result<Option<serde_json::Value>> {
-        let state = self.ensure_state()?;
+    fn delta_entries(
+        &self,
+        state: &Status,
+        cursor: Option<(u64, u64)>,
+    ) -> Result<(BTreeMap<String, Option<ManifestEntry>>, bool)> {
         let mut entries = BTreeMap::new();
         let incremental = cursor.filter(|&(epoch, seq)| {
             state.owner_kind != "isolate" && epoch == state.epoch && seq <= state.mirror_seq
@@ -383,20 +387,44 @@ impl<D: Database> Broker<'_, D> {
                     .map(|(p, e)| (p, Some(e))),
             );
         }
+        Ok((entries, incremental.is_none()))
+    }
+    fn delta(
+        &self,
+        cursor: Option<(u64, u64)>,
+        after: Option<&str>,
+    ) -> Result<Option<serde_json::Value>> {
+        let state = self.ensure_state()?;
+        let (entries, full) = self.delta_entries(&state, cursor)?;
         let mut files = BTreeMap::new();
-        let mut deleted = if incremental.is_none() {
+        let mut deleted = if full && after.is_none() {
             self.deleted()?
         } else {
             Vec::new()
         };
         let mut skipped = Vec::new();
         let mut budget = 8 * 1024 * 1024usize;
+        let mut next = None;
+        let mut last = None;
         for (path, entry) in entries {
+            if after.is_some_and(|k| path.as_str() <= k) {
+                continue;
+            }
+
             if path.starts_with(".nacho/")
                 && !(cursor.is_none() && path.starts_with(".nacho/conflicts/local/"))
             {
                 continue;
             }
+            if entry.as_ref().is_some_and(|e| {
+                e.kind == EntryKind::File
+                    && e.size <= 2 * 1024 * 1024
+                    && e.size as usize + path.len() > budget
+            }) {
+                next = last;
+                break;
+            }
+            last = Some(path.clone());
             match entry {
                 None => deleted.push(path),
                 Some(e)
@@ -405,9 +433,7 @@ impl<D: Database> Broker<'_, D> {
                         && e.chunks.is_empty() =>
                 {
                     if let Ok(text) = String::from_utf8(self.blob(&e.hash)?) {
-                        budget = budget
-                            .checked_sub(path.len() + text.len())
-                            .ok_or("Overlay exceeds 8 MiB pull budget")?;
+                        budget = budget.saturating_sub(path.len() + text.len());
                         files.insert(path, text);
                     } else {
                         skipped.push(path);
@@ -417,7 +443,7 @@ impl<D: Database> Broker<'_, D> {
             }
         }
         Ok(Some(
-            serde_json::json!({"cursor":[state.epoch,state.mirror_seq],"full":false,"overlay":true,"files":files,"deleted_files":deleted,"skipped":skipped}),
+            serde_json::json!({"next":next,"cursor":[state.epoch,state.mirror_seq],"full":false,"overlay":true,"files":files,"deleted_files":deleted,"skipped":skipped}),
         ))
     }
 }

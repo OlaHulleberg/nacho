@@ -134,8 +134,8 @@ async fn workspace(
             .map_err(|_| failed())?
             .ok_or_else(failed);
     }
-    match sandbox_service(plugin, &req.session_id).await?.as_deref() {
-        Some("service.sandbox.cloudflare") | None => {
+    match sandbox_service(plugin, &req.session_id)? {
+        "service.sandbox.cloudflare" => {
             container_cf::snapshot_output(&plugin.env, &req.session_id, &req.path, key)
                 .await
                 .map_err(|err| plugin_err("attachment_failed", err))?;
@@ -145,7 +145,7 @@ async fn workspace(
                 .map_err(|_| failed())?
                 .ok_or_else(failed)
         }
-        Some(service) => boat_output(plugin, bucket, key, req, service).await,
+        service => boat_output(plugin, bucket, key, req, service).await,
     }
 }
 

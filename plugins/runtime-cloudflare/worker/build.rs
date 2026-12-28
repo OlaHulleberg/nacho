@@ -17,6 +17,8 @@ fn main() {
         println!("cargo:rerun-if-changed=../isolate/src/shell/{name}");
     }
     println!("cargo:rerun-if-changed=../isolate/Cargo.toml");
+    println!("cargo:rerun-if-changed=../isolate/Cargo.lock");
+    println!("cargo:rerun-if-changed=../../../crates/nacho-contracts");
     let out_dir = match env::var("OUT_DIR") {
         Ok(value) => PathBuf::from(value),
         Err(_) => std::process::exit(1),

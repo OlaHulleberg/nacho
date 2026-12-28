@@ -45,6 +45,7 @@ pub(crate) struct InvocationRow {
     pub call_id: Option<String>,
     pub external: bool,
     pub scope: GitScopes,
+    pub created_at_ms: u64,
     pub deadline_ms: u64,
     pub state: String,
 }
@@ -143,6 +144,7 @@ fn parse_invocation_row(row: &Value) -> Option<InvocationRow> {
             read: row["scope_read"] == 1,
             intent: row["scope_intent"] == 1,
         },
+        created_at_ms: row["created_at_ms"].as_u64()?,
         deadline_ms: row["deadline_ms"].as_u64()?,
         state: row["state"].as_str()?.to_owned(),
     })
@@ -326,7 +328,9 @@ impl Db {
                 "Cloud Git provider handle was already redeemed.",
             ));
         }
-        if row.deadline_ms <= now as u64 {
+        if row.deadline_ms <= now as u64
+            || row.created_at_ms.saturating_add(MAX_DEADLINE_MS) <= now as u64
+        {
             self.exec(
                 "UPDATE git_invocation SET state='expired', closed_at_ms=? WHERE invocation_id=?",
                 vec![now.into(), row.invocation_id.as_str().into()],
@@ -413,8 +417,10 @@ impl Db {
         capability: &str,
         now: i64,
     ) -> Result<(InvocationRow, Option<BindingRow>)> {
-        let (mut row, binding) = self.active_capability(capability)?;
-        let deadline = now.saturating_add(300_000);
+        let (mut row, binding) = self.verify_capability(capability, now)?;
+        let deadline = now
+            .saturating_add(300_000)
+            .min(row.created_at_ms.saturating_add(MAX_DEADLINE_MS) as i64);
         self.exec(
             "UPDATE git_invocation SET deadline_ms=max(deadline_ms,?) WHERE invocation_id=? AND state='active'",
             vec![deadline.into(), row.invocation_id.as_str().into()],
@@ -423,14 +429,15 @@ impl Db {
         Ok((row, binding))
     }
 
-    #[cfg(test)]
     pub(crate) fn verify_capability(
         &self,
         capability: &str,
         now: i64,
     ) -> Result<(InvocationRow, Option<BindingRow>)> {
         let (row, binding) = self.active_capability(capability)?;
-        if row.deadline_ms <= now as u64 {
+        if row.deadline_ms <= now as u64
+            || row.created_at_ms.saturating_add(MAX_DEADLINE_MS) <= now as u64
+        {
             self.exec(
                 "UPDATE git_invocation SET state='expired', closed_at_ms=? WHERE invocation_id=?",
                 vec![now.into(), row.invocation_id.as_str().into()],

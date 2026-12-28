@@ -294,21 +294,7 @@ async fn run<H: Host>(host: &H, input: Value, defer_workspace: bool) -> Result<V
         .clone()
         .unwrap_or_else(|| request.session_id.clone());
     let session = resolve_workspace_session_id(host, &request.session_id).await;
-    let workspace_files =
-        if defer_workspace || matches!(request.language.as_str(), "js" | "javascript") {
-            BTreeMap::new()
-        } else {
-            exec_workspace(
-                host,
-                &ExecWorkspaceReq {
-                    session_id: session.clone(),
-                    op: "snapshot".into(),
-                    ..Default::default()
-                },
-            )
-            .await?
-            .files
-        };
+    let workspace_files = BTreeMap::new();
     let hydration = load_hydration(host, &session).await;
     let timeout_ms =
         effective_timeout_ms(request.backend, request.compute_tier, request.timeout_ms);
