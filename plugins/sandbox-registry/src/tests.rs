@@ -244,8 +244,6 @@ fn exec_fails_over_on_quota_exhausted_and_records_usage() {
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
-        pending_deletes: Vec::new(),
-        synced_hashes: BTreeMap::new(),
         now_ms: Some(1_796_800_000_000),
         git_handle: None,
     };

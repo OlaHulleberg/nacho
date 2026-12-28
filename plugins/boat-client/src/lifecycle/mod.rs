@@ -12,7 +12,7 @@ use inventory::{Class, Resource, observe};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-pub use workspace::{Operation, Outcome, clean};
+pub use workspace::{Operation, Outcome};
 
 fn invalid() -> HostError {
     HostError::new(

@@ -1015,12 +1015,7 @@ impl NachoSessionDo {
                 Payload::json(&sandbox_req)?,
             )
             .await?;
-        let mut val = out.parse_json::<Value>()?;
-        if val.is_null()
-            && let Ok(Some(changes)) = container_cf::fetch_changes(&self.env, session_id).await
-        {
-            val = changes;
-        }
+        let val = out.parse_json::<Value>()?;
         if let Some(projected) = project_changes_view(&val, view.as_deref(), path.as_deref()) {
             return json_response(&projected, 200);
         }

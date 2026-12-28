@@ -88,7 +88,6 @@ async function restore(port, bucket, prefix) {
 export class SandboxContainer extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.hydrated = false;
     this.inFlight = 0;
     this.bootId = null;
     this.sessionId = null;
@@ -264,7 +263,6 @@ export class SandboxContainer extends DurableObject {
       throw new Error("ctx.container is unavailable on this Durable Object");
     }
     if (!container.running) {
-      this.hydrated = false;
       this.bootId = null;
       await container.start({ enableInternet: true, env: {NACHO_SESSION_ID:this.sessionId || "default"} });
       await this.renewTimeout(container);
@@ -338,7 +336,6 @@ export class SandboxContainer extends DurableObject {
     if (container && container.running) {
       await this.stop(container);
     }
-    this.hydrated = false;
     this.bootId = null;
   }
 
@@ -348,7 +345,6 @@ export class SandboxContainer extends DurableObject {
         state: "isolate_only",
         boot_id: null,
         instance_size: null,
-        hydrated: false,
         r2_enabled: Boolean(this.r2Bucket()),
         detail: "Zero-container isolate (deploy with [[containers]] to enable Linux builds)",
       };
@@ -357,7 +353,6 @@ export class SandboxContainer extends DurableObject {
     if (running) {
       await this.healthBootId(this.ctx.container);
     } else {
-      this.hydrated = false;
       this.bootId = null;
     }
     const r2Tag = this.r2Bucket() ? " · R2 persist" : "";
@@ -365,12 +360,9 @@ export class SandboxContainer extends DurableObject {
       state: running ? "awake" : "sleeping",
       boot_id: running ? this.bootId : null,
       instance_size: this.instanceSize(),
-      hydrated: running && this.hydrated,
       r2_enabled: Boolean(this.r2Bucket()),
       detail: running
-        ? this.hydrated
-          ? `Container awake (${this.instanceSize()}) · hydrated${r2Tag}`
-          : `Container awake (${this.instanceSize()})${r2Tag}`
+        ? `Container awake (${this.instanceSize()})${r2Tag}`
         : `Container sleeping (${this.instanceSize()}, wakes on demand)${r2Tag}`,
     };
   }
@@ -404,7 +396,6 @@ export class SandboxContainer extends DurableObject {
       if (container && container.running) {
         await this.stop(container);
       }
-      this.hydrated = false;
       this.bootId = null;
       await this.ctx.storage.deleteAlarm();
       return Response.json({ ok: true, state: "sleeping" });
@@ -426,11 +417,6 @@ export class SandboxContainer extends DurableObject {
         : await port.fetch(proxied);
       if (response.ok && /^\/ws\/v2\/(attach|commit|fs\/(write|edit|delete|apply_batch))$/.test(url.pathname)) {
         await this.saveWorkspace(port, false);
-      }
-      if (url.pathname === "/hydrate" && response.ok) {
-        this.hydrated = true;
-      } else if (url.pathname === "/reset" && response.ok) {
-        this.hydrated = false;
       }
       if (url.pathname === "/exec/stream" && response.body) {
         const { readable, writable } = new TransformStream();

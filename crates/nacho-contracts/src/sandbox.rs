@@ -408,10 +408,6 @@ pub struct SandboxExecReq {
     pub cwd: String,
     #[serde(default)]
     pub env_vars: BTreeMap<String, String>,
-    #[serde(default)]
-    pub pending_deletes: Vec<String>,
-    #[serde(default)]
-    pub synced_hashes: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub now_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -12,8 +12,6 @@ struct SandboxStatusPayload {
     #[serde(default)]
     instance_size: Option<String>,
     #[serde(default)]
-    hydrated: bool,
-    #[serde(default)]
     boot_id: Option<String>,
     #[serde(default)]
     detail: Option<String>,
@@ -23,7 +21,6 @@ struct SandboxStatusPayload {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) struct ContainerProbe {
     pub status: ComputeStatus,
-    pub hydrated: bool,
     pub boot_id: Option<String>,
 }
 
@@ -33,7 +30,6 @@ fn parse_probe_payload(session_id: &str, text: &str) -> ContainerProbe {
     let status = parse_status_payload(session_id, text);
     ContainerProbe {
         status,
-        hydrated: parsed.hydrated,
         boot_id: parsed.boot_id.filter(|value| !value.trim().is_empty()),
     }
 }
@@ -66,13 +62,7 @@ fn parse_status_payload(session_id: &str, text: &str) -> ComputeStatus {
         state,
         tier: Some(if awake { "container" } else { "isolate" }.to_owned()),
         instance_size: parsed.instance_size,
-        detail: parsed.detail.or_else(|| {
-            Some(if parsed.hydrated {
-                "Workspace hydrated".to_owned()
-            } else {
-                "Scales to zero when idle".to_owned()
-            })
-        }),
+        detail: parsed.detail.or_else(|| Some("Scales to zero when idle".to_owned())),
         can_sleep: awake,
         can_pull_changes: true,
     }
@@ -147,33 +137,6 @@ mod wasm {
     pub const CONTAINER_BACKEND: &str = "cf-container";
 
     const CONTAINER_BASE_URL: &str = "https://sandbox.internal";
-    const CHANGES_TIMEOUT_MS: u64 = 10_000;
-    async fn prepare_owner(
-        env: &Env,
-        id: &str,
-        db: &crate::workspace_broker::Store,
-    ) -> Result<Option<u64>, String> {
-        let stub = container_stub(env, id)?;
-        let mut response =
-            stub_fetch(&stub, build_request(id, Method::Get, "/health", None)?).await?;
-        let health: Value = serde_json::from_str(&response_text(&mut response).await?)
-            .map_err(|e| e.to_string())?;
-        if response.status_code() >= 400 {
-            return Err("container health unavailable".into());
-        }
-        if !health["capabilities"]
-            .as_array()
-            .is_some_and(|caps| caps.iter().any(|v| v == "workspace_v2"))
-        {
-            crate::workspace_broker::can_reclaim_isolate(db, id)?;
-            crate::workspace_broker::reclaim_isolate(db, id)?;
-            return Ok(None);
-        }
-        crate::workspace_broker::attach_container(db, env, id, health["hydrated"] == true)
-            .await
-            .map(Some)
-    }
-
     pub(crate) async fn workspace_call<T: serde::de::DeserializeOwned>(
         env: &Env,
         id: &str,
@@ -243,37 +206,8 @@ mod wasm {
     }
 
     #[derive(Serialize)]
-    struct HydrateBody<'a> {
-        session_id: &'a str,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        remote_url: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        branch: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        commit: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        bundle_base64: Option<&'a str>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        patch: Option<&'a str>,
-        files: &'a BTreeMap<String, String>,
-        deleted_files: &'a [String],
-        env: &'a BTreeMap<String, String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        helper: Option<HelperBody<'a>>,
-    }
-
-    #[derive(Serialize)]
-    struct SyncBody<'a> {
-        files: &'a BTreeMap<String, String>,
-        deleted_files: &'a [String],
-        env: &'a BTreeMap<String, String>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        helper: Option<HelperBody<'a>>,
-    }
-
-    #[derive(Serialize)]
     struct ContainerExecBody<'a> {
-        workspace_epoch: Option<u64>,
+        workspace_epoch: u64,
         session_id: &'a str,
         command: &'a str,
         cwd: &'a str,
@@ -295,18 +229,7 @@ mod wasm {
         pub broker: &'a crate::workspace_broker::Store,
         pub cwd: &'a str,
         pub env_vars: &'a BTreeMap<String, String>,
-        pub pending_deletes: &'a [String],
-        pub synced_hashes: &'a BTreeMap<String, u64>,
         pub git: Option<GitExecContext<'a>>,
-    }
-
-    pub fn content_hash(text: &str) -> u64 {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in text.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash
     }
 
     pub async fn is_available(env: &Env, session_id: &str) -> bool {
@@ -588,119 +511,6 @@ mod wasm {
         }
     }
 
-    pub async fn fetch_changes(env: &Env, session_id: &str) -> Result<Option<Value>, String> {
-        let current = status(env, session_id).await;
-        if current.state != ComputeState::Awake {
-            return Ok(None);
-        }
-        let stub = container_stub(env, session_id)?;
-        let req = build_request(session_id, Method::Get, "/changes", None)?;
-        let text = deadline::within(CHANGES_TIMEOUT_MS, async {
-            let mut resp = stub
-                .fetch_with_request(req)
-                .await
-                .map_err(|e| e.to_string())?;
-            resp.text().await.map_err(|e| e.to_string())
-        })
-        .await
-        .ok_or_else(|| "Container changes request timed out".to_owned())??;
-        let val: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        Ok(Some(val))
-    }
-
-    async fn ensure_hydrated(
-        env: &Env,
-        req: &ExecRequest,
-        ctx: &ExecContext<'_>,
-        probe: &ContainerProbe,
-        access: Option<&WorkspaceGitAccessRes>,
-    ) -> Result<(), String> {
-        let stub = container_stub(env, &req.session_id)?;
-        let access_env = merge_git_env(ctx.env_vars, access);
-        let helper = helper_body(access);
-        if probe.status.state != ComputeState::Awake || !probe.hydrated {
-            return post_full_hydrate(
-                &stub,
-                req,
-                ctx.pending_deletes,
-                &access_env,
-                helper,
-            )
-            .await;
-        }
-        let delta: BTreeMap<String, String> = req
-            .workspace_files
-            .iter()
-            .filter(|(k, v)| ctx.synced_hashes.get(*k) != Some(&content_hash(v)))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        if delta.is_empty() && ctx.pending_deletes.is_empty() {
-            return Ok(());
-        }
-        let sync = SyncBody {
-            files: &delta,
-            deleted_files: ctx.pending_deletes,
-            env: &access_env,
-            helper,
-        };
-        let payload = serde_json::to_string(&sync).map_err(|e| e.to_string())?;
-        let http_req = build_request(&req.session_id, Method::Post, "/sync", Some(payload))?;
-        let mut resp = stub_fetch(&stub, http_req).await?;
-        if resp.status_code() >= 400 {
-            let text = response_text(&mut resp).await?;
-            return Err(format!(
-                "container sync failed ({}): {text}",
-                resp.status_code()
-            ));
-        }
-        Ok(())
-    }
-
-    async fn post_full_hydrate(
-        stub: &Stub,
-        req: &ExecRequest,
-        deleted_files: &[String],
-        env: &BTreeMap<String, String>,
-        helper: Option<HelperBody<'_>>,
-    ) -> Result<(), String> {
-        let mut merged = req.workspace_files.clone();
-        if let Some(h) = req.hydration.as_ref() {
-            for (k, v) in &h.untracked_files {
-                merged.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-        }
-        let remote_override = env
-            .get("NACHO_GIT_REMOTE_URL")
-            .map(String::as_str)
-            .filter(|value| !value.trim().is_empty());
-        let body = HydrateBody {
-            session_id: &req.session_id,
-            remote_url: remote_override.or(req.hydration.as_ref().and_then(|h| h.remote_url.as_deref())),
-            branch: req.hydration.as_ref().and_then(|h| h.branch.as_deref()),
-            commit: req.hydration.as_ref().and_then(|h| h.commit.as_deref()),
-            bundle_base64: req
-                .hydration
-                .as_ref()
-                .and_then(|h| h.bundle_base64.as_deref()),
-            patch: req.hydration.as_ref().and_then(|h| h.patch.as_deref()),
-            files: &merged,
-            deleted_files,
-            env,
-            helper,
-        };
-        let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-        let http_req = build_request(&req.session_id, Method::Post, "/hydrate", Some(payload))?;
-        let mut resp = stub_fetch(stub, http_req).await?;
-        if resp.status_code() >= 400 {
-            let text = response_text(&mut resp).await?;
-            return Err(format!(
-                "container hydrate failed ({}): {text}",
-                resp.status_code()
-            ));
-        }
-        Ok(())
-    }
-
     async fn select_probe(
         env: &Env,
         req: &ExecRequest,
@@ -724,8 +534,7 @@ mod wasm {
     }
 
     struct ExecBootstrap<'a> {
-        epoch: Option<u64>,
-        probe: &'a ContainerProbe,
+        epoch: u64,
         access: Option<&'a WorkspaceGitAccessRes>,
     }
 
@@ -736,14 +545,6 @@ mod wasm {
         target: &StreamTarget<'_>,
         bootstrap: &ExecBootstrap<'_>,
     ) -> Result<ExecResult, String> {
-        if bootstrap.epoch.is_none() {
-            let mut legacy = req.clone();
-            if legacy.workspace_deferred {
-                legacy.workspace_files =
-                    crate::workspace_broker::legacy_files(ctx.broker, &req.session_id)?;
-            }
-            ensure_hydrated(env, &legacy, ctx, bootstrap.probe, bootstrap.access).await?;
-        }
         let stub = container_stub(env, &req.session_id)?;
         let exec_env = merge_git_env(ctx.env_vars, bootstrap.access);
         let body = ContainerExecBody {
@@ -786,7 +587,7 @@ mod wasm {
     ) -> Result<ExecResult, String> {
         let git = ctx.git.as_ref();
         let probe = select_probe(env, req, git).await?;
-        let epoch = prepare_owner(env, &req.session_id, ctx.broker).await?;
+        let epoch = crate::workspace_broker::attach_container(ctx.broker, env, &req.session_id).await?;
         let handoff = begin_access(git, &req.session_id, probe.boot_id.as_deref()).await?;
         let access = handoff.as_ref().map(|(_, res)| res);
         let target = StreamTarget {
@@ -794,33 +595,26 @@ mod wasm {
             session_id: event_session_id,
             call_id: req.invocation.as_ref().and_then(|i| i.call_id.as_deref()),
         };
-        let bootstrap = ExecBootstrap {
-            probe: &probe,
-            access,
-            epoch,
-        };
+        let bootstrap = ExecBootstrap { access, epoch };
         let work = execute_request(env, req, ctx, &target, &bootstrap).await;
         let finish = finish_access(git, handoff).await;
         match (work, finish) {
             (Ok(mut result), Ok(finished)) => {
-                if let Some(epoch) = epoch {
-                    result.workspace_epoch = Some(epoch);
-                    if let Err(e) = crate::workspace_broker::commit_container(
-                        ctx.broker,
-                        env,
-                        &req.session_id,
-                        epoch,
-                        &mut result,
-                    )
-                    .await
+                if let Err(e) = crate::workspace_broker::commit_container(
+                    ctx.broker,
+                    env,
+                    &req.session_id,
+                    epoch,
+                    &mut result,
+                )
+                .await
+                {
+                    if !result.workspace_committed
+                        || crate::workspace_broker::is_fencing_error(&e)
                     {
-                        if !result.workspace_committed
-                            || crate::workspace_broker::is_fencing_error(&e)
-                        {
-                            return Err(e);
-                        }
-                        worker::console_warn!("workspace catch-up pending: {}", e);
+                        return Err(e);
                     }
+                    worker::console_warn!("workspace catch-up pending: {}", e);
                 }
                 result.pending = finished.pending;
                 Ok(result)

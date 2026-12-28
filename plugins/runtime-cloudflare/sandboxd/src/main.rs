@@ -1,10 +1,8 @@
 mod workspace;
 mod binary;
-mod changes;
 mod exec;
 mod gh_bridge;
 mod git_env;
-mod hydrate;
 mod import;
 mod state;
 mod storage;
@@ -31,7 +29,6 @@ struct HealthRes {
     boot_id: String,
     workspace: String,
     persist_dir: String,
-    hydrated: bool,
     uptime_secs: u64,
 }
 
@@ -43,7 +40,6 @@ async fn health(State(state): State<AppState>) -> Json<HealthRes> {
         boot_id: state.boot_id.clone(),
         workspace: state.workspace_dir.to_string_lossy().into_owned(),
         persist_dir: state.persist_dir.to_string_lossy().into_owned(),
-        hydrated: state.is_hydrated().await,
         uptime_secs: state.started_at.elapsed().as_secs(),
     })
 }
@@ -54,12 +50,8 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(workspace::routes())
         .route("/health", get(health))
-        .route("/hydrate", post(hydrate::hydrate))
-        .route("/sync", post(hydrate::sync))
-        .route("/reset", post(hydrate::reset))
         .route("/exec", post(exec::exec_sync))
         .route("/exec/stream", post(exec::exec_stream))
-        .route("/changes", get(changes::get_changes))
         .route("/read-bytes", post(binary::read))
         .route("/stream-file", post(binary::stream_file))
         .route("/import-file", post(import::receive))
