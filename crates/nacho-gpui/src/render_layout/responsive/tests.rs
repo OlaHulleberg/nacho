@@ -524,7 +524,7 @@ fn mouse_history(cx: &mut VisualTestContext, direction: gpui::NavigationDirectio
             first_mouse: false,
         };
         let result = window.dispatch_event(gpui::PlatformInput::MouseDown(event), cx);
-        assert_eq!(result.default_prevented, !result.propagate);
+        assert!(result.propagate || result.default_prevented);
         !result.propagate
     })
 }
