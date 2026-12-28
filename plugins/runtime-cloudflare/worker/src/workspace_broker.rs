@@ -6,8 +6,10 @@ use std::collections::BTreeMap;
 #[cfg(target_arch = "wasm32")]
 mod durable;
 mod files;
+mod gates;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use durable::*;
+pub(crate) use gates::SessionGates;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
 
@@ -40,10 +42,24 @@ pub(crate) fn is_fencing_error(err: &str) -> bool {
     ) || err.contains("stale_epoch")
 }
 
+const SCHEMA_SQL: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS workspace_state (session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>=1), owner_kind TEXT NOT NULL, owner_instance_id TEXT, boot_id TEXT, head_seq INTEGER NOT NULL, mirror_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS workspace_commits (session_id TEXT NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, parent_seq INTEGER NOT NULL, commit_id TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, created_at_ms INTEGER NOT NULL, changes_json TEXT NOT NULL, PRIMARY KEY (session_id, epoch, seq))",
+    "CREATE TABLE IF NOT EXISTS workspace_adoptions (session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS workspace_entries (session_id TEXT, path TEXT, entry TEXT, PRIMARY KEY(session_id,path))",
+    "CREATE TABLE IF NOT EXISTS workspace_blobs (session_id TEXT, hash TEXT, part INTEGER, bytes TEXT, PRIMARY KEY(session_id,hash,part))",
+];
+
 trait Database {
     fn query(&self, sql: &str, args: &[&str]) -> Result<Vec<String>>;
     fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T>;
     fn now(&self) -> u64;
+    fn ensure_tables(&self) -> Result<()> {
+        for sql in SCHEMA_SQL {
+            self.query(sql, &[])?;
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Status {
@@ -72,15 +88,10 @@ impl<D: Database> Broker<'_, D> {
         self.state()?.ok_or_else(|| "missing workspace".into())
     }
     fn ensure_state(&self) -> Result<Status> {
-        for sql in [
-            "CREATE TABLE IF NOT EXISTS workspace_state (session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL CHECK(epoch>=1), owner_kind TEXT NOT NULL, owner_instance_id TEXT, boot_id TEXT, head_seq INTEGER NOT NULL, mirror_seq INTEGER NOT NULL, snapshot_seq INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS workspace_commits (session_id TEXT NOT NULL, epoch INTEGER NOT NULL, seq INTEGER NOT NULL, parent_seq INTEGER NOT NULL, commit_id TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, created_at_ms INTEGER NOT NULL, changes_json TEXT NOT NULL, PRIMARY KEY (session_id, epoch, seq))",
-            "CREATE TABLE IF NOT EXISTS workspace_adoptions (session_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS workspace_entries (session_id TEXT, path TEXT, entry TEXT, PRIMARY KEY(session_id,path))",
-            "CREATE TABLE IF NOT EXISTS workspace_blobs (session_id TEXT, hash TEXT, part INTEGER, bytes TEXT, PRIMARY KEY(session_id,hash,part))",
-        ] {
-            self.db.query(sql, &[])?;
-        }
+        self.db.ensure_tables()?;
+        self.ensure_row()
+    }
+    fn ensure_row(&self) -> Result<Status> {
         self.db.query(
             "INSERT OR IGNORE INTO workspace_state VALUES (?,1,'isolate',NULL,NULL,0,0,0,?)",
             &[self.id, &self.db.now().to_string()],
@@ -164,6 +175,7 @@ impl<D: Database> Broker<'_, D> {
         Ok(m)
     }
     fn reserve(&self, o: Owner<'_>) -> Result<Option<Manifest>> {
+        self.db.ensure_tables()?;
         self.db.atomic(|| {
             let seed = self.attach(o)?;
             if seed.is_some() {
@@ -197,7 +209,7 @@ impl<D: Database> Broker<'_, D> {
         })
     }
     fn attach(&self, o: Owner<'_>) -> Result<Option<Manifest>> {
-        let s = self.ensure_state()?;
+        let s = self.ensure_row()?;
         let info = o.info;
         let now = self.db.now().to_string();
         if s.owner_kind == o.kind

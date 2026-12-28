@@ -979,7 +979,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.80"
+version = "0.1.81"
 dependencies = [
  "base64",
  "blake3",
@@ -1187,7 +1187,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -1380,7 +1380,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-workspace"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "blake3",
  "ignore",

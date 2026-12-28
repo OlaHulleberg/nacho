@@ -6,6 +6,7 @@ use crate::{
     journal::Journal,
     manifest::advance,
     rpc::*,
+    watch::Watch,
 };
 use std::{
     collections::BTreeMap,
@@ -25,12 +26,22 @@ pub struct WorkspaceEngine {
 }
 impl WorkspaceEngine {
     pub fn open(root: &Path, meta: &Path, boot_id: String) -> io::Result<Self> {
+        Self::open_inner(root, meta, boot_id, false)
+    }
+    pub fn open_direct(root: &Path, meta: &Path, boot_id: String) -> io::Result<Self> {
+        Self::open_inner(root, meta, boot_id, true)
+    }
+    fn open_inner(root: &Path, meta: &Path, boot_id: String, direct: bool) -> io::Result<Self> {
         let fs = Apply::new(root, meta, 1)?;
         let owner = fs::File::options()
             .create(true)
             .append(true)
             .open(meta.join("owner"))?;
-        owner.try_lock()?;
+        if direct {
+            owner.lock()?;
+        } else {
+            owner.try_lock()?;
+        }
         let epoch = match fs::read(meta.join("epoch")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
@@ -44,10 +55,13 @@ impl WorkspaceEngine {
             },
         )?;
         let manifest = journal.replay();
+        let watch = if direct { Watch::inactive() } else { Watch::start() };
+        let index = Index::load_with_watch(meta, &manifest, watch)
+            .unwrap_or_else(|_| Index::with_watch(if direct { Watch::inactive() } else { Watch::start() }));
         let mut engine = Self {
             fs,
             cas: Cas::new(meta),
-            index: Index::load(meta, &manifest).unwrap_or_default(),
+            index,
             journal,
             manifest,
             boot_id,
@@ -56,7 +70,7 @@ impl WorkspaceEngine {
         if meta.join("pending").exists() {
             let seed: Manifest = serde_json::from_slice(&fs::read(meta.join("pending"))?)?;
             engine.attach(seed.epoch, Some(seed))?;
-        } else {
+        } else if !direct {
             engine.commit("recovered", "system", Vec::new())?;
         }
         Ok(engine)
@@ -66,13 +80,21 @@ impl WorkspaceEngine {
             epoch: self.manifest.epoch,
             head_seq: self.manifest.seq,
             boot_id: self.boot_id.clone(),
-            dirty_count: self.index.poll(),
+            dirty_count: self.index.dirty_count(&self.fs, &self.manifest),
         }
     }
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
     pub fn attach(&mut self, epoch: u64, seed: Option<Manifest>) -> io::Result<WorkspaceInfo> {
+        self.attach_with_mode(epoch, seed, false)
+    }
+    pub fn attach_with_mode(
+        &mut self,
+        epoch: u64,
+        seed: Option<Manifest>,
+        overlay: bool,
+    ) -> io::Result<WorkspaceInfo> {
         if epoch == 0 {
             return Err(crate::invalid("invalid_epoch"));
         }
@@ -82,6 +104,9 @@ impl WorkspaceEngine {
         let meta = self.fs.meta.clone();
         let pending = meta.join("pending");
         if epoch != self.manifest.epoch {
+            if overlay {
+                return self.attach_overlay_epoch(&meta, &pending, epoch, seed);
+            }
             let restore = seed.is_some();
             let mut base = seed.unwrap_or_default();
             base.epoch = epoch;
@@ -104,6 +129,32 @@ impl WorkspaceEngine {
         self.recover()?;
         Ok(self.info())
     }
+    fn attach_overlay_epoch(
+        &mut self,
+        meta: &Path,
+        pending: &Path,
+        epoch: u64,
+        seed: Option<Manifest>,
+    ) -> io::Result<WorkspaceInfo> {
+        let seq = seed.as_ref().map_or(0, |s| s.seq);
+        if let Some(ref seed_manifest) = seed
+            && !seed_manifest.entries.is_empty()
+        {
+            self.fs.overlay_manifest(&self.cas, seed_manifest)?;
+        }
+        let base = self
+            .index
+            .snapshot_baseline(&self.fs, &self.cas, epoch, seq)?;
+        let journal = Journal::open(meta, base)?;
+        let manifest = journal.replay();
+        atomic(&meta.join("epoch"), &serde_json::to_vec(&epoch)?)?;
+        self.journal = journal;
+        self.manifest = manifest;
+        if pending.exists() {
+            fs::remove_file(pending)?;
+        }
+        Ok(self.info())
+    }
     pub fn recover(&mut self) -> io::Result<WorkspaceCommitRes> {
         self.index.invalidate();
         self.commit("recovered", "system", Vec::new())
@@ -123,15 +174,21 @@ impl WorkspaceEngine {
         for p in &paths {
             validate(p)?;
         }
+        let explicit = !paths.is_empty();
         self.index.mark_dirty(paths);
-        let result = self.flush(reason, actor);
+        let result = self.flush(reason, actor, explicit);
         if result.is_err() {
             self.index.invalidate();
         }
         result
     }
-    fn flush(&mut self, reason: &str, actor: &str) -> io::Result<WorkspaceCommitRes> {
-        let changes = self.index.scan(&self.fs, &self.manifest, &self.cas)?;
+    fn flush(
+        &mut self,
+        reason: &str,
+        actor: &str,
+        explicit: bool,
+    ) -> io::Result<WorkspaceCommitRes> {
+        let changes = self.index.scan(&self.fs, &self.manifest, &self.cas, explicit)?;
         let mut inline_blobs = BTreeMap::new();
         let mut remaining = 65536;
         for c in &changes {

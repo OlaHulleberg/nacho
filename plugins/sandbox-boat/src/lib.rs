@@ -8,6 +8,7 @@ use nacho_boat_client::{host, lease, store};
 mod hydrate;
 
 mod manifest;
+mod repo;
 mod session;
 mod sizing;
 

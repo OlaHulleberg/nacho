@@ -51,10 +51,9 @@ pub(crate) fn names(dir: &File) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
     for item in at::Dir::read_from(dir)? {
         let item = item?;
-        let name = item
-            .file_name()
-            .to_str()
-            .map_err(|_| invalid("invalid name"))?;
+        let Ok(name) = item.file_name().to_str() else {
+            continue;
+        };
         if !matches!(name, "." | "..") {
             names.push(name.to_owned())
         }
@@ -318,6 +317,9 @@ impl Apply {
         let mut dirs = vec![String::new()];
         while let Some(dir) = dirs.pop() {
             for rel in self.fs_list(&dir)? {
+                if rel == ".git" || rel.ends_with("/.git") {
+                    continue;
+                }
                 let prefix = format!("{rel}/");
                 let needed = m
                     .entries
@@ -326,7 +328,7 @@ impl Apply {
                     .is_some_and(|(k, _)| k.starts_with(&prefix));
                 if !needed && !m.entries.contains_key(&rel) {
                     self.fs_delete(&rel)?;
-                } else if self.fs_stat(&rel)?.kind == EntryKind::Dir
+                } else if self.fs_stat(&rel).is_ok_and(|s| s.kind == EntryKind::Dir)
                     && (needed
                         || m.entries
                             .get(&rel)
@@ -336,6 +338,13 @@ impl Apply {
                 }
             }
         }
+        self.apply_manifest_entries(cas, m)
+    }
+    pub fn overlay_manifest(&self, cas: &Cas, m: &Manifest) -> io::Result<()> {
+        self.verify_manifest(cas, m)?;
+        self.apply_manifest_entries(cas, m)
+    }
+    fn apply_manifest_entries(&self, cas: &Cas, m: &Manifest) -> io::Result<()> {
         for (rel, e) in &m.entries {
             self.install(cas, rel, e)?;
         }

@@ -2,16 +2,13 @@ use nacho_contracts::workspace::*;
 use nacho_workspace::WorkspaceEngine;
 use serde_json::{Value, from_value, json, to_value};
 use std::{
-    env, fs,
-    io::{self, Write},
+    env, fs, io,
     net::Shutdown,
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
-        process::CommandExt,
     },
     path::PathBuf,
-    process::{Command, Stdio},
     time::Duration,
 };
 
@@ -31,7 +28,11 @@ fn rpc(e: &mut WorkspaceEngine, method: &str, q: Value) -> io::Result<Value> {
             if a.epoch < e.manifest().epoch {
                 return Err(io::Error::other("stale_epoch"));
             }
-            Ok(to_value(e.attach(a.epoch, a.seed_manifest)?)?)
+            Ok(to_value(e.attach_with_mode(
+                a.epoch,
+                a.seed_manifest,
+                a.overlay,
+            )?)?)
         }
         "commit" => {
             let c: WorkspaceCommitReq = from_value(q)?;
@@ -54,53 +55,46 @@ fn rpc(e: &mut WorkspaceEngine, method: &str, q: Value) -> io::Result<Value> {
         _ => e.fs_rpc(method, q),
     }
 }
+
+fn read_boot_id() -> String {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .map(|s| s.trim().to_owned())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 struct Paths {
     root: PathBuf,
     meta: PathBuf,
 }
+
 impl Paths {
     fn socket(&self) -> PathBuf {
         self.meta.join("owner.sock")
     }
-    fn connect(&self) -> io::Result<UnixStream> {
+
+    fn retire_legacy_daemon(&self) {
         let socket = self.socket();
-        if let Ok(s) = UnixStream::connect(&socket) {
-            return Ok(s);
+        if !socket.exists() {
+            return;
         }
-        let lock = fs::File::options()
-            .append(true)
-            .create(true)
-            .open(self.meta.join("startup"))?;
-        lock.lock()?;
-        if let Ok(s) = UnixStream::connect(&socket) {
-            return Ok(s);
+        if let Ok(stream) = UnixStream::connect(&socket) {
+            let _ = fs::remove_file(&socket);
+            let _ = stream.shutdown(Shutdown::Both);
+        } else {
+            let _ = fs::remove_file(&socket);
         }
-        let mut child = Command::new(env::current_exe()?)
-            .arg("--workspace")
-            .arg(&self.root)
-            .arg("--meta")
-            .arg(&self.meta)
-            .arg("serve")
-            .process_group(0)
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        for _ in 0..3000 {
-            if let Ok(s) = UnixStream::connect(&socket) {
-                return Ok(s);
-            }
-            if child.try_wait()?.is_some() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Err(io::Error::other("owner unavailable"))
     }
+
+    fn run_direct(&self, method: &str, q: Value) -> io::Result<Value> {
+        self.retire_legacy_daemon();
+        let mut engine = WorkspaceEngine::open_direct(&self.root, &self.meta, read_boot_id())?;
+        rpc(&mut engine, method, q)
+    }
+
     fn serve(&self) -> io::Result<()> {
-        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-        let mut engine = WorkspaceEngine::open(&self.root, &self.meta, boot.trim().into())?;
+        let mut engine = WorkspaceEngine::open(&self.root, &self.meta, read_boot_id())?;
         let socket = self.socket();
         let _ = fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket)?;
@@ -117,6 +111,7 @@ impl Paths {
         Ok(())
     }
 }
+
 fn handle(
     engine: &mut WorkspaceEngine,
     s: &mut UnixStream,
@@ -128,6 +123,7 @@ fn handle(
     }
     rpc(engine, &method, q)
 }
+
 fn main() -> io::Result<()> {
     let mut args = env::args().skip(1);
     let mut root = PathBuf::from("/home/user/workspace");
@@ -137,7 +133,10 @@ fn main() -> io::Result<()> {
             Some("--version") => {
                 println!(
                     "{}",
-                    json!({"version":env!("CARGO_PKG_VERSION"),"capabilities":["workspace_v2"]})
+                    json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "capabilities": ["workspace_v2", "direct_rpc_v1", "baseline_overlay_v1"]
+                    })
                 );
                 return Ok(());
             }
@@ -174,16 +173,13 @@ fn main() -> io::Result<()> {
     }
     launch(paths, action)
 }
+
 fn launch(paths: Paths, action: Option<String>) -> io::Result<()> {
     let Some(method) = action else {
         return paths.serve();
     };
     let q: Value = serde_json::from_reader(io::stdin())?;
-    let mut stream = paths.connect()?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    stream.write_all(&serde_json::to_vec(&(&paths.root, method, q))?)?;
-    stream.shutdown(Shutdown::Write)?;
-    let reply: Result<Value, String> = serde_json::from_reader(stream)?;
-    println!("{}", reply.map_err(io::Error::other)?);
+    let reply = paths.run_direct(&method, q)?;
+    println!("{reply}");
     Ok(())
 }

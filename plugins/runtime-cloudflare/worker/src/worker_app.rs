@@ -554,6 +554,7 @@ pub struct NachoSessionDo {
     automations: Arc<nacho_automations::AutomationsNativePlugin>,
     kernel: Rc<std::cell::OnceCell<Kernel>>,
     exec: Rc<std::cell::OnceCell<Arc<CfExecRouterPlugin>>>,
+    session_gates: crate::exec_cf::SessionGates,
     boot: Rc<LeaseLock>,
     alarms: Arc<alarm::Owner>,
     resume_inflight: Rc<RefCell<BTreeSet<String>>>,
@@ -824,7 +825,7 @@ impl NachoSessionDo {
             .exec
             .get()
             .ok_or_else(|| KernelError::plugin("unavailable", "No workspace"))?;
-        let _owner = exec.lock_owner().await;
+        let _owner = exec.lock_session(session_id).await;
         let device = req
             .headers()
             .get("x-nacho-device-id")
@@ -917,7 +918,7 @@ impl NachoSessionDo {
                 let sql = self.state.storage().sql();
                 self.ensure_fast_tables(&sql)?;
                 let mut head = workspace_commit::head(&sql, session_id)?;
-                let db = worker::send::SendWrapper::new(self.state.storage());
+                let db = crate::workspace_broker::Store::new(self.state.storage());
                 head["owner"] = json!(
                     crate::workspace_broker::status(&db, session_id)
                         .map_err(|e| KernelError::plugin("workspace_sync", e))?
@@ -984,7 +985,6 @@ impl NachoSessionDo {
         let Some(exec) = self.exec.get() else {
             return Ok(None);
         };
-        let _guard = exec.lock_owner().await;
         let cursor = query_str(url, "epoch")
             .and_then(|v| v.parse().ok())
             .zip(query_str(url, "seq").and_then(|v| v.parse().ok()));
@@ -1631,6 +1631,7 @@ impl DurableObject for NachoSessionDo {
             automations,
             kernel: Default::default(),
             exec: Default::default(),
+            session_gates: crate::exec_cf::SessionGates::default(),
             boot: Rc::new(LeaseLock::default()),
             alarms,
             resume_inflight: Rc::new(RefCell::new(BTreeSet::new())),

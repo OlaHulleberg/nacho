@@ -85,9 +85,16 @@ impl Fixture {
         if self.dir.path().join("owner").exists() {
             command.env("NACHO_WORKSPACED_BIN", self.dir.path().join("owner"));
         }
+        let mapped_env = env.iter().map(|(k, v)| {
+            (
+                k.as_str(),
+                v.replace(WORKSPACE_ROOT, root.to_str().unwrap())
+                    .replace("/home/user/.nacho", &format!("{dir}/meta")),
+            )
+        });
         command
             .env("PATH", std::env::var_os("PATH").unwrap())
-            .envs(env.iter());
+            .envs(mapped_env);
         command.current_dir(root);
         let out = command.args(["-c", &script]).output().unwrap();
         Ok(
@@ -297,4 +304,80 @@ fn aliases_report_unattached_then_recover_disk_edits() {
     assert_eq!(after["epoch"], 1);
     assert_eq!(after["head_seq"], f.session.lock().unwrap()["owner_seq"]);
     assert!(after["head_seq"].as_u64().unwrap() > before["head_seq"].as_u64().unwrap());
+}
+
+fn init_bare_repo(bare: &std::path::Path, seed: &std::path::Path) {
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.test")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.test")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    fs::create_dir_all(bare).unwrap();
+    fs::create_dir_all(seed).unwrap();
+    run_git(bare, &["init", "--bare", "--initial-branch=main"]);
+    run_git(seed, &["init", "--initial-branch=main"]);
+    fs::write(seed.join("README.md"), "hydrated\n").unwrap();
+    run_git(seed, &["add", "README.md"]);
+    run_git(seed, &["commit", "-m", "init"]);
+    run_git(seed, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    run_git(seed, &["push", "origin", "main"]);
+}
+
+#[test]
+fn boat_normalizes_home_and_hydrates_git_repo_when_bound() {
+    let mut synthetic = BTreeMap::from([("HOME".to_owned(), "/workspace".to_owned())]);
+    assert_eq!(
+        hydrate::merged_env(&synthetic, None)
+            .get("HOME")
+            .map(String::as_str),
+        Some("/home/user")
+    );
+    synthetic.insert("HOME".to_owned(), "/tmp/custom".to_owned());
+    assert_eq!(
+        hydrate::merged_env(&synthetic, None)
+            .get("HOME")
+            .map(String::as_str),
+        Some("/tmp/custom")
+    );
+    let f = Fixture::new();
+    let bare = f.dir.path().join("origin.git");
+    init_bare_repo(&bare, &f.dir.path().join("seed"));
+    let hydration = nacho_contracts::exec::RepoHydration {
+        remote_url: Some(bare.to_string_lossy().into_owned()),
+        branch: Some("main".to_owned()),
+        ..Default::default()
+    };
+    let env = hydrate::merged_env(&BTreeMap::new(), None);
+    assert!(
+        block_on(crate::repo::ensure_hydrated(
+            &f,
+            &busy_config(),
+            "vm",
+            Some(&hydration),
+            &env,
+        ))
+        .unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(f.dir.path().join("workspace/README.md")).unwrap(),
+        "hydrated\n"
+    );
+    assert!(f.dir.path().join("workspace/.git").is_dir());
+    assert!(
+        !block_on(crate::repo::ensure_hydrated(
+            &f,
+            &busy_config(),
+            "vm",
+            Some(&hydration),
+            &env,
+        ))
+        .unwrap()
+    );
 }

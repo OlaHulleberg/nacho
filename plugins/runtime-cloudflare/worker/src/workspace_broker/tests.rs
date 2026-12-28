@@ -247,3 +247,24 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn session_gates_allow_sibling_concurrency_and_serialize_same_session() -> Result<()> {
+    use futures_util::FutureExt;
+    let gates = SessionGates::default();
+    let g_root = gates.lock("root").now_or_never().ok_or("root unlocked")?;
+    let g_child = gates
+        .lock("isolated-child")
+        .now_or_never()
+        .ok_or("sibling session blocked")?;
+    let mut blocked = Box::pin(gates.lock("root"));
+    assert!(blocked.as_mut().now_or_never().is_none());
+    drop(g_root);
+    let g_root2 = blocked
+        .as_mut()
+        .now_or_never()
+        .ok_or("root gate did not release")?;
+    drop(g_root2);
+    drop(g_child);
+    Ok(())
+}

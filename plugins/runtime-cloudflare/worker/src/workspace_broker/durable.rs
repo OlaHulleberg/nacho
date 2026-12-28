@@ -1,11 +1,34 @@
 use super::*;
 use crate::container_cf::{workspace_blob, workspace_call};
-use nacho_contracts::exec::{ExecRequest, ExecResult};
+use nacho_contracts::exec::{ExecRequest, ExecResult, RepoHydration};
+use nacho_contracts::services;
+use nacho_contracts::workspace_git::{SandboxTarget, WorkspaceGitAccessReq, WorkspaceGitAccessRes};
 use nacho_kernel::{Context, Payload};
 use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use worker::{Env, Storage, send::SendWrapper};
 
-pub(crate) type Store = SendWrapper<Storage>;
+pub(crate) struct Store {
+    storage: SendWrapper<Storage>,
+    tables_ready: Arc<AtomicBool>,
+}
+
+impl Store {
+    pub(crate) fn new(storage: Storage) -> Self {
+        Self {
+            storage: SendWrapper::new(storage),
+            tables_ready: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn sql(&self) -> worker::SqlStorage {
+        self.storage.sql()
+    }
+}
+
 fn query_sql(sql_store: &worker::SqlStorage, sql: &str, args: &[&str]) -> Result<Vec<String>> {
     #[derive(Deserialize)]
     struct Row {
@@ -22,14 +45,26 @@ fn query_sql(sql_store: &worker::SqlStorage, sql: &str, args: &[&str]) -> Result
 }
 impl Database for Store {
     fn query(&self, sql: &str, args: &[&str]) -> Result<Vec<String>> {
-        query_sql(&self.sql(), sql, args)
+        query_sql(&self.storage.sql(), sql, args)
     }
     fn atomic<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
-        self.transaction_sync(|| f().map_err(worker::Error::RustError))
+        self.ensure_tables()?;
+        self.storage
+            .transaction_sync(|| f().map_err(worker::Error::RustError))
             .map_err(err)
     }
     fn now(&self) -> u64 {
         js_sys::Date::now() as u64
+    }
+    fn ensure_tables(&self) -> Result<()> {
+        if self.tables_ready.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        for sql in SCHEMA_SQL {
+            self.query(sql, &[])?;
+        }
+        self.tables_ready.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }
 pub(crate) fn status(db: &Store, id: &str) -> Result<Status> {
@@ -197,9 +232,164 @@ fn summarize(out: &mut ExecResult, c: &WorkspaceChange, blobs: &Blobs) {
     }
 }
 
-pub(crate) async fn attach_container(db: &Store, env: &Env, id: &str) -> Result<u64> {
+fn load_repo_hydration(db: &Store, id: &str) -> Option<RepoHydration> {
+    crate::storage_do::read_kv::<RepoHydration>(&db.sql(), "repo_hydration", id)
+        .ok()
+        .flatten()
+}
+
+fn has_git_binding(db: &Store, id: &str) -> bool {
+    crate::git_cf::db::Db::from_sql(db.sql())
+        .load_binding_for_workspace(id)
+        .ok()
+        .flatten()
+        .is_some()
+}
+
+fn has_repo_source(hydration: Option<&RepoHydration>, bound: bool) -> bool {
+    bound
+        || hydration.is_some_and(|h| {
+            h.bundle_base64
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                || h.remote_url
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+}
+
+async fn mint_hydrate_handle(
+    db: &Store,
+    ctx: &Context,
+    workspace_id: &str,
+    logical_id: &str,
+) -> Option<String> {
+    let payload = json!({
+        "session_id": workspace_id,
+        "workspace_session_id": workspace_id,
+        "root_session_id": crate::worker_app::turns::session_root(&db.sql(), logical_id),
+        "logical_session_id": logical_id,
+        "kind": "user",
+        "scope_read": true,
+        "scope_intent": false,
+        "deadline_ms": 180_000,
+    });
+    let out = ctx
+        .call_service(services::WORKSPACE_GIT, "mint_handle", Payload::json(&payload).ok()?)
+        .await
+        .ok()?;
+    let value: Value = out.parse_json().ok()?;
+    value["handle"]
+        .as_str()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_owned)
+}
+
+async fn finish_hydrate_handle(ctx: &Context, handle: &str) {
+    if let Ok(req) = Payload::json(&json!({ "handle": handle })) {
+        let _ = ctx.call_service(services::WORKSPACE_GIT, "finish_git", req).await;
+    }
+}
+
+pub(crate) struct ContainerAttachCtx<'a> {
+    pub ctx: Option<&'a Context>,
+    pub hydration: Option<&'a RepoHydration>,
+    pub logical_id: &'a str,
+    pub boot_id: Option<&'a str>,
+}
+
+async fn redeem_container_git(
+    db: &Store,
+    ctx: &Context,
+    id: &str,
+    attach: &ContainerAttachCtx<'_>,
+) -> Option<(String, BTreeMap<String, String>, Value)> {
+    let handle = mint_hydrate_handle(db, ctx, id, attach.logical_id).await?;
+    let begin_req = WorkspaceGitAccessReq {
+        session_id: id.to_owned(),
+        root_session_id: String::new(),
+        handle: handle.clone(),
+        logical_session_id: Some(attach.logical_id.to_owned()),
+        invocation: None,
+        target: SandboxTarget {
+            provider_id: "cloudflare".to_owned(),
+            provider_service: "service.sandbox.cloudflare".to_owned(),
+            instance_id: id.to_owned(),
+            instance_generation: 1,
+            boot_id: attach.boot_id.map(str::to_owned),
+        },
+    };
+    let mut env_vars = BTreeMap::new();
+    let mut helper = Value::Null;
+    if let Ok(payload) = Payload::json(&begin_req)
+        && let Ok(out) = ctx
+            .call_service(services::WORKSPACE_GIT, "begin_git", payload)
+            .await
+        && let Ok(access) = out.parse_json::<WorkspaceGitAccessRes>()
+    {
+        env_vars = access.env;
+        if !access.helper_version.trim().is_empty() && !access.helper_source.is_empty() {
+            helper = json!({"version": access.helper_version, "source": access.helper_source});
+        }
+    }
+    Some((handle, env_vars, helper))
+}
+
+async fn hydrate_container_repo(
+    db: &Store,
+    env: &Env,
+    id: &str,
+    attach: &ContainerAttachCtx<'_>,
+) -> Result<bool> {
+    let stored = load_repo_hydration(db, id);
+    let hydration = attach.hydration.or(stored.as_ref());
+    if !has_repo_source(hydration, has_git_binding(db, id)) {
+        return Ok(false);
+    }
+    let redeemed = match attach.ctx {
+        Some(ctx) => redeem_container_git(db, ctx, id, attach).await,
+        None => None,
+    };
+    let (handle, env_vars, helper) = match redeemed {
+        Some((h, e, hp)) => (Some(h), e, hp),
+        None => (None, BTreeMap::new(), Value::Null),
+    };
+    let body = json!({
+        "remote_url": hydration.and_then(|h| h.remote_url.clone()),
+        "branch": hydration.and_then(|h| h.branch.clone()),
+        "commit": hydration.and_then(|h| h.commit.clone()),
+        "bundle_base64": hydration.and_then(|h| h.bundle_base64.clone()),
+        "patch": hydration.and_then(|h| h.patch.clone()),
+        "env": env_vars,
+        "helper": helper,
+    });
+    let res: Result<Value> = workspace_call(env, id, "hydrate-repo", body).await;
+    if let (Some(ctx), Some(h)) = (attach.ctx, handle.as_deref()) {
+        finish_hydrate_handle(ctx, h).await;
+    }
+    Ok(res.ok().is_some_and(|v| v["hydrated"] == true))
+}
+
+pub(crate) async fn attach_container(
+    db: &Store,
+    env: &Env,
+    id: &str,
+    attach: &ContainerAttachCtx<'_>,
+) -> Result<u64> {
     let b = Broker { db, id };
+    let state = b.ensure_state()?;
     let info: WorkspaceInfo = workspace_call(env, id, "info", json!({})).await?;
+    let already_bound = state.owner_kind == "container"
+        && state.owner_instance_id.as_deref() == Some(id)
+        && state.epoch == info.epoch
+        && info.head_seq >= state.head_seq;
+    let migration = info.epoch == 0 && info.head_seq > 0 && state.mirror_seq == 0;
+    let hydrated = if !already_bound && !migration {
+        hydrate_container_repo(db, env, id, attach).await?
+    } else {
+        false
+    };
     let owner = Owner {
         kind: "container",
         instance: id,
@@ -209,7 +399,6 @@ pub(crate) async fn attach_container(db: &Store, env: &Env, id: &str) -> Result<
         return Ok(info.epoch);
     };
     let epoch = m.epoch;
-    let migration = info.epoch == 0 && info.head_seq > 0 && m.seq == 0;
     let seed = if migration {
         None
     } else {
@@ -230,7 +419,7 @@ pub(crate) async fn attach_container(db: &Store, env: &Env, id: &str) -> Result<
         env,
         id,
         "attach",
-        json!({"epoch":epoch,"seed_manifest":seed}),
+        json!({"epoch":epoch,"seed_manifest":seed,"overlay":hydrated}),
     )
     .await?;
     if attached.epoch != epoch || b.status()?.epoch != epoch {
@@ -299,6 +488,43 @@ async fn boat_call<T: DeserializeOwned>(
         .await?
         .parse_json()
 }
+struct BoatSeedTarget<'a> {
+    state: &'a Status,
+    instance: &'a str,
+    info: &'a WorkspaceInfo,
+    legacy_hydrated: bool,
+    supports_overlay: bool,
+    hydration: Option<&'a RepoHydration>,
+    logical_id: &'a str,
+}
+
+async fn hydrate_boat_repo(
+    db: &Store,
+    ctx: &Context,
+    id: &str,
+    hydration: Option<&RepoHydration>,
+    logical_id: &str,
+) -> std::result::Result<bool, nacho_kernel::KernelError> {
+    let stored = load_repo_hydration(db, id);
+    let effective = hydration.or(stored.as_ref());
+    let bound = has_git_binding(db, id);
+    if !has_repo_source(effective, bound) {
+        return Ok(false);
+    }
+    let handle = mint_hydrate_handle(db, ctx, id, logical_id).await;
+    let body = json!({
+        "hydration": effective,
+        "git_handle": handle,
+        "logical_session_id": logical_id,
+    });
+    let res: std::result::Result<Value, nacho_kernel::KernelError> =
+        boat_call(ctx, id, "hydrate_repo", body).await;
+    if let Some(h) = handle.as_deref() {
+        finish_hydrate_handle(ctx, h).await;
+    }
+    Ok(res?["hydrated"] == true)
+}
+
 pub(crate) async fn prepare_boat(
     db: &Store,
     ctx: &Context,
@@ -332,42 +558,83 @@ pub(crate) async fn prepare_boat(
     let info: WorkspaceInfo =
         serde_json::from_value(ensured.clone()).map_err(|e| broker_err(e.to_string()))?;
     let legacy_hydrated = ensured["legacy_hydrated"] == true;
-    let epoch = seed_boat(&b, ctx, id, (&state, instance, &info, legacy_hydrated)).await?;
+    let supports_overlay = ensured["capabilities"]
+        .as_array()
+        .is_some_and(|caps| caps.iter().any(|c| c == "baseline_overlay_v1"));
+    let logical_id = req
+        .logical_session_id
+        .as_deref()
+        .unwrap_or(id);
+    let epoch = seed_boat(
+        &b,
+        ctx,
+        id,
+        BoatSeedTarget {
+            state: &state,
+            instance,
+            info: &info,
+            legacy_hydrated,
+            supports_overlay,
+            hydration: req.hydration.as_ref(),
+            logical_id,
+        },
+    )
+    .await?;
     req.workspace_epoch = Some(epoch);
     Ok(())
+}
+
+async fn upload_boat_seed(
+    b: &Broker<'_, Store>,
+    ctx: &Context,
+    id: &str,
+    m: Manifest,
+) -> std::result::Result<Manifest, nacho_kernel::KernelError> {
+    for key in m
+        .entries
+        .values()
+        .flat_map(keys)
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        let data = b.blob(key).map_err(broker_err)?;
+        let _: Value = boat_call(ctx, id, "blob/put", json!({"hash":key,"bytes":data})).await?;
+    }
+    Ok(m)
 }
 
 async fn seed_boat(
     b: &Broker<'_, Store>,
     ctx: &Context,
     id: &str,
-    target: (&Status, &str, &WorkspaceInfo, bool),
+    target: BoatSeedTarget<'_>,
 ) -> std::result::Result<u64, nacho_kernel::KernelError> {
-    let (state, instance, info, legacy_hydrated) = target;
+    let already_bound = target.state.owner_kind == "boat"
+        && target.state.owner_instance_id.as_deref() == Some(target.instance)
+        && target.state.epoch == target.info.epoch
+        && target.info.head_seq >= target.state.head_seq;
+    let migration = target.legacy_hydrated
+        && target.info.epoch == 0
+        && target.state.mirror_seq == 0
+        && target.state.epoch == 1
+        && target.state.owner_kind == "isolate";
+    let hydrated_before = if !already_bound && !migration && target.supports_overlay {
+        hydrate_boat_repo(b.db, ctx, id, target.hydration, target.logical_id).await?
+    } else {
+        false
+    };
     let owner = Owner {
         kind: "boat",
-        instance,
-        info,
+        instance: target.instance,
+        info: target.info,
     };
     let Some(m) = b.reserve(owner).map_err(broker_err)? else {
-        return Ok(info.epoch);
+        return Ok(target.info.epoch);
     };
     let epoch = m.epoch;
-    let migration =
-        legacy_hydrated && info.epoch == 0 && m.seq == 0 && state.epoch == 1 && state.owner_kind == "isolate";
     let seed = if migration {
         None
     } else {
-        for key in m
-            .entries
-            .values()
-            .flat_map(keys)
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            let data = b.blob(key).map_err(broker_err)?;
-            let _: Value = boat_call(ctx, id, "blob/put", json!({"hash":key,"bytes":data})).await?;
-        }
-        Some(m)
+        Some(upload_boat_seed(b, ctx, id, m).await?)
     };
     if b.status().map_err(broker_err)?.epoch != epoch {
         return Err(broker_err("owner fenced"));
@@ -376,7 +643,7 @@ async fn seed_boat(
         ctx,
         id,
         "attach",
-        json!({"epoch":epoch,"seed_manifest":seed}),
+        json!({"epoch":epoch,"seed_manifest":seed,"overlay":hydrated_before}),
     )
     .await?;
     if attached.epoch != epoch || b.status().map_err(broker_err)?.epoch != epoch {
@@ -385,12 +652,15 @@ async fn seed_boat(
     b.activate(
         Owner {
             kind: "boat",
-            instance,
+            instance: target.instance,
             info: &attached,
         },
         migration,
     )
     .map_err(broker_err)?;
+    if !migration && !target.supports_overlay {
+        let _ = hydrate_boat_repo(b.db, ctx, id, target.hydration, target.logical_id).await?;
+    }
     Ok(epoch)
 }
 

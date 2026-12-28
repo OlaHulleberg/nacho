@@ -17,6 +17,12 @@ impl Watch {
             ..Self::default()
         }
     }
+    pub fn inactive() -> Self {
+        Self::default()
+    }
+    pub fn is_active(&self) -> bool {
+        self.inner.is_some()
+    }
     pub fn add(&mut self, file: &File, path: &str) {
         let Some(i) = &self.inner else { return };
         let mask = WatchMask::CREATE
@@ -76,6 +82,12 @@ impl Watch {
 impl Watch {
     pub fn start() -> Self {
         Self::default()
+    }
+    pub fn inactive() -> Self {
+        Self::default()
+    }
+    pub fn is_active(&self) -> bool {
+        false
     }
     pub fn add(&mut self, _: &File, _: &str) {}
     pub fn poll(&mut self, _: &mut BTreeSet<String>) -> bool {

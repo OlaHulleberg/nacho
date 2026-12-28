@@ -227,6 +227,7 @@ mod wasm {
 
     pub struct ExecContext<'a> {
         pub broker: &'a crate::workspace_broker::Store,
+        pub gates: &'a crate::exec_cf::SessionGates,
         pub cwd: &'a str,
         pub env_vars: &'a BTreeMap<String, String>,
         pub git: Option<GitExecContext<'a>>,
@@ -587,7 +588,21 @@ mod wasm {
     ) -> Result<ExecResult, String> {
         let git = ctx.git.as_ref();
         let probe = select_probe(env, req, git).await?;
-        let epoch = crate::workspace_broker::attach_container(ctx.broker, env, &req.session_id).await?;
+        let attach_ctx = crate::workspace_broker::ContainerAttachCtx {
+            ctx: git.map(|g| g.ctx),
+            hydration: req.hydration.as_ref(),
+            logical_id: event_session_id,
+            boot_id: probe.boot_id.as_deref(),
+        };
+        let gate = ctx.gates.lock(&req.session_id).await;
+        let epoch = crate::workspace_broker::attach_container(
+            ctx.broker,
+            env,
+            &req.session_id,
+            &attach_ctx,
+        )
+        .await?;
+        drop(gate);
         let handoff = begin_access(git, &req.session_id, probe.boot_id.as_deref()).await?;
         let access = handoff.as_ref().map(|(_, res)| res);
         let target = StreamTarget {
@@ -600,6 +615,7 @@ mod wasm {
         let finish = finish_access(git, handoff).await;
         match (work, finish) {
             (Ok(mut result), Ok(finished)) => {
+                let _gate = ctx.gates.lock(&req.session_id).await;
                 if let Err(e) = crate::workspace_broker::commit_container(
                     ctx.broker,
                     env,

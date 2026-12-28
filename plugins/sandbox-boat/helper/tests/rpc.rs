@@ -62,3 +62,41 @@ fn round_trip() -> std::io::Result<()> {
     assert_eq!(fs::read_to_string(root.join("a"))?, "again");
     Ok(())
 }
+
+#[test]
+fn direct_rpc_recovers_stale_socket_and_non_utf8_files() -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let d = tempfile::tempdir()?;
+    let root = d.path().join("ws");
+    let meta = d.path().join("meta");
+    fs::create_dir_all(&root)?;
+    fs::create_dir_all(&meta)?;
+    fs::write(meta.join("owner.sock"), b"stale")?;
+    fs::write(root.join(OsStr::from_bytes(b"raw\xfe.bin")), b"bytes")?;
+    fs::write(root.join("clean.txt"), b"ok")?;
+    let mut p = Command::new(BIN)
+        .arg("--workspace")
+        .arg(&root)
+        .arg("--meta")
+        .arg(&meta)
+        .args(["rpc", "attach"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut input) = p.stdin.take() {
+        input.write_all(json!({"epoch":1,"overlay":true}).to_string().as_bytes())?;
+    }
+    let out = p.wait_with_output()?;
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let info: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(info["epoch"], 1);
+    assert_eq!(info["dirty_count"], 0);
+    assert!(!meta.join("owner.sock").exists());
+    Ok(())
+}

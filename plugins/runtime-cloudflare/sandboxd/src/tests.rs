@@ -50,7 +50,10 @@ async fn health_advertises_owner_and_exec_streams_output() {
     let (_dir, app) = new_test_app();
     let (status, health) = call_json(&app, Method::GET, "/health", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(health["capabilities"], json!(["workspace_v2"]));
+    assert_eq!(
+        health["capabilities"],
+        json!(["workspace_v2", "baseline_overlay_v1"])
+    );
     let (status, stream_val) = call_json(
         &app,
         Method::POST,

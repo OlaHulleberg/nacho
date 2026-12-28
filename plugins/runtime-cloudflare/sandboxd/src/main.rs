@@ -4,6 +4,7 @@ mod exec;
 mod gh_bridge;
 mod git_env;
 mod import;
+mod repo;
 mod state;
 mod storage;
 #[cfg(test)]
@@ -23,7 +24,7 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Serialize)]
 struct HealthRes {
-    capabilities: [&'static str; 1],
+    capabilities: [&'static str; 2],
     workspace_info: Option<nacho_workspace::rpc::WorkspaceInfo>,
     ok: bool,
     boot_id: String,
@@ -34,7 +35,7 @@ struct HealthRes {
 
 async fn health(State(state): State<AppState>) -> Json<HealthRes> {
     Json(HealthRes {
-        capabilities: ["workspace_v2"],
+        capabilities: ["workspace_v2", "baseline_overlay_v1"],
         workspace_info: workspace::info_for_health(state.clone()).await,
         ok: true,
         boot_id: state.boot_id.clone(),

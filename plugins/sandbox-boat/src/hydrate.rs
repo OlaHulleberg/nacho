@@ -23,6 +23,10 @@ pub(crate) struct BoatSessionState {
     pub workspace_v2_ready: bool,
     #[serde(default)]
     pub workspaced_version: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaced_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hydrated_repo: String,
     #[serde(default)]
     pub owner_epoch: u64,
     #[serde(default)]
@@ -155,16 +159,25 @@ fn conflicting_git_var(key: &str) -> bool {
         || key.starts_with("GIT_CONFIG_VALUE_")
 }
 
+fn normalize_home(env: &mut BTreeMap<String, String>) {
+    let invalid = env
+        .get("HOME")
+        .map(String::as_str)
+        .is_none_or(|home| home.trim().is_empty() || home.trim() == "/workspace");
+    if invalid {
+        env.insert("HOME".to_owned(), crate::manifest::BOAT_HOME.to_owned());
+    }
+}
+
 pub(crate) fn merged_env(
     base: &BTreeMap<String, String>,
     access: Option<&WorkspaceGitAccessRes>,
 ) -> BTreeMap<String, String> {
-    let Some(access) = access else {
-        return base.clone();
+    let Some(access) = access.filter(|a| !a.env.is_empty()) else {
+        let mut env = base.clone();
+        normalize_home(&mut env);
+        return env;
     };
-    if access.env.is_empty() {
-        return base.clone();
-    }
     let mediated = access.env.contains_key("NACHO_GIT_CAPABILITY");
     let mut env: BTreeMap<String, String> = base
         .iter()
@@ -182,6 +195,7 @@ pub(crate) fn merged_env(
             global.to_string_lossy().into_owned(),
         );
     }
+    normalize_home(&mut env);
     env
 }
 

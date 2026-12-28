@@ -420,7 +420,7 @@ async fn run_workspace_command<H: Host>(
     Ok(CommandOutput { command, delta })
 }
 
-fn helper_path_command(code: &str, env: &BTreeMap<String, String>) -> String {
+pub(crate) fn helper_path_command(code: &str, env: &BTreeMap<String, String>) -> String {
     let mut dirs = Vec::new();
     if let Some(helper) = env.get("NACHO_GIT_HELPER_PATH")
         && let Some(dir) = std::path::Path::new(helper).parent()
