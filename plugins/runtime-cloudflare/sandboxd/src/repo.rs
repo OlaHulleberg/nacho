@@ -63,10 +63,28 @@ impl Drop for StageDir {
     }
 }
 
+fn validate_source(req: &HydrateRepoReq) -> Result<(), Error> {
+    use nacho_contracts::exec::{hydration_branch, hydration_oid, hydration_remote};
+    let urls = [
+        req.remote_url.as_ref(),
+        req.env.get("NACHO_GIT_REMOTE_URL"),
+        req.env.get("NACHO_GIT_CANONICAL_URL"),
+    ];
+    if req.branch.as_deref().is_some_and(|s| !hydration_branch(s))
+        || req.commit.as_deref().is_some_and(|s| !hydration_oid(s))
+        || req.prerequisites.iter().any(|s| !hydration_oid(s))
+        || urls.into_iter().flatten().any(|url| !hydration_remote(url))
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid repository source".into()));
+    }
+    Ok(())
+}
+
 pub async fn hydrate_repo(
     State(state): State<AppState>,
     Json(req): Json<HydrateRepoReq>,
 ) -> Result<Json<Value>, Error> {
+    validate_source(&req)?;
     git_env::validate_env(&req.env)
         .and_then(|_| git_env::validate_helper(req.helper.as_ref()))
         .and_then(|_| git_env::install_helper(req.helper.as_ref(), &req.env))
@@ -109,6 +127,16 @@ async fn run_git(
     env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     let mut cmd = Command::new("/usr/bin/git");
+    #[cfg(test)]
+    if let Some(base) = dir.ancestors().find(|d| d.join("bare.git").is_dir()) {
+        cmd.args([
+            "-c",
+            &format!(
+                "url.{}.insteadOf=https://fixture.test/repo.git",
+                base.join("bare.git").display()
+            ),
+        ]);
+    }
     cmd.args(args).current_dir(dir);
     git_env::apply_env(&mut cmd, env);
     let out = cmd.output().await.map_err(|e| format!("git failed: {e}"))?;
@@ -197,9 +225,9 @@ async fn configure_origin(
             .await
             .is_ok()
         {
-            run_git(work, &["remote", "set-url", "origin", url], &req.env).await?;
+            run_git(work, &["remote", "set-url", "--", "origin", url], &req.env).await?;
         } else {
-            run_git(work, &["remote", "add", "origin", url], &req.env).await?;
+            run_git(work, &["remote", "add", "--", "origin", url], &req.env).await?;
         }
     } else if from_bundle {
         let _ = run_git(work, &["remote", "remove", "origin"], &req.env).await;
@@ -236,13 +264,19 @@ async fn configure_repo(
                 "--depth",
                 "50",
                 "--no-tags",
+                "--",
                 "origin",
                 &format!("refs/heads/{branch}"),
             ],
             &req.env,
         )
         .await?;
-        run_git(work, &["checkout", "-B", branch, "FETCH_HEAD"], &req.env).await?;
+        run_git(
+            work,
+            &["checkout", "-B", branch, "FETCH_HEAD", "--"],
+            &req.env,
+        )
+        .await?;
     } else {
         checkout_target(work, req).await?;
     }
@@ -288,7 +322,7 @@ impl<'a> HydrationPins<'a> {
             let spec = format!("{oid}:{name}");
             run_git(
                 self.work,
-                &["fetch", "--no-tags", "origin", &spec],
+                &["fetch", "--no-tags", "--", "origin", &spec],
                 &req.env,
             )
             .await?;
@@ -350,7 +384,7 @@ async fn import_bundle(pins: &mut HydrationPins<'_>, req: &HydrateRepoReq) -> Re
             .find(|(_, r)| *r == reference)
             .ok_or("Missing bundle ref")?
             .0;
-        run_git(work, &["checkout", "--detach", oid], &req.env).await?;
+        run_git(work, &["checkout", "--detach", oid, "--"], &req.env).await?;
         if reference != "HEAD" {
             run_git(work, &["update-ref", &reference, oid], &req.env).await?;
         }
@@ -386,21 +420,34 @@ async fn checkout_target(work: &Path, req: &HydrateRepoReq) -> Result<(), String
             .is_err()
             && run_git(
                 work,
-                &["fetch", "--depth", "50", "--no-tags", "origin", commit],
+                &[
+                    "fetch",
+                    "--depth",
+                    "50",
+                    "--no-tags",
+                    "--",
+                    "origin",
+                    commit,
+                ],
                 &req.env,
             )
             .await
             .is_err()
         {
-            run_git(work, &["fetch", "--no-tags", "origin", commit], &req.env).await?;
+            run_git(
+                work,
+                &["fetch", "--no-tags", "--", "origin", commit],
+                &req.env,
+            )
+            .await?;
         }
         if let Some(branch) = branch {
-            run_git(work, &["checkout", "-B", branch, commit], &req.env).await?;
+            run_git(work, &["checkout", "-B", branch, commit, "--"], &req.env).await?;
         } else {
-            run_git(work, &["checkout", "--detach", commit], &req.env).await?;
+            run_git(work, &["checkout", "--detach", commit, "--"], &req.env).await?;
         }
     } else if let Some(branch) = branch {
-        run_git(work, &["checkout", branch], &req.env).await?;
+        run_git(work, &["checkout", branch, "--"], &req.env).await?;
     }
     Ok(())
 }

@@ -3,7 +3,7 @@ async function execute(user, input, invoke, backend) {
   const stdout = [], stderr = [];
   const changes = Object.create(null);
   const removed = new Set();
-  let remaining = 1024 * 1024;
+  let remaining = 1024 * 1024 - 128;
   function charge(text) {
     remaining -= text.length * 3 + 8;
     if (remaining < 0) throw Error("JavaScript output limit exceeded");
@@ -15,8 +15,16 @@ async function execute(user, input, invoke, backend) {
     error: capture(stderr), warn: capture(stderr),
   };
   Object.setPrototypeOf(files, null);
+  function normalize(path) {
+    const name = String(path).replace(/^\/(?:home\/user\/)?workspace(?:\/|$)/, "");
+    if (name.startsWith("/") || /[\\\0]/.test(name) || name.split("/").includes("..")) {
+      throw Error("Invalid workspace path");
+    }
+    return name.split("/").filter(part => part && part !== ".").join("/");
+  }
   const load = (op, path) => request("fs:" + JSON.stringify([op, String(path)]));
   async function read(path) {
+    path = normalize(path);
     if (removed.has(path)) return null;
     if (Object.hasOwn(files, path)) return files[path];
     const text = await load("read", path);
@@ -27,18 +35,21 @@ async function execute(user, input, invoke, backend) {
     read: async path => (await read(path)) ?? "",
     exists: async path => (await read(path)) !== null,
     write(path, text) {
-      charge(String(path));
+      path = charge(normalize(path));
+      text = charge(String(text));
       removed.delete(path);
-      files[path] = changes[path] = charge(String(text));
+      files[path] = changes[path] = text;
     },
     remove(path) {
-      charge(String(path));
+      path = charge(normalize(path));
       delete files[path];
       delete changes[path];
       removed.add(path);
     },
     async list(prefix = "") {
-      prefix = String(prefix).replace(/^\/(?:home\/user\/)?workspace(?:\/|$)/, "").replace(/^(?:\.\/)+|^\.$/, "");
+      const slash = String(prefix).endsWith("/");
+      prefix = normalize(prefix);
+      if (prefix && slash) prefix += "/";
       const paths = new Set([...await load("list", prefix), ...Object.keys(files)]);
       return [...paths].filter(k => !removed.has(k) && k.startsWith(prefix)).sort();
     },
@@ -66,7 +77,8 @@ async function execute(user, input, invoke, backend) {
     if (value !== undefined) stdout.push(charge(String(value)));
   } catch (error) {
     exit = 1;
-    stderr.push(String(error));
+    try { stderr.push(charge(String(error))); }
+    catch { stderr.length = stdout.length = 0; stderr.push("JavaScript output limit exceeded"); }
   }
   return JSON.stringify({
     stdout: stdout.join("\n"), stderr: stderr.join("\n"),

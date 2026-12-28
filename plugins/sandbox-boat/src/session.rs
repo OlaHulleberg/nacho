@@ -60,6 +60,12 @@ pub(crate) async fn replace_vm(
     machine: &str,
 ) -> Result<BoatSessionState, HostError> {
     update(host, id, bound, |state| {
+        if state.workspace_v2_ready || state.owner_epoch != bound.owner_epoch {
+            return Err(HostError::new(
+                "boat_ownership",
+                "Workspace changed during replacement",
+            ));
+        }
         *state = BoatSessionState {
             sandbox_id: vm.to_owned(),
             machine_type: machine.to_owned(),

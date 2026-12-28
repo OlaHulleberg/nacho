@@ -455,6 +455,15 @@ where
     SelectFirst { left, right }
 }
 
+pub(crate) async fn bounded<T>(ms: u64, work: impl Future<Output = T>) -> Option<T> {
+    let work = std::pin::pin!(work);
+    let timeout = std::pin::pin!(sleep_ms(ms));
+    match select_first(work, timeout).await {
+        SelectEither::Left(result) => Some(result),
+        SelectEither::Right(()) => None,
+    }
+}
+
 pub async fn join_both<A, B>(left: A, right: B) -> (A::Output, B::Output)
 where
     A: Future,

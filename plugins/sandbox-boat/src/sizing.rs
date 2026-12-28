@@ -64,7 +64,6 @@ fn recent_grant(
     let now = lease::now_epoch_ms();
     let deadline = session.archive_after_ms?;
     let remaining = deadline.saturating_sub(now);
-    let target = tier_to_machine(req.compute_tier, &cfg.machine_type);
     if session.generation != cfg.generation
         || session.sandbox_id.is_empty()
         || session.planned_resize.is_some()
@@ -74,8 +73,9 @@ fn recent_grant(
                 .op_ttl_secs
                 .saturating_mul(750)
                 .max(req.policy.renew_interval_ms + 30_000)
-        || (req.compute_tier.is_some()
-            && machine_rank(target) > machine_rank(active_machine_type(session, cfg)))
+        || req
+            .compute_tier
+            .is_some_and(|tier| needs_resize(session, tier, cfg))
     {
         return None;
     }
@@ -87,6 +87,28 @@ fn recent_grant(
     })
 }
 
+fn replaceable(old: &BoatSessionState, cfg: &BoatConfig) -> bool {
+    !old.workspace_v2_ready && old.generation == cfg.generation && !old.sandbox_id.is_empty()
+}
+
+#[cfg(test)]
+#[test]
+fn replacement_requires_detached_current_generation() -> serde_json::Result<()> {
+    let cfg: BoatConfig = serde_json::from_value(json!({}))?;
+    let mut old = BoatSessionState {
+        sandbox_id: "vm".into(),
+        generation: cfg.generation,
+        ..Default::default()
+    };
+    assert!(replaceable(&old, &cfg));
+    old.workspace_v2_ready = true;
+    assert!(!replaceable(&old, &cfg));
+    old.workspace_v2_ready = false;
+    old.generation += 1;
+    assert!(!replaceable(&old, &cfg));
+    Ok(())
+}
+
 async fn replace_archiving<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,
@@ -96,8 +118,14 @@ async fn replace_archiving<H: Host>(
         .await?
         .ok_or_else(|| HostError::new("boat_missing", "Missing VM"))?;
     let scope = Scope::new(host, cfg, Some(req.session_id)).await?;
-    let cleared = session::replace_vm(host, req.session_id, &old, "", "").await?;
+    if !replaceable(&old, cfg) {
+        return Err(HostError::new(
+            "boat_ownership",
+            "Cannot replace an attached or stale workspace",
+        ));
+    }
     scope.discard(host, cfg, &old.sandbox_id).await?;
+    let cleared = session::replace_vm(host, req.session_id, &old, "", "").await?;
     let candidates = candidate_machines(
         tier_to_machine(req.compute_tier, &cfg.machine_type),
         &cfg.available_machine_types,
@@ -252,6 +280,9 @@ async fn reuse_active_session<H: Host>(
     } else {
         record.clone()
     };
+    if !client::is_active_state(&ready.state) {
+        return Err(HostError::new("boat_vm_not_ready", "Boat VM not running"));
+    }
     let current = effective_session_machine(&existing, &ready, cfg).to_owned();
     if existing.machine_type != current || existing.planned_resize.is_some() {
         existing = session::update(host, req.session_id, &existing, |state| {
@@ -287,8 +318,18 @@ async fn stop_before_resize<H: Host>(
     })
     .await?;
     let stopped = match client::stop_sandbox(host, cfg, &record.id).await {
-        Err(error) if nacho_boat_client::http::is_vm_in_use_error(&error) => return Ok(false),
-        other => other?,
+        Err(error) => {
+            session::update(host, req.session_id, existing, |s| {
+                s.planned_resize = None;
+                Ok(())
+            })
+            .await?;
+            if nacho_boat_client::http::is_vm_in_use_error(&error) {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(value) => value,
     };
     let _ = session::invalidate(host, req.session_id, existing).await;
     if stopped.is_some_and(|rec| lease::is_stopping_state(&rec.state)) {
@@ -397,8 +438,14 @@ async fn record_fallback_cap<H: Host>(
     }
 }
 
-pub(crate) fn needs_resize(state: &BoatSessionState, tier: ComputeTier) -> bool {
-    machine_rank(tier_to_machine(Some(tier), "small")) > machine_rank(&state.machine_type)
+pub(crate) fn needs_resize(state: &BoatSessionState, tier: ComputeTier, cfg: &BoatConfig) -> bool {
+    let choices = candidate_machines(
+        tier_to_machine(Some(tier), &cfg.machine_type),
+        &cfg.available_machine_types,
+    );
+    choices
+        .first()
+        .is_some_and(|target| machine_rank(target) > machine_rank(active_machine_type(state, cfg)))
 }
 
 fn is_tier_fallback_error(err: &HostError) -> bool {

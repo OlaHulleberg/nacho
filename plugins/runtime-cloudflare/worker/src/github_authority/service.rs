@@ -1057,7 +1057,12 @@ fn validate_relative_path(path: &str) -> Result<()> {
             .unwrap_or(path_part)
             .split('/')
             .skip(1)
-            .any(|segment| !path_segment_valid(segment))
+            .enumerate()
+            .any(|(idx, segment)| {
+                !path_segment_valid(segment)
+                    || (segment.to_ascii_lowercase().contains("%2f")
+                        && (idx < 3 || !path_part.starts_with("/repos/")))
+            })
     {
         return Err(invalid("Invalid GitHub API path."));
     }

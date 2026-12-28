@@ -230,6 +230,7 @@ async fn retire(host: &impl Host, input: Value) -> Result<Value, HostError> {
 }
 
 async fn workspace_binding(host: &impl Host, input: &Value) -> Result<Value, HostError> {
+    let cfg = require_config(host).await?;
     let tier = input
         .get("compute_tier")
         .cloned()
@@ -242,7 +243,7 @@ async fn workspace_binding(host: &impl Host, input: &Value) -> Result<Value, Hos
         .filter(|s| s.workspace_v2_ready)
         .map_or(Value::Null, |s| {
             json!({
-                "resize":tier.is_some_and(|t|sizing::needs_resize(&s,t)),
+                "resize":tier.is_some_and(|t|sizing::needs_resize(&s,t,&cfg)),
                 "instance_id": s.sandbox_id,
                 "epoch": s.owner_epoch,
                 "boot_id": s.owner_boot,
@@ -281,9 +282,9 @@ pub(super) async fn dispatch(
         == Some(Value::Bool(true));
     let rpc = rpc_method(method)?;
     if internal && matches!(rpc, "commit" | "changes" | "blob/get" | "fs/git_export") {
-        return dispatch_rpc(&HandoffHost(host), rpc, input).await;
+        return dispatch_rpc(host, rpc, input, true).await;
     }
-    dispatch_rpc(host, rpc, input).await
+    dispatch_rpc(host, rpc, input, false).await
 }
 
 struct HandoffHost<'a, H>(&'a H);
@@ -294,7 +295,13 @@ impl<H: Host> Host for HandoffHost<'_, H> {
         method: &'a str,
         mut input: Value,
     ) -> crate::host::HostFuture<'a, Result<Value, HostError>> {
-        if service == services::HTTP && method == "request" {
+        if service == services::HTTP
+            && method == "request"
+            && input["method"] == "POST"
+            && input["url"]
+                .as_str()
+                .is_some_and(|u| u.ends_with("/commands"))
+        {
             input["headers"]["x-nacho-idle-handoff"] = json!("1");
         }
         self.0.call(service, method, input)
@@ -308,17 +315,50 @@ impl<H: Host> Host for HandoffHost<'_, H> {
     }
 }
 
-async fn dispatch_rpc(host: &impl Host, rpc: &str, input: Value) -> Result<Value, HostError> {
+async fn idle_rpc(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    id: &str,
+    session: &BoatSessionState,
+    call: (&str, Value),
+) -> Result<Value, HostError> {
+    let scope = nacho_boat_client::ownership::Scope::new(host, cfg, Some(id)).await?;
+    let vm = &session.sandbox_id;
+    if !session.workspace_v2_ready
+        || !scope
+            .inspect(host, cfg, vm)
+            .await?
+            .is_some_and(|r| client::is_active_state(&r.state))
+    {
+        return Err(HostError::new(
+            "boat_vm_not_ready",
+            "Cannot retire an inactive VM",
+        ));
+    }
+    workspace_rpc_v2(&HandoffHost(host), cfg, vm, call.0, call.1).await
+}
+
+async fn dispatch_rpc(
+    host: &impl Host,
+    rpc: &str,
+    input: Value,
+    idle: bool,
+) -> Result<Value, HostError> {
     let id = input["session_id"].as_str().unwrap_or_default().to_owned();
     let mut cfg = require_config(host).await?;
-    store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &id)
+    let session = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &id)
         .await?
         .filter(|s| {
             s.generation == cfg.generation
                 && (s.workspace_v2_ready || !s.workspaced_version.is_empty())
         })
         .ok_or_else(|| HostError::new("workspace_unavailable", "Owner not attached"))?;
-    let (session, mut result) = run_live_rpc(host, &mut cfg, &id, rpc, input).await?;
+    let (session, mut result) = if idle {
+        let result = idle_rpc(host, &cfg, &id, &session, (rpc, input)).await?;
+        (session, result)
+    } else {
+        run_live_rpc(host, &mut cfg, &id, rpc, input).await?
+    };
     if let Some(seq) = result["journal"]["head_seq"].as_u64() {
         advance_owner(host, &id, &session, seq).await?;
     }

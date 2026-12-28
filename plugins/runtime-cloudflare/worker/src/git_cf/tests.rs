@@ -55,7 +55,7 @@ fn mint(
     };
     let (handle, _) = match db.load_binding(session).unwrap() {
         Some(binding) => db.create_pending_invocation(pending, &binding),
-        None => db.create_unbound_invocation(pending),
+        None => db.create_unbound_invocation(pending, (7, 3)),
     }
     .unwrap();
     let (row, capability) = db
@@ -107,10 +107,18 @@ fn sandbox_capability_pins_only_the_child_workspace() {
     assert_eq!(row.root_session_id, "parent");
     assert_eq!(row.workspace_session_id, "child");
     let before_expiry = row.deadline_ms as i64 - 1;
-    let renewed = db.verify_or_renew_capability(&capability, before_expiry).unwrap().0;
+    let renewed = db
+        .verify_or_renew_capability(&capability, before_expiry, (7, 3))
+        .unwrap()
+        .0;
     assert!(renewed.deadline_ms > row.deadline_ms);
     db.close_invocation(&capability, before_expiry + 1).unwrap();
-    assert_eq!(db.verify_or_renew_capability(&capability, before_expiry + 2).unwrap_err().status, 403);
+    assert_eq!(
+        db.verify_or_renew_capability(&capability, before_expiry + 2, (7, 3))
+            .unwrap_err()
+            .status,
+        403
+    );
     let binding = binding.unwrap();
     assert_eq!(binding.session_id, "child");
     assert_eq!(binding.instance_id, "child");
@@ -129,14 +137,20 @@ fn capability_is_single_audience_bound_and_expires() {
     assert!(valid_capability_shape(&capability));
     assert_ne!(capability, handle);
     assert_ne!(capability_digest(&capability), capability_digest(&handle));
-    assert!(constant_time_equal(&capability_digest(&capability), &capability_digest(&capability)));
+    assert!(constant_time_equal(
+        &capability_digest(&capability),
+        &capability_digest(&capability)
+    ));
     let stored = db
         .rows(
             "SELECT capability_digest FROM git_invocation WHERE invocation_id=?",
             vec![json!(invocation_id)],
         )
         .unwrap();
-    assert_eq!(stored[0]["capability_digest"], capability_digest(&capability));
+    assert_eq!(
+        stored[0]["capability_digest"],
+        capability_digest(&capability)
+    );
     let (inv, binding) = db.verify_capability(&capability, 20).unwrap();
     assert_eq!(inv.invocation_id, invocation_id);
     assert_eq!(binding.unwrap().owner, "octocat");
@@ -151,7 +165,12 @@ fn capability_is_single_audience_bound_and_expires() {
     }
     let wrong = format!("ngit1_{}", "a".repeat(64));
     assert_eq!(db.verify_capability(&wrong, 20).unwrap_err().status, 403);
-    assert_eq!(db.verify_or_renew_capability(&capability, 2000).unwrap_err().status, 403);
+    assert_eq!(
+        db.verify_or_renew_capability(&capability, 2000, (7, 3))
+            .unwrap_err()
+            .status,
+        403
+    );
 }
 
 #[test]
@@ -255,8 +274,16 @@ fn github_cli_repo_policy_paths_decode_and_reject_encoded_traversal() {
 fn unbound_grants_cannot_renew_after_credentials_change() {
     let db = memory();
     let (_, capability, _) = mint(&db, ("session", "session"), "user", None, 1);
+    assert!(
+        db.verify_or_renew_capability(&capability, 2, (7, 3))
+            .is_ok()
+    );
+    assert!(
+        db.verify_or_renew_capability(&capability, 3, (7, 4))
+            .is_err()
+    );
     assert_eq!(
-        db.verify_or_renew_capability(&capability, 2)
+        db.verify_or_renew_capability(&capability, 4, (8, 3))
             .unwrap_err()
             .status,
         403

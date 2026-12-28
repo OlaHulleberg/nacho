@@ -46,6 +46,23 @@ if [ -f {} ]; then printf file; elif [ ! -e {} ]; then printf absent; else exit 
     }
 }
 
+fn matches_baseline(local: &Stamp, base: &Stamp) -> bool {
+    local.sha256 == base.sha256
+        && (local.mode.is_none() || base.mode.is_none() || local.mode == base.mode)
+}
+
+#[cfg(test)]
+#[test]
+fn legacy_receipts_do_not_report_spurious_permission_changes() {
+    let executable = Stamp::with_mode("file", Some(0o755));
+    assert!(matches_baseline(&executable, &Stamp::new("file")));
+    assert!(!matches_baseline(&executable, &Stamp::new("old")));
+    assert!(!matches_baseline(
+        &executable,
+        &Stamp::with_mode("file", Some(0o644))
+    ));
+}
+
 async fn preflight<H: Host>(
     host: &H,
     root: &str,
@@ -64,7 +81,10 @@ async fn preflight<H: Host>(
         let base = receipt.files.get(path);
         if local.is_some()
             && local.as_ref().map(|s| &s.sha256) != incoming.as_ref().map(|s| &s.sha256)
-            && local.as_ref() != base
+            && !local
+                .as_ref()
+                .zip(base)
+                .is_some_and(|(a, b)| matches_baseline(a, b))
         {
             let backup = format!(".nacho/conflicts/local/{ts}/{path}");
             if current(host, root, &backup).await?.is_some() {
@@ -115,6 +135,8 @@ pub(crate) async fn pull_changes<H: Host>(
     payload
         .deleted_files
         .retain(|path| receipt.files.contains_key(path));
+    payload.deleted_files.sort();
+    payload.deleted_files.dedup();
     let cursor = payload.cursor.take();
     let (applied, deleted) = apply_changes(host, &project.root_path, &mut receipt, payload).await?;
     if let Some(cursor) = cursor {
@@ -141,10 +163,6 @@ async fn apply_changes(
     let mut expected = preflight(host, root, receipt, &payload).await?;
     let mut applied = Vec::new();
     for (path, content) in payload.files {
-        let mode = receipt.files.get(&path).and_then(|s| s.mode);
-        receipt
-            .files
-            .insert(path.clone(), Stamp::with_mode(&content, mode));
         let expected_sha256 = expected.remove(&path).ok_or_else(|| conflict(&path))?;
         let req = LocalFsMutation {
             expected_absent: expected_sha256.is_none(),
@@ -156,6 +174,10 @@ async fn apply_changes(
             },
         };
         call_void(host, services::FS_LOCAL, "write", &req).await?;
+        let mode = read_local_file(host, root, &path).await?.mode;
+        receipt
+            .files
+            .insert(path.clone(), Stamp::with_mode(&req.file.content, mode));
         applied.push(path);
     }
     let deleted = payload.deleted_files;

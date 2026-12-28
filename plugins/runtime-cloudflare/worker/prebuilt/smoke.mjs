@@ -36,6 +36,12 @@ function outbound(request) {
   if (url.hostname !== "api.github.com") {
     return new Response(null, { status: 403 });
   }
+  if (url.pathname === "/repos/cloudcat/demo/commits/main") {
+    return new Response(null, {status:409});
+  }
+  if (url.pathname === "/repos/cloudcat/demo/git/trees/" + "d".repeat(40)) {
+    return githubJson({truncated:false,tree:[{path:"large.bin",size:4194304,sha:"e".repeat(40)}]});
+  }
   if (url.pathname === "/repos/cloudcat/demo/git/trees/" + "a".repeat(40)) {
     return githubJson({truncated:false, tree:[{path:"dir/base.txt", size:4, sha:"b".repeat(40)}]});
   }
@@ -130,6 +136,11 @@ async function exerciseInputs(request, session_id) {
 
 async function exerciseBase(headers) {
   const session_id = "repo";
+  if (config.env.NACHO_STORAGE) {
+    const bucket = await mf.getR2Bucket("NACHO_STORAGE");
+    await bucket.put("git/cloudcat/demo/git/trees/" + "a".repeat(40) + "?recursive=1",
+      JSON.stringify({truncated:false,tree:[{path:"private",size:4,sha:"b".repeat(40)}]}));
+  }
   const hydration = {remote_url: "https://github.com/cloudcat/demo.git", commit:"a".repeat(40)};
   const revision = createHash("sha256").update(JSON.stringify([session_id, "", "test", {}, [], hydration])).digest("hex");
   async function post(path, body) {
@@ -151,11 +162,29 @@ async function exerciseBase(headers) {
   assert.equal(result.backend_used, "cf-shell");
   await workspace("delete_file",{path});
   assert.deepEqual((await workspace("list_files")).listed, []);
+  const changes = await mf.dispatchFetch("http://localhost/sessions/repo/changes", {headers});
+  const delta = await changes.json();
+  assert.equal(changes.status, 200, JSON.stringify(delta));
+  assert.deepEqual(delta.deleted_files,[path]);
   const offline = {...hydration, commit:"c".repeat(40)};
   const localRevision = createHash("sha256").update(JSON.stringify([session_id, revision, "test", {}, [], offline])).digest("hex");
   await post("workspace/commit", {manifest:{files:{},parent:revision,project:"test",deleted_files:[],revision:localRevision}, hydration:offline});
   await workspace("write_file",{path:"local.txt",content:"offline"});
   assert.deepEqual((await workspace("list_files")).listed, ["local.txt"]);
+  let parent = localRevision;
+  async function updateBase(source) {
+    const revision = createHash("sha256").update(JSON.stringify([session_id,parent,"test",{},[],source])).digest("hex");
+    await post("workspace/commit",{manifest:{files:{},parent,project:"test",deleted_files:[],revision},hydration:source});
+    parent = revision;
+  }
+  await updateBase({...hydration,commit:"d".repeat(40)});
+  const large = {path:"large.bin"};
+  assert.equal((await workspace("stat",large)).file_sizes[large.path],4194304);
+  await workspace("write_file",{...large,content:"small"});
+  assert.equal((await workspace("read_file",large)).content,"small");
+  await updateBase({remote_url:hydration.remote_url,branch:"main"});
+  await workspace("write_file",{path:"empty.txt",content:"first"});
+  assert.equal((await workspace("read_file",{path:"empty.txt"})).content,"first");
   console.log("Lazy repository, overlay and tombstones passed without sandbox");
 }
 
@@ -340,5 +369,20 @@ async function exerciseIsolateReuse(request, session) {
   });
   assert.equal(program.exit_code, 0, JSON.stringify(program));
   assert.deepEqual(JSON.parse(program.stdout), ["abc", 0]);
+  await request("service/service.exec/workspace", {
+    session_id: session, op:"write_file", path:"alias.tmp", content:"existing",
+  });
+  const aliases = await request("service/service.codemode/run", {
+    session_id: session, language: "js",
+    code: `fs.write("/home/user/workspace/alias.tmp","alias");
+      if ((await fs.read("./alias.tmp")) !== "alias") throw Error("alias read");
+      fs.remove("/workspace/alias.tmp");
+      try { fs.write("alias.tmp","x".repeat(1024*1024)); } catch {}
+      if (await fs.exists("alias.tmp")) throw Error("removed path resurrected");
+      throw Error("e".repeat(1024*1024));`,
+  });
+  assert.equal(aliases.exit_code, 1);
+  assert.equal(aliases.stderr, "JavaScript output limit exceeded");
+  assert.deepEqual(aliases.files_deleted, ["alias.tmp"]);
   console.log("Workspace, cached isolates, and CodeMode tool RPC passed");
 }

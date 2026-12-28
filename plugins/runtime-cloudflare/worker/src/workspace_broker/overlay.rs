@@ -115,13 +115,16 @@ impl<'a> View<'a> {
             b.db.atomic(|| b.delete(path)).map_err(failure)?;
             return Ok(Default::default());
         }
-        let value = self.read(path).await?;
-        let current = value.as_deref().unwrap_or_default();
+        let value = if matches!(q.op.as_str(), "read_file" | "edit_file") {
+            self.read(path).await?
+        } else {
+            None
+        };
         match q.op.as_str() {
             "stat" => {
                 let mut out = ExecWorkspaceRes::default();
-                if value.is_some() {
-                    out.file_sizes.insert(path.into(), current.len());
+                if let Some(size) = self.sizes().await?.get(path) {
+                    out.file_sizes.insert(path.into(), *size);
                 }
                 Ok(out)
             }
@@ -130,7 +133,10 @@ impl<'a> View<'a> {
             }
             "write_file" => {
                 let text = q.content.as_deref().unwrap_or_default();
-                let result = ops::write_file_response(path, current, text)?;
+                if let Some(base) = &self.base {
+                    base.tree().await.map_err(failure)?;
+                }
+                let result = ops::write_file_response(path, "", text)?;
                 self.save(path, text)?;
                 Ok(result)
             }

@@ -300,9 +300,6 @@ async fn refresh_capability(
     check: &ScopeCheck<'_>,
 ) -> Result<CapabilityContext, GitError> {
     let (inv, binding) = server.db.verify_capability(check.capability, server.now)?;
-    if binding.is_none() {
-        return Err(GitError::denied("Unbound Cloud Git capability."));
-    }
     let (require_read, require_intent, allow_other_repo) = check.kind.flags();
     if (require_read && !inv.scope.read) || (require_intent && !inv.scope.intent) {
         return Err(GitError::denied(
@@ -348,9 +345,11 @@ async fn refresh_capability(
         }
         None => None,
     };
-    let (inv, _) = server
-        .db
-        .verify_or_renew_capability(check.capability, js_sys::Date::now() as i64)?;
+    let (inv, _) = server.db.verify_or_renew_capability(
+        check.capability,
+        js_sys::Date::now() as i64,
+        (upstream.credential_generation, upstream.policy_revision),
+    )?;
     Ok(CapabilityContext {
         inv,
         binding: updated,
@@ -464,7 +463,13 @@ async fn handle_mint(server: &ServerContext<'_>, input: Value) -> Result<Handler
     };
     let (handle, row) = match binding.as_ref() {
         Some(binding) => server.db.create_pending_invocation(pending, binding)?,
-        None => server.db.create_unbound_invocation(pending)?,
+        None => {
+            let auth = fetch_upstream(server.env).await?;
+            server.db.create_unbound_invocation(
+                pending,
+                (auth.credential_generation, auth.policy_revision),
+            )?
+        }
     };
     Ok(HandlerOutput::ok(json!({
         "handle": handle,

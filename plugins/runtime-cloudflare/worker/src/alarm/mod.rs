@@ -140,6 +140,48 @@ async fn defer_alarm<D: AlarmDriver>(
     })
 }
 
+pub(crate) async fn demote_due(
+    due: Vec<(String, u64)>,
+    mut retire: impl AsyncFnMut(&str, u64, u64) -> Option<Result<(), KernelError>>,
+    mut warn: impl FnMut(&str, String),
+) {
+    let slice = (ALARM_BUDGET_MS / 2)
+        .checked_div(due.len() as u64)
+        .unwrap_or_default();
+    for (vm, generation) in due {
+        match retire(&vm, generation, slice).await {
+            Some(Ok(())) => {}
+            Some(Err(error)) => warn(&vm, error.to_string()),
+            None => warn(&vm, "timeout".into()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_and_timed_out_retirements_leave_budget_for_other_work() {
+    use futures_util::FutureExt;
+    let due = vec![("failed".into(), 1), ("stuck".into(), 2), ("ok".into(), 3)];
+    let mut failures = Vec::new();
+    let mut elapsed = 0;
+    let result = demote_due(
+        due,
+        async |_, generation, slice| {
+            elapsed += slice;
+            match generation {
+                1 => Some(Err(KernelError::plugin("workspace", "unreachable"))),
+                2 => None,
+                _ => Some(Ok(())),
+            }
+        },
+        |vm, _| failures.push(vm.to_owned()),
+    )
+    .now_or_never();
+    assert_eq!(result, Some(()));
+    assert_eq!(failures, ["failed", "stuck"]);
+    assert_eq!(elapsed, (ALARM_BUDGET_MS / 6) * 3);
+}
+
 pub(crate) async fn fire_with_driver<D: AlarmDriver, F: Fn(&str) -> IdleAction>(
     driver: &D,
     due: &[(String, u64)],
@@ -644,6 +686,7 @@ impl Owner {
 
     pub async fn fire_with_idle_hook<F>(
         &self,
+        budget_ms: u64,
         idle_action_for_vm: F,
     ) -> Result<FireOutcome, KernelError>
     where
@@ -658,7 +701,7 @@ impl Owner {
                 .map(|(vm, lease)| (vm, lease.owner_epoch))
                 .collect::<Vec<_>>()
         };
-        let outcome = fire_with_driver(self, &due, ALARM_BUDGET_MS, idle_action_for_vm).await?;
+        let outcome = fire_with_driver(self, &due, budget_ms, idle_action_for_vm).await?;
         if let Some(delay_ms) = outcome.reschedule_delay_ms {
             worker::console_warn!(
                 "Alarm budget exhausted after {} lease(s) ({} deferred); rescheduled in {}ms",

@@ -4,6 +4,10 @@ use std::ffi::CString;
 use std::os::fd::{AsFd, OwnedFd};
 
 pub fn ensure_headroom(state: &AppState) {
+    static PRUNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = PRUNING.try_lock() else {
+        return;
+    };
     let root = &state.cargo_home;
     if root.starts_with("/persist")
         || root.starts_with(&state.workspace_dir)
@@ -51,7 +55,7 @@ fn prune_registry(root: &std::path::Path) -> rustix::io::Result<()> {
             let dir = directory(&cache, index)?;
             let files = archives(&dir)?;
             for name in files {
-                prune_candidate(&dir, &name)?;
+                prune_candidate(&cache, &dir, &name)?;
             }
         }
     }
@@ -66,6 +70,14 @@ fn archives(dir: &OwnedFd) -> rustix::io::Result<Vec<CString>> {
         if matches!(name.to_bytes(), b"." | b"..") {
             continue;
         }
+        if item.file_type() == rustix::fs::FileType::Directory
+            && name
+                .to_bytes()
+                .strip_prefix(b".prune-")
+                .is_some_and(|s| s.len() == 16 && s.iter().all(u8::is_ascii_hexdigit))
+        {
+            continue;
+        }
         if !name.to_bytes().ends_with(b".crate")
             || item.file_type() != rustix::fs::FileType::RegularFile
         {
@@ -76,12 +88,16 @@ fn archives(dir: &OwnedFd) -> rustix::io::Result<Vec<CString>> {
     Ok(files)
 }
 
-fn prune_candidate(dir: &OwnedFd, name: &std::ffi::CStr) -> rustix::io::Result<()> {
+fn prune_candidate(
+    cache: &OwnedFd,
+    dir: &OwnedFd,
+    name: &std::ffi::CStr,
+) -> rustix::io::Result<()> {
     use rustix::fs::{RenameFlags, mkdirat, renameat_with};
     let nonce = getrandom::u64().map_err(|_| rustix::io::Errno::IO)?;
     let stage_name = format!(".prune-{nonce:016x}");
-    mkdirat(dir, stage_name.as_str(), Mode::RWXU)?;
-    let stage = directory(dir, &stage_name)?;
+    mkdirat(cache, stage_name.as_str(), Mode::RWXU)?;
+    let stage = directory(cache, &stage_name)?;
     renameat_with(dir, name, &stage, "archive", RenameFlags::NOREPLACE)?;
     let valid = name
         .to_str()
@@ -93,7 +109,7 @@ fn prune_candidate(dir: &OwnedFd, name: &std::ffi::CStr) -> rustix::io::Result<(
     } else {
         renameat_with(&stage, "archive", dir, name, RenameFlags::NOREPLACE)?;
     }
-    unlinkat(dir, stage_name.as_str(), AtFlags::REMOVEDIR)
+    unlinkat(cache, stage_name.as_str(), AtFlags::REMOVEDIR)
 }
 
 fn matches_package(mut entry: impl std::io::Read, package: &str) -> bool {
@@ -140,11 +156,16 @@ fn validate(stage: &OwnedFd, package: &str) -> std::io::Result<()> {
         let relative = path
             .strip_prefix(package)
             .map_err(|_| ErrorKind::InvalidData)?;
-        if !entry.header().entry_type().is_file()
-            || !relative
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        if !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
         {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        if entry.header().entry_type().is_dir() {
+            continue;
+        }
+        if !entry.header().entry_type().is_file() {
             return Err(ErrorKind::InvalidData.into());
         }
         if relative == std::path::Path::new("Cargo.toml") {
@@ -170,6 +191,11 @@ mod tests {
         let encoder =
             flate2::write::GzEncoder::new(std::fs::File::create(file)?, Default::default());
         let mut tar = tar::Builder::new(encoder);
+        let mut dir = tar::Header::new_gnu();
+        dir.set_entry_type(tar::EntryType::Directory);
+        dir.set_size(0);
+        dir.set_cksum();
+        tar.append_data(&mut dir, "generated-1.0.0/src/", std::io::empty())?;
         let mut header = tar::Header::new_gnu();
         header.set_size(data.len() as u64);
         header.set_cksum();
@@ -185,6 +211,7 @@ mod tests {
             .path()
             .join("registry/cache/index.crates.io-0123456789abcdef");
         std::fs::create_dir_all(cache.join(".git"))?;
+        std::fs::create_dir(cache.join(".prune-deadbeefdeadbeef"))?;
         let file = cache.join("generated-1.0.0.crate");
         std::fs::write(&file, [31, 139, 8])?;
         let _ = prune_registry(root.path());

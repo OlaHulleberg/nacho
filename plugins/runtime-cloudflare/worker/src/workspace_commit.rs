@@ -188,6 +188,14 @@ fn publish(
     repo_id: Option<u64>,
     owner: Option<UploadOwner<'_>>,
 ) -> Result<(), KernelError> {
+    if let Some((db, _)) = &owner
+        && crate::workspace_broker::status(db, session)
+            .map_err(conflict)?
+            .owner_kind
+            != "isolate"
+    {
+        return Err(conflict("Workspace owner changed during upload"));
+    }
     let next = &commit.manifest;
     let old = receipt(sql, session)?.unwrap_or_default();
     if commit
@@ -382,7 +390,7 @@ pub fn changes(
     for path in edits.keys().chain(&removed) {
         let live = edits.get(path);
         let previous = baseline.files.get(path);
-        if live.map(|s| Stamp::new(s)) == content_stamp(previous) {
+        if live.is_some() && live.map(|s| Stamp::new(s)) == content_stamp(previous) {
             continue;
         }
         if files.contains_key(path) || deleted.contains(path) {

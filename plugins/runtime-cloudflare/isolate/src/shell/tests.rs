@@ -84,6 +84,12 @@ fn lazy_shell_tracks_edits_to_unloaded_files() {
 fn host_redirect_requires_real_filesystem() {
     assert!(super::command_needs_container("echo saved > /persist/result").is_some());
     assert!(super::command_needs_container("cat /custom/mount/file").is_some());
+    for option in ["-o /tmp/out", "--output=/etc/out", "-O --output-dir /tmp"] {
+        assert!(
+            super::command_needs_container(&format!("curl {option} https://example.org")).is_some()
+        );
+    }
+    assert!(super::command_needs_container("curl -o /workspace/out https://example.org").is_none());
     assert!(super::command_needs_container("echo saved > /workspace/result").is_none());
 }
 

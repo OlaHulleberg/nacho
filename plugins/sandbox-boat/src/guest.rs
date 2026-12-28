@@ -74,7 +74,10 @@ impl NachoPlugin for SandboxBoatPlugin {
         method: &str,
         input: Payload,
     ) -> Result<Payload, PluginError> {
-        let value = request_json(&input)?;
+        let mut value = request_json(&input)?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("_idle_handoff");
+        }
         let host = WasmHost { ctx };
         let output =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;

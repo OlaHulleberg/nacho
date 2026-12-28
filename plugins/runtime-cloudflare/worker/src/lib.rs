@@ -51,6 +51,8 @@ mod pool;
 mod output_ticket;
 #[cfg(target_arch = "wasm32")]
 mod sandbox_cf;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod sandbox_errors;
 #[cfg(target_arch = "wasm32")]
 mod storage_do;
 #[cfg(any(test, target_arch = "wasm32"))]

@@ -80,6 +80,47 @@ pub(crate) async fn dispatch<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    let session_id = input["session_id"]
+        .as_str()
+        .or_else(|| input["exec"]["session_id"].as_str())
+        .map(str::to_owned);
+    let started = lease::now_epoch_ms();
+    let result = dispatch_inner(host, service, method, input).await;
+    let failed_restore = matches!(method, "workspace_restore" | "reconcile_workspace")
+        && result
+            .as_ref()
+            .is_ok_and(|value| value["available"] == false);
+    if (failed_restore || result.as_ref().is_err_and(|e| stale_grant(&e.code)))
+        && let Some(id) = session_id
+        && let Ok(Some(state)) =
+            store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &id).await
+        && state.verified_at_ms <= started
+    {
+        let _ = session::invalidate(host, &id, &state).await;
+    }
+    result
+}
+
+fn stale_grant(code: &str) -> bool {
+    matches!(
+        code,
+        "boat_not_found"
+            | "boat_vm_not_ready"
+            | "boat_sandbox_stopping"
+            | "boat_sandbox_unresponsive"
+            | "boat_http"
+            | "boat_workspace"
+            | "workspace_rpc"
+            | "sandbox_unavailable"
+    ) || nacho_boat_client::http::is_transport_error(code)
+}
+
+async fn dispatch_inner<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<Value, HostError> {
     if service != SERVICE {
         return Err(unknown(service, method));
     }
@@ -427,6 +468,7 @@ async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Host
         return encode(&sleeping_status(&req.session_id, &cfg.machine_type));
     };
     let Ok(Some(record)) = inspect_session(host, &cfg, &req.session_id, &session).await else {
+        let _ = session::invalidate(host, &req.session_id, &session).await;
         return encode(&sleeping_status(
             &req.session_id,
             sizing::active_machine_type(&session, &cfg),
@@ -434,7 +476,11 @@ async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Host
     };
     let machine = sizing::effective_session_machine(&session, &record, &cfg);
     let expired = lease::is_record_expired(&record, lease::now_epoch_ms());
-    let compute = if client::is_active_state(&record.state) && !expired {
+    let active = client::is_active_state(&record.state) && !expired;
+    if !active {
+        let _ = session::invalidate(host, &req.session_id, &session).await;
+    }
+    let compute = if active {
         awake_status(&req.session_id, &cfg, &session.sandbox_id, machine)
     } else if client::is_waking_state(&record.state) {
         ComputeStatus {

@@ -33,7 +33,9 @@ pub(super) struct Base<'a> {
     repo: String,
     pub(super) revision: String,
     tree: std::cell::OnceCell<Vec<Node>>,
-    bound: bool,
+    session: String,
+    binding: Option<u64>,
+    cache_authorized: std::cell::OnceCell<()>,
     desktop: bool,
     authorization: std::cell::OnceCell<String>,
 }
@@ -94,9 +96,7 @@ impl<'a> Base<'a> {
     ) -> Result<Option<Self>> {
         let binding = Db::from_sql(db.sql())
             .load_binding_for_workspace(id)
-            .ok()
-            .flatten();
-        let incoming = origin.is_some();
+            .map_err(|e| e.message)?;
         let origin = origin
             .or_else(|| binding.as_ref().map(|b| b.origin.as_str()))
             .or(hydration.remote_url.as_deref());
@@ -113,7 +113,11 @@ impl<'a> Base<'a> {
             repo,
             revision: String::new(),
             tree: Default::default(),
-            bound: incoming || binding.is_some(),
+            session: id.to_owned(),
+            binding: binding
+                .filter(|b| b.origin == parsed.canonical)
+                .map(|b| b.binding_generation),
+            cache_authorized: Default::default(),
             desktop: hydration.commit.is_some()
                 || crate::workspace_commit::receipt(&db.sql(), id)
                     .map_err(err)?
@@ -127,8 +131,43 @@ impl<'a> Base<'a> {
         Ok(Some(base))
     }
 
-    async fn fetch(&self, path: &str) -> Result<Vec<u8>> {
-        if self.bound && self.authorization.get().is_none() {
+    fn check_binding(&self) -> Result<()> {
+        let binding = Db::from_sql(self.db.sql())
+            .load_binding_for_workspace(&self.session)
+            .map_err(|e| e.message)?;
+        if !binding.is_some_and(|b| {
+            Some(b.binding_generation) == self.binding
+                && self
+                    .repo
+                    .eq_ignore_ascii_case(&format!("{}/{}", b.owner, b.repo))
+        }) {
+            return Err("Git repository binding changed".into());
+        }
+        Ok(())
+    }
+
+    async fn authorize(&self) -> Result<Option<&str>> {
+        if self.binding.is_none() {
+            return Ok(None);
+        }
+        self.check_binding()?;
+        if self.authorization.get().is_none() {
+            let (owner, repo) = self.repo.split_once('/').ok_or("Invalid repository")?;
+            let policy = crate::github_authority::internal::ui_call(
+                self.env,
+                "/internal/github/effective-policy",
+                json!({"owner":owner,"repo":repo}),
+            )
+            .await
+            .map_err(|e| e.message)?;
+            if policy.status != 200
+                || !matches!(
+                    policy.value["access"].as_str(),
+                    Some("read_only" | "ask" | "full_access")
+                )
+            {
+                return Err("Repository policy unavailable".into());
+            }
             let response = crate::github_authority::internal::ui_call(
                 self.env,
                 "/internal/github/upstream",
@@ -139,16 +178,44 @@ impl<'a> Base<'a> {
             if response.status != 200 {
                 return Err("Git authority unavailable".into());
             }
-            if let Some(value) = response.value["authorization"].as_str() {
-                let _ = self.authorization.set(value.to_owned());
-            }
+            let auth = match response.value["authorization"].as_str() {
+                Some(auth) if !auth.is_empty() => auth,
+                _ if response.value["anonymous"] == true => "",
+                _ => return Err("Git authorization unavailable".into()),
+            };
+            self.check_binding()?;
+            let _ = self.authorization.set(auth.to_owned());
         }
-        fetch(
-            &self.repo,
-            path,
-            self.authorization.get().map(String::as_str),
-        )
-        .await
+        Ok(self
+            .authorization
+            .get()
+            .map(String::as_str)
+            .filter(|a| !a.is_empty()))
+    }
+
+    async fn fetch(&self, path: &str) -> Result<Vec<u8>> {
+        fetch(&self.repo, path, self.authorize().await?).await
+    }
+
+    async fn allow_cache(&self) -> Result<bool> {
+        if self.authorize().await?.is_none() {
+            return Ok(false);
+        }
+        if self.cache_authorized.get().is_none() {
+            let bytes = self
+                .fetch(&format!("commits/{}?per_page=1", self.revision))
+                .await?;
+            let commit: serde_json::Value = serde_json::from_slice(&bytes).map_err(err)?;
+            if !commit["sha"]
+                .as_str()
+                .is_some_and(|sha| sha.eq_ignore_ascii_case(&self.revision))
+            {
+                return Err("GitHub commit inaccessible".into());
+            }
+            self.check_binding()?;
+            let _ = self.cache_authorized.set(());
+        }
+        Ok(true)
     }
 
     async fn pin(&self, id: &str, h: &RepoHydration) -> Result<String> {
@@ -191,7 +258,34 @@ impl<'a> Base<'a> {
         Ok(rev)
     }
 
+    async fn fetch_object(&self, path: &str) -> Result<Vec<u8>> {
+        let data = self.fetch(path).await?;
+        if path.starts_with("git/trees/") {
+            let tree: Tree = serde_json::from_slice(&data).map_err(err)?;
+            if tree.tree.iter().any(|node| {
+                !valid_sha(&node.sha)
+                    || normalize_workspace_path(&node.path) != Some(node.path.as_str())
+            }) {
+                return Err("Invalid Git tree".into());
+            }
+        } else {
+            let mut blob: Blob = serde_json::from_slice(&data).map_err(err)?;
+            blob.content.retain(|c| !c.is_ascii_whitespace());
+            STANDARD.decode(blob.content).map_err(err)?;
+        }
+        Ok(data)
+    }
+
     async fn object(&self, path: &str) -> Result<Vec<u8>> {
+        if !self.allow_cache().await? {
+            return self.fetch_object(path).await;
+        }
+        let bytes = self.cached_object(path).await?;
+        self.check_binding()?;
+        Ok(bytes)
+    }
+
+    async fn cached_object(&self, path: &str) -> Result<Vec<u8>> {
         let key = format!("git/{}/{}", self.repo, path);
         if let Ok(bucket) = self.env.bucket("NACHO_STORAGE") {
             if let Some(obj) = bucket.get(&key).execute().await.map_err(err)? {
@@ -205,7 +299,7 @@ impl<'a> Base<'a> {
                     .await
                     .map_err(err);
             } else {
-                let data = self.fetch(path).await?;
+                let data = self.fetch_object(path).await?;
                 bucket
                     .put(&key, data.clone())
                     .execute()
@@ -221,7 +315,7 @@ impl<'a> Base<'a> {
         if !parts.is_empty() {
             return STANDARD.decode(parts.concat()).map_err(err);
         }
-        let bytes = self.fetch(path).await?;
+        let bytes = self.fetch_object(path).await?;
         self.db.atomic(|| {
             for (n, chunk) in bytes.chunks(300000).enumerate() {
                 self.db.query(
@@ -235,13 +329,12 @@ impl<'a> Base<'a> {
     }
 
     fn unavailable(&self, e: &str) -> bool {
-        self.desktop
-            && matches!(
-                e,
-                "GitHub base unavailable: HTTP 404"
-                    | "GitHub base unavailable: HTTP 409"
-                    | "GitHub base unavailable: HTTP 422"
-            )
+        e == "GitHub base unavailable: HTTP 409"
+            || self.desktop
+                && matches!(
+                    e,
+                    "GitHub base unavailable: HTTP 404" | "GitHub base unavailable: HTTP 422"
+                )
     }
 
     pub(super) async fn tree(&self) -> Result<&[Node]> {

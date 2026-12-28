@@ -224,7 +224,10 @@ impl Scope {
                 {
                     return Err(mismatch());
                 }
-                return Ok(());
+                return Err(HostError::new(
+                    "boat_discard_aborted",
+                    "VM left stopping state before discard",
+                ));
             }
             let response = crate::http::send_with_confirmation(
                 host,
@@ -364,11 +367,11 @@ impl Scope {
         Ok(Some(record))
     }
 
-    fn create_claim(&self, body: &Value) -> State {
+    fn create_claim(&self, body: &Value, epoch: u64) -> State {
         let idempotency_key = if self.labels["nacho_role"] == "workspace" {
-            digest(format!("{}:{}", self.stream, body["type"]))
+            digest(format!("{}:{epoch}:{}", self.stream, body["type"]))
         } else {
-            digest(&self.stream)
+            digest(format!("{}:{epoch}", self.stream))
         };
         State::Creating {
             deadline_ms: now_epoch_ms().saturating_add(DEFAULT_BOAT_TIMEOUT_MS + 5_000),
@@ -425,7 +428,7 @@ impl Scope {
                     "Cannot verify previous Boat VM or create outcome",
                 ));
             }
-            let pending = self.create_claim(&body);
+            let pending = self.create_claim(&body, journal.epoch);
             if journal
                 .compare_exchange(host, &self.stream, pending)
                 .await?
@@ -563,6 +566,20 @@ mod tests {
         }
         row["orgId"] = json!("beta");
         assert!(verified(&row, &cfg, scope.labels(), "vm1").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_uses_new_idempotency_key() -> Result<(), HostError> {
+        let scope = block_on(Scope::new(&Fake, &config(), Some("s")))?;
+        let key = |epoch| match scope.create_claim(&json!({"type":"small"}), epoch) {
+            State::Creating {
+                idempotency_key, ..
+            } => idempotency_key,
+            _ => String::new(),
+        };
+        assert_eq!(key(1), key(1));
+        assert_ne!(key(1), key(4));
         Ok(())
     }
 

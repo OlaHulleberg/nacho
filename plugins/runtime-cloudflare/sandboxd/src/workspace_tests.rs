@@ -197,7 +197,7 @@ async fn hydrate_repo_and_overlay_attach_preserve_git_without_delta_storm()
     let res = post(
         &app,
         "hydrate-repo",
-        json!({"remote_url": bare.to_str(), "branch": "main"}),
+        json!({"remote_url": "https://fixture.test/repo.git", "branch": "main"}),
     )
     .await;
     assert_eq!(res["hydrated"], true);
@@ -268,12 +268,12 @@ async fn existing_repo_imports_bundle_and_applies_patch_once()
 -> Result<(), Box<dyn std::error::Error>> {
     use base64::Engine;
     let (dir, app) = new_test_app();
-    let bare = seed_remote(dir.path())?;
+    seed_remote(dir.path())?;
     let seed = dir.path().join("seed");
     post(
         &app,
         "hydrate-repo",
-        json!({"remote_url":bare.to_str(),"branch":"main"}),
+        json!({"remote_url":"https://fixture.test/repo.git","branch":"main"}),
     )
     .await;
     std::fs::write(seed.join("README.md"), "local\n")?;
@@ -303,12 +303,12 @@ async fn existing_repo_imports_bundle_and_applies_patch_once()
 async fn unborn_head_keeps_tags_and_bundle_bases_reachable()
 -> Result<(), Box<dyn std::error::Error>> {
     let (dir, app) = new_test_app();
-    let bare = seed_remote(dir.path())?;
+    seed_remote(dir.path())?;
     let root = dir.path().join("workspace");
     post(
         &app,
         "hydrate-repo",
-        json!({"remote_url":bare,"branch":"main"}),
+        json!({"remote_url":"https://fixture.test/repo.git","branch":"main"}),
     )
     .await;
     post(&app, "attach", json!({"epoch":2,"overlay":true})).await;
@@ -322,7 +322,7 @@ async fn unborn_head_keeps_tags_and_bundle_bases_reachable()
     post(
         &app,
         "hydrate-repo",
-        json!({"remote_url":bare,"prerequisites":state["prerequisites"]}),
+        json!({"remote_url":"https://fixture.test/repo.git","prerequisites":state["prerequisites"]}),
     )
     .await;
     git(
@@ -366,7 +366,7 @@ async fn fresh_incremental_bundle_pins_base_and_cleans_after_failed_retry()
 -> Result<(), Box<dyn std::error::Error>> {
     use base64::Engine as _;
     let (dir, app) = new_test_app();
-    let bare = seed_remote(dir.path())?;
+    seed_remote(dir.path())?;
     let root = dir.path().join("workspace");
     let seed = dir.path().join("seed");
     let bundle = dir.path().join("repo.bundle");
@@ -384,7 +384,7 @@ async fn fresh_incremental_bundle_pins_base_and_cleans_after_failed_retry()
         ],
     )?;
     let mut data = std::fs::read(bundle)?;
-    let request = |data: &[u8]| json!({"remote_url":bare,"bundle_base64":base64::engine::general_purpose::STANDARD.encode(data)});
+    let request = |data: &[u8]| json!({"remote_url":"https://fixture.test/repo.git","bundle_base64":base64::engine::general_purpose::STANDARD.encode(data)});
     assert_eq!(
         post(&app, "hydrate-repo", request(&data)).await["hydrated"],
         true
@@ -417,4 +417,18 @@ async fn owner_batch_preserves_executable_mode() -> Result<(), Box<dyn std::erro
     let script = dir.path().join("workspace/run");
     assert_eq!(script.metadata()?.permissions().mode() & 0o777, 0o755);
     Ok(())
+}
+
+#[tokio::test]
+async fn reject_git_option_and_refspec_sources() {
+    let (_dir, app) = new_test_app();
+    for invalid in [
+        json!({"branch":"--orphan"}),
+        json!({"branch":"main:target"}),
+        json!({"commit":"--help"}),
+        json!({"remote_url":"--upload-pack=x"}),
+    ] {
+        let (status, _) = call_json(&app, Method::POST, "/ws/v2/hydrate-repo", Some(invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
 }

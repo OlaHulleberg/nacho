@@ -506,3 +506,21 @@ fn external_tool_with_malformed_images_fails_without_leaking_data() {
 
 mod retention {
 }
+
+#[test]
+fn cloud_mutations_do_not_drop_cas() {
+    let host = FakeHost::without_project();
+    for tool in ["write_file", "edit_file"] {
+        for condition in [
+            json!({"expected_absent":true}),
+            json!({"expected_sha256":"stale"}),
+        ] {
+            let mut args = json!({"path":"file","content":"data","old_text":"a","new_text":"b"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(condition.as_object().unwrap().clone());
+            let response = invoke(&host, tool, args);
+            assert!(!response.ok, "{tool}");
+        }
+    }
+}

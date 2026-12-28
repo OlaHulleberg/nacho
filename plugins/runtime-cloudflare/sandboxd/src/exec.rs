@@ -96,7 +96,6 @@ async fn validate_request(state: &AppState, req: &ExecReq) -> Result<(), (Status
 
 fn build_shell_command(state: &AppState, req: &ExecReq) -> Command {
     let work_dir = resolve_work_dir(&state.workspace_dir, &req.cwd);
-    crate::disk::ensure_headroom(state);
     let path_env = build_path_env(&state.cargo_home, &req.env);
     let mut cmd = Command::new("/bin/bash");
     cmd.process_group(0)
@@ -124,6 +123,8 @@ async fn run_command(
             .clamp(1_000, MAX_TIMEOUT_MS),
     );
     crate::gh_bridge::configure(&req.env);
+    let disk = state.clone();
+    let _ = tokio::task::spawn_blocking(move || crate::disk::ensure_headroom(&disk)).await;
     let mut cmd = build_shell_command(state, req);
     let child = match cmd.spawn() {
         Ok(child) => child,

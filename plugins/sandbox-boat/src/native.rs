@@ -23,9 +23,7 @@ impl SandboxBoatNativePlugin {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
-            .ok_or_else(|| {
-                KernelError::plugin("not_mounted", "sandbox-boat plugin is not mounted")
-            })
+            .ok_or_else(|| KernelError::plugin("not_mounted", "sandbox-boat plugin is not mounted"))
     }
 }
 
@@ -134,10 +132,12 @@ impl PluginInstance for SandboxBoatNativePlugin {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
-        if method == "import_file" && caller.plugin_id() != Some("nacho.cf.exec") {
-            return Box::pin(async { Err(KernelError::plugin("forbidden", "Private file transfer")) });
-        }
-        self.invoke_service(service, method, input)
+        self.invoke(
+            service,
+            method,
+            input,
+            caller.plugin_id() == Some("nacho.cf.exec"),
+        )
     }
 
     fn invoke_service<'a>(
@@ -146,10 +146,29 @@ impl PluginInstance for SandboxBoatNativePlugin {
         method: &'a str,
         input: Payload,
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
+        self.invoke(service, method, input, false)
+    }
+}
+
+impl SandboxBoatNativePlugin {
+    fn invoke<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+        trusted: bool,
+    ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
-            let ctx = self.context()?;
-            let host = ContextHost { ctx };
             let value = request_json(&input)?;
+            if !trusted && (method == "import_file" || value.get("_idle_handoff").is_some()) {
+                return Err(KernelError::plugin(
+                    "forbidden",
+                    "Private workspace operation",
+                ));
+            }
+            let host = ContextHost {
+                ctx: self.context()?,
+            };
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;

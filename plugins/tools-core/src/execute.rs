@@ -217,6 +217,16 @@ fn read_result(path: &str, response: LocalFsReadRes) -> InvokeToolRes {
     }
 }
 
+fn require_unconditional(hash: Option<&str>, absent: bool) -> Result<(), HostError> {
+    if hash.is_some() || absent {
+        return Err(HostError::new(
+            "workspace_conflict",
+            "This workspace cannot enforce file preconditions",
+        ));
+    }
+    Ok(())
+}
+
 async fn write_file_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
@@ -247,6 +257,7 @@ async fn write_file_tool<H: Host>(
             Err(error) => return Err(error),
         }
     }
+    require_unconditional(args.expected_sha256.as_deref(), args.expected_absent)?;
     let exec = ExecWorkspaceReq {
         session_id: request.session_id.clone(),
         op: "write_file".to_owned(),
@@ -339,6 +350,7 @@ async fn edit_file_tool<H: Host>(
             Err(error) => return Err(error),
         }
     }
+    require_unconditional(args.expected_sha256.as_deref(), args.expected_absent)?;
     let exec = ExecWorkspaceReq {
         session_id: request.session_id.clone(),
         op: "edit_file".to_owned(),

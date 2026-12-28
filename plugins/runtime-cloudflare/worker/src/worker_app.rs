@@ -826,38 +826,53 @@ impl NachoSessionDo {
             return Ok(());
         }
         let db = crate::workspace_broker::Store::new(self.state.storage());
-        for (vm, generation) in self.alarms.idle_workspaces().await? {
-            if let Some(id) = crate::workspace_broker::workspace_for_vm(&db, &vm)
+        let due = self.alarms.idle_workspaces().await?;
+        alarm::demote_due(
+            due,
+            async |vm, generation, slice| {
+                crate::deadline::within(slice, self.demote_one(&db, vm, generation)).await
+            },
+            |vm, why| worker::console_warn!("Idle handoff failed for {}: {}", vm, why),
+        )
+        .await;
+        Ok(())
+    }
+
+    async fn demote_one(
+        &self,
+        db: &crate::workspace_broker::Store,
+        vm: &str,
+        generation: u64,
+    ) -> Result<(), KernelError> {
+        if let Some(id) = crate::workspace_broker::workspace_for_vm(db, vm)
+            .map_err(|e| KernelError::plugin("workspace_owner", e))?
+        {
+            let Some(_command) = self.session_gates.idle(&id) else {
+                return Ok(());
+            };
+            let _gate = self.session_gates.lock(&id).await;
+            let Some(_retirement) = self.alarms.reserve_retirement(vm, generation).await? else {
+                return Ok(());
+            };
+            if crate::workspace_broker::workspace_for_vm(db, vm)
                 .map_err(|e| KernelError::plugin("workspace_owner", e))?
+                .as_deref()
+                != Some(&id)
             {
-                let Some(_command) = self.session_gates.idle(&id) else {
-                    continue;
-                };
-                let _gate = self.session_gates.lock(&id).await;
-                let Some(_retirement) = self.alarms.reserve_retirement(&vm, generation).await?
-                else {
-                    continue;
-                };
-                if crate::workspace_broker::workspace_for_vm(&db, &vm)
-                    .map_err(|e| KernelError::plugin("workspace_owner", e))?
-                    .as_deref()
-                    != Some(&id)
-                {
-                    continue;
-                }
-                self.kernel().await?;
-                let ctx = self
-                    .exec
-                    .get()
-                    .and_then(|exec| exec.mounted_ctx())
-                    .ok_or_else(|| KernelError::plugin("workspace", "Missing context"))?;
-                crate::workspace_broker::demote(&db, &self.env, &ctx, &id)
-                    .await
-                    .map_err(|e| KernelError::plugin("workspace_owner", e))?;
-                self.alarms.stop_idle_generation(&vm, generation).await?;
-            } else {
-                self.alarms.stop_idle_generation(&vm, generation).await?;
+                return Ok(());
             }
+            self.kernel().await?;
+            let ctx = self
+                .exec
+                .get()
+                .and_then(|exec| exec.mounted_ctx())
+                .ok_or_else(|| KernelError::plugin("workspace", "Missing context"))?;
+            crate::workspace_broker::demote(db, &self.env, &ctx, &id)
+                .await
+                .map_err(|e| KernelError::plugin("workspace_owner", e))?;
+            self.alarms.stop_idle_generation(vm, generation).await?;
+        } else {
+            self.alarms.stop_idle_generation(vm, generation).await?;
         }
         Ok(())
     }
@@ -1583,14 +1598,17 @@ impl DurableObject for NachoSessionDo {
                 .restore(sql.clone())
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
         }
-        self.demote_idle()
-            .await
-            .map_err(|e| worker::Error::RustError(e.to_string()))?;
+        let idle = crate::deadline::within(alarm::ALARM_BUDGET_MS / 2, self.demote_idle()).await;
+        if !matches!(idle, Some(Ok(()))) {
+            worker::console_warn!("Idle workspace maintenance deferred");
+        }
+        let elapsed = (js_sys::Date::now() as u64).saturating_sub(now);
+        let remaining = alarm::ALARM_BUDGET_MS.saturating_sub(elapsed);
         let updates = self.updates.clone();
         let role = self.role;
         let outcome = self
             .alarms
-            .fire_with_idle_hook(|vm| {
+            .fire_with_idle_hook(remaining, |vm| {
                 if role == Role::Pool {
                     updates.idle_action_for_vm(&sql, vm, now)
                 } else {

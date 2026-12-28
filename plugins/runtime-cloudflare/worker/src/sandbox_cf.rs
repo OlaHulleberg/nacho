@@ -12,6 +12,7 @@ use worker::{Env, Headers, Method, Request, RequestInit};
 
 use crate::container_cf::{self, ExecContext, GitExecContext};
 use crate::stream_cf::StreamHub;
+use crate::sandbox_errors::{dispatch_error, is_failover_err};
 
 const PLUGIN_ID: &str = "nacho.cf.container-backend";
 const VERSION: &str = "0.1.0";
@@ -325,13 +326,6 @@ async fn prepare_access(
     minted
 }
 
-fn dispatch_error(error: KernelError, service: &str) -> KernelError {
-    match error {
-        KernelError::ServiceNotFound(ref name) if name == service => error,
-        other => KernelError::plugin("sandbox_dispatch", other.to_string()),
-    }
-}
-
 fn pool_error(message: String) -> KernelError {
     if serde_json::from_str::<Value>(&message)
         .is_ok_and(|v| v["code"] == "no_sandboxes" || v["error"] == "no_sandboxes")
@@ -352,10 +346,6 @@ async fn record_usage(env: &Env, req: &RecordSandboxUsageReq) -> Result<(), Kern
         .await
         .map_err(|err| KernelError::plugin("sandbox_usage", err))?;
     Ok(())
-}
-
-fn is_failover_err(err: &KernelError) -> bool {
-    matches!(err, KernelError::ServiceNotFound(_))
 }
 
 pub(crate) async fn pool_call<Req, Res>(env: &Env, method: &str, input: &Req) -> Result<Res, String>

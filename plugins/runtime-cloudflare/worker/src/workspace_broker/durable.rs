@@ -70,7 +70,11 @@ impl Database for Store {
         for sql in SCHEMA_SQL {
             self.query(sql, &[])?;
         }
-        super::migration::migrate_overlay(self)?;
+        self.storage
+            .transaction_sync(|| {
+                super::migration::migrate_overlay(self).map_err(worker::Error::RustError)
+            })
+            .map_err(err)?;
         self.tables_ready.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -387,6 +391,29 @@ impl SandboxOwner<'_> {
     }
 }
 
+async fn pin_promotion(
+    b: &Broker<'_, Store>,
+    env: &Env,
+    source: &mut Option<RepoHydration>,
+) -> Result<()> {
+    if source
+        .as_ref()
+        .and_then(|h| h.commit.as_deref())
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Ok(());
+    }
+    let empty = RepoHydration::default();
+    let hydration = source.as_ref().unwrap_or(&empty);
+    if let Some(base) =
+        super::base::Base::for_source(b.db, env, b.id, hydration, hydration.remote_url.as_deref())
+            .await?
+    {
+        source.get_or_insert_with(Default::default).commit = Some(base.revision);
+    }
+    Ok(())
+}
+
 async fn promote(
     env: &Env,
     b: &Broker<'_, Store>,
@@ -420,9 +447,7 @@ async fn promote(
         .hydration
         .cloned()
         .or_else(|| load_repo_hydration(b.db, b.id));
-    if let Some(base) = super::base::Base::open(b.db, env, b.id).await? {
-        hydration.get_or_insert_with(Default::default).commit = Some(base.revision);
-    }
+    pin_promotion(b, env, &mut hydration).await?;
     let git = git_state(b)?;
     if let Some(required) = git["prerequisites"].as_array() {
         hydration.get_or_insert_with(Default::default).prerequisites =
@@ -654,7 +679,7 @@ pub(crate) async fn prepare_boat(
         .await
         .map_err(broker_err)?;
     req.workspace_epoch = Some(epoch);
-    req.workspace_head_seq = Some(state.mirror_seq);
+    req.workspace_head_seq = Some(b.status().map_err(broker_err)?.mirror_seq);
     Ok(())
 }
 

@@ -75,7 +75,7 @@ impl Db {
         self.sql
             .exec(include_str!("schema.sql"), Vec::new())
             .map_err(|_| storage_failure())?;
-        Ok(())
+        self.migrate_invocations()
     }
 
     pub(crate) fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
@@ -104,7 +104,8 @@ impl Db {
         let conn = self.conn.lock().map_err(|_| storage_failure())?;
         conn.execute_batch(include_str!("schema.sql"))
             .map_err(|_| storage_failure())?;
-        Ok(())
+        drop(conn);
+        self.migrate_invocations()
     }
 
     pub(crate) fn rows(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Value>> {
@@ -225,6 +226,21 @@ impl Db {
             "UPDATE git_permit SET state='expired', updated_at_ms=? WHERE permit_id IN (SELECT permit_id FROM git_permit WHERE state='issued' AND expires_at_ms <= ? LIMIT 64)",
             vec![now.into(), now.into()],
         )?;
+        Ok(())
+    }
+}
+
+impl Db {
+    fn migrate_invocations(&self) -> Result<()> {
+        let columns = self.rows("PRAGMA table_info(git_invocation)", vec![])?;
+        for name in ["credential_generation", "policy_revision"] {
+            if !columns.iter().any(|row| row["name"] == name) {
+                self.exec(
+                    &format!("ALTER TABLE git_invocation ADD COLUMN {name} INTEGER"),
+                    vec![],
+                )?;
+            }
+        }
         Ok(())
     }
 }

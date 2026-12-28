@@ -242,8 +242,22 @@ fn is_host_abs_path(arg: &str) -> bool {
     )
 }
 
+fn curl_host_output(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        let path = match arg.as_str() {
+            "-o" | "--output" | "--output-dir" => args.get(index + 1).map(String::as_str),
+            _ => arg
+                .strip_prefix("--output=")
+                .or_else(|| arg.strip_prefix("--output-dir="))
+                .or_else(|| arg.strip_prefix("-o")),
+        };
+        path.is_some_and(is_host_abs_path)
+    })
+}
+
 fn host_operands(cmd: &str, args: &[String]) -> bool {
     match cmd {
+        "curl" => curl_host_output(args),
         "grep" | "rg" | "egrep" | "fgrep" | "sed" | "awk" | "jq" | "cut" => {
             pattern_paths(cmd, args)
         }

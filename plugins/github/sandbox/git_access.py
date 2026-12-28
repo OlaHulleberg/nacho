@@ -141,10 +141,14 @@ def inspect_repo():
     }
 
 
+class MissingAncestry(SystemExit):
+    pass
+
+
 def prove(old, new):
     try:
         return prove_once(old, new)
-    except SystemExit:
+    except MissingAncestry:
         if run_git(["rev-parse", "--is-shallow-repository"]).stdout.strip() != b"true":
             raise
         run_git(["fetch", "--unshallow", "--no-tags"])
@@ -163,6 +167,9 @@ def prove_once(old, new):
         oids = [new]
         shallow = False
     else:
+        run_git(["cat-file", "-e", new + "^{commit}"])
+        if run_git(["cat-file", "-e", old], check=False).returncode:
+            raise MissingAncestry("missing remote commit")
         raw = run_git(["rev-list", "--ancestry-path", "--parents", old + ".." + new]).stdout
         lines = [line.split() for line in raw.decode().splitlines() if line.strip()]
         if not lines or len(lines) > MAX_PROOF_COMMITS:

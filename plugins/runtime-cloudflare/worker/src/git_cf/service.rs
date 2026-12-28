@@ -159,6 +159,30 @@ fn issue_push_permit(
 }
 
 impl MintRequest {
+    fn session_ids(&self, binding: Option<&BindingRow>) -> (String, String, String) {
+        let session_id = self.workspace();
+        let root = if self.root_session_id.trim().is_empty() {
+            binding
+                .map(|item| item.session_id.clone())
+                .unwrap_or_else(|| session_id.to_owned())
+        } else {
+            self.root_session_id.clone()
+        };
+        let logical = if self.logical_session_id.trim().is_empty() {
+            self.session_id.clone()
+        } else {
+            self.logical_session_id.clone()
+        };
+        let workspace = if self.workspace_session_id.trim().is_empty() {
+            binding
+                .map(|item| item.workspace_session_id.clone())
+                .unwrap_or_else(|| session_id.to_owned())
+        } else {
+            self.workspace_session_id.clone()
+        };
+        (root, logical, workspace)
+    }
+
     fn workspace(&self) -> &str {
         if self.workspace_session_id.trim().is_empty() {
             &self.session_id
@@ -395,27 +419,7 @@ impl WorkspaceGitPlugin {
             ),
             None => None,
         };
-        let root = if req.root_session_id.trim().is_empty() {
-            binding
-                .as_ref()
-                .map(|item| item.session_id.clone())
-                .unwrap_or_else(|| session_id.to_owned())
-        } else {
-            req.root_session_id.clone()
-        };
-        let logical = if req.logical_session_id.trim().is_empty() {
-            req.session_id.clone()
-        } else {
-            req.logical_session_id.clone()
-        };
-        let workspace = if req.workspace_session_id.trim().is_empty() {
-            binding
-                .as_ref()
-                .map(|item| item.workspace_session_id.clone())
-                .unwrap_or_else(|| session_id.to_owned())
-        } else {
-            req.workspace_session_id.clone()
-        };
+        let (root, logical, workspace) = req.session_ids(binding.as_ref());
         let pending = PendingInvocation {
             session_id,
             logical_session_id: &logical,
@@ -431,7 +435,13 @@ impl WorkspaceGitPlugin {
         };
         let (handle, row) = match &binding {
             Some(binding) => db.create_pending_invocation(pending, binding)?,
-            None => db.create_unbound_invocation(pending)?,
+            None => {
+                let auth = rt.ok_or_else(GitError::unavailable)?;
+                db.create_unbound_invocation(
+                    pending,
+                    (auth.credential_generation, auth.policy_revision),
+                )?
+            }
         };
         Ok(json!({
             "handle": handle,
@@ -887,7 +897,7 @@ impl WorkspaceGitPlugin {
             now,
         };
         let (handle, row) = if plan.unbound {
-            db.create_unbound_invocation(pending)?
+            db.create_unbound_invocation(pending, (req.credential_generation, req.policy_revision))?
         } else {
             db.create_pending_invocation(pending, &plan.binding)?
         };

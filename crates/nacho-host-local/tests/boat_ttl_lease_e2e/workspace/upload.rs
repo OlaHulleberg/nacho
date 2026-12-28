@@ -255,7 +255,7 @@ async fn journal_pull_backs_up_local_edit_before_applying_remote_changes()
     fs::write(local.0.join("hello.txt"), "local")?;
     fs::write(local.0.join("untouched"), "v2")?;
     fs::write(local.0.join("recreated"), "local")?;
-    server.lock().unwrap_or_else(|e| e.into_inner()).changes = json!({"full":false,"files":{"hello.txt":"remote","untouched":"v1"},"deleted_files":["gone","recreated"],"cursor":[2,1]});
+    server.lock().unwrap_or_else(|e| e.into_inner()).changes = json!({"full":false,"files":{"hello.txt":"remote","untouched":"v1"},"deleted_files":["gone","gone","recreated"],"cursor":[2,1]});
     let _: Value = call_json(
         &kernel,
         RUNTIME,
@@ -272,6 +272,21 @@ async fn journal_pull_backs_up_local_edit_before_applying_remote_changes()
     assert!(!local.0.join("gone").exists());
     assert_eq!(fs::read_to_string(local.0.join("untouched"))?, "v2");
     assert_eq!(fs::read_to_string(local.0.join("recreated"))?, "local");
+    server.lock().unwrap_or_else(|e| e.into_inner()).changes =
+        json!({"full":false,"files":{"hello.txt":"updated"},"deleted_files":[],"cursor":[2,2]});
+    let _: Value = call_json(
+        &kernel,
+        RUNTIME,
+        "pull_changes",
+        &json!({"session_id":"ws"}),
+    )
+    .await?;
+    assert_eq!(fs::read_to_string(local.0.join("hello.txt"))?, "updated");
+    assert_eq!(
+        fs::read_dir(local.0.join(".nacho/conflicts/local"))?.count(),
+        1
+    );
+    assert_eq!(fs::read_to_string(backup.join("hello.txt"))?, "local");
     Ok(())
 }
 

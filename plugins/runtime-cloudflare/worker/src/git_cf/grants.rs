@@ -34,6 +34,7 @@ pub(crate) struct InvocationRow {
     pub root_session_id: String,
     pub workspace_session_id: String,
     pub binding_generation: u64,
+    pub account: Option<(u64, u64)>,
     pub owner: String,
     pub repo: String,
     pub provider_id: String,
@@ -127,6 +128,9 @@ fn parse_invocation_row(row: &Value) -> Option<InvocationRow> {
         root_session_id: row["root_session_id"].as_str()?.to_owned(),
         workspace_session_id: row["workspace_session_id"].as_str()?.to_owned(),
         binding_generation: row["binding_generation"].as_u64()?,
+        account: row["credential_generation"]
+            .as_u64()
+            .zip(row["policy_revision"].as_u64()),
         owner: row["owner"].as_str()?.to_owned(),
         repo: row["repo"].as_str()?.to_owned(),
         provider_id: row["provider_id"].as_str().unwrap_or_default().to_owned(),
@@ -255,14 +259,14 @@ impl Db {
         &self,
         req: PendingInvocation<'_>,
         binding_generation: u64,
-        owner: &str,
-        repo: &str,
+        (owner, repo): (&str, &str),
+        account: (u64, u64),
     ) -> Result<(String, InvocationRow)> {
         let invocation_id = format!("giti_{}", &canonical_hex32()?[..16]);
         let handle = format!("{HANDLE_PREFIX}{}", canonical_hex32()?);
         let deadline = req.deadline_ms.unwrap_or(300_000).clamp(1, MAX_DEADLINE_MS);
         self.exec(
-            "INSERT INTO git_invocation(invocation_id,handle_digest,kind,logical_session_id,root_session_id,workspace_session_id,binding_generation,owner,repo,turn_id,call_id,external,scope_read,scope_intent,deadline_ms,state,created_at_ms) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?)",
+            "INSERT INTO git_invocation(invocation_id,handle_digest,kind,logical_session_id,root_session_id,workspace_session_id,binding_generation,owner,repo,turn_id,call_id,external,scope_read,scope_intent,deadline_ms,state,created_at_ms,credential_generation,policy_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?)",
             vec![
                 invocation_id.as_str().into(),
                 handle_digest(&handle).into(),
@@ -279,7 +283,7 @@ impl Db {
                 if req.scope.read { 1i64 } else { 0i64 }.into(),
                 if req.scope.intent { 1i64 } else { 0i64 }.into(),
                 req.now.saturating_add(deadline as i64).into(),
-                req.now.into(),
+                req.now.into(),(account.0 as i64).into(),(account.1 as i64).into(),
             ],
         )?;
         let row = self
@@ -303,8 +307,8 @@ impl Db {
         self.insert_pending_invocation(
             req,
             binding.binding_generation,
-            &binding.owner,
-            &binding.repo,
+            (&binding.owner, &binding.repo),
+            (binding.credential_generation, binding.policy_revision),
         )
     }
 
@@ -312,8 +316,9 @@ impl Db {
     pub(crate) fn create_unbound_invocation(
         &self,
         req: PendingInvocation<'_>,
+        account: (u64, u64),
     ) -> Result<(String, InvocationRow)> {
-        self.insert_pending_invocation(req, 0, "", "")
+        self.insert_pending_invocation(req, 0, ("", ""), account)
     }
 
     fn ensure_redeemable(
@@ -416,12 +421,11 @@ impl Db {
         &self,
         capability: &str,
         now: i64,
+        account: (u64, u64),
     ) -> Result<(InvocationRow, Option<BindingRow>)> {
         let (mut row, binding) = self.verify_capability(capability, now)?;
-        if binding.is_none() {
-            return Err(GitError::denied(
-                "Cannot renew an unbound Cloud Git capability.",
-            ));
+        if binding.is_none() && row.account != Some(account) {
+            return Err(GitError::denied("Cloud Git account or policy changed."));
         }
         let deadline = now
             .saturating_add(300_000)

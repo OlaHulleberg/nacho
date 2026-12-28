@@ -328,3 +328,22 @@ fn sparse_pages_cover_more_than_eight_mib() -> Result<()> {
     assert_eq!(one.len() + two.len(), 10);
     Ok(())
 }
+
+#[test]
+fn isolate_snapshot_wins_over_stale_vm_entries() -> Result<()> {
+    let db = setup()?;
+    let b = Broker { db: &db, id: "s" };
+    b.write("removed", "stale")?;
+    db.execute_batch(
+        "CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT);
+        CREATE TABLE vfs_versions(session_id TEXT,version INTEGER);
+        INSERT INTO vfs_versions VALUES('s',2);
+        INSERT INTO kv VALUES('vfs:s','log','\"updated\"')",
+    )
+    .map_err(err)?;
+    migration::migrate_overlay(&db)?;
+    assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"updated");
+    assert_eq!(b.deleted()?, ["removed"]);
+    assert!(b.lookup("removed")?.is_none());
+    Ok(())
+}

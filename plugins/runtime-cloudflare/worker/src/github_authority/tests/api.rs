@@ -57,6 +57,10 @@ fn encoded_refs_must_be_nonempty_subsegments() {
     let (host, db) = connected();
     for path in [
         "/repos/%2Fadmin",
+        "/repos%2Forg/private",
+        "/repos/org%2Fother/repo",
+        "/repos/org/repo%2fadmin",
+        "/orgs/x/y/a%2fb",
         "/repos/x%2F%2fy",
         "/repos/a%2F..",
         "/repos/x//y",

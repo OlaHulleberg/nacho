@@ -109,18 +109,22 @@ fn transient(res: &Result<HttpResponse, HostError>) -> bool {
     match res {
         Ok(r) if r.status == 409 => stopping(&r.body),
         Ok(r) => matches!(r.status, 429 | 504 | 520..=524),
-        Err(e) => matches!(
-            e.code.as_str(),
-            "http"
-                | "network"
-                | "http_request"
-                | "http_timeout"
-                | "http_transport"
-                | "transport"
-                | "timeout"
-                | "fetch_failed"
-        ),
+        Err(e) => is_transport_error(&e.code),
     }
+}
+
+pub fn is_transport_error(code: &str) -> bool {
+    matches!(
+        code,
+        "http"
+            | "network"
+            | "http_request"
+            | "http_timeout"
+            | "http_transport"
+            | "transport"
+            | "timeout"
+            | "fetch_failed"
+    )
 }
 
 fn retry_delay(res: &Result<HttpResponse, HostError>, attempt: u64) -> u64 {
@@ -169,12 +173,44 @@ where
     {
         return send().await;
     }
+    let budget = req
+        .timeout_ms
+        .unwrap_or(DEFAULT_BOAT_TIMEOUT_MS)
+        .min(DEFAULT_BOAT_TIMEOUT_MS);
+    crate::lease::bounded(
+        budget,
+        retry_transient(
+            req,
+            send,
+            crate::lease::now_epoch_ms().saturating_add(budget),
+        ),
+    )
+    .await
+    .ok_or_else(|| HostError::new("http_timeout", "Boat retry deadline exceeded"))?
+}
+
+async fn retry_transient<F, Fut>(
+    req: &HttpRequest,
+    mut send: F,
+    deadline: u64,
+) -> Result<HttpResponse, HostError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<HttpResponse, HostError>>,
+{
     let mut result = send().await;
     for attempt in 0..2 {
         if !transient(&result) {
             break;
         }
-        crate::lease::sleep_ms(retry_delay(&result, attempt)).await;
+        let delay = retry_delay(&result, attempt);
+        if crate::lease::now_epoch_ms().saturating_add(delay) >= deadline {
+            break;
+        }
+        crate::lease::sleep_ms(delay).await;
+        if crate::lease::now_epoch_ms() >= deadline {
+            break;
+        }
         result = send().await;
         if req.method == "DELETE"
             && let Ok(r) = &mut result
@@ -182,7 +218,7 @@ where
         {
             r.status = 200;
             r.body =
-                json!({"ok":true,"operation":{"targetId":path.rsplit('/').next()}}).to_string();
+                json!({"ok":true,"operation":{"targetId":req.url.split('?').next().unwrap_or_default().trim_end_matches('/').rsplit('/').next()}}).to_string();
         }
     }
     result
@@ -331,4 +367,23 @@ pub async fn stop_sandbox<H: Host>(
     )
     .await?;
     parse_optional_sandbox(id, &res)
+}
+
+#[cfg(test)]
+#[test]
+fn retry_budget_excludes_backoff_longer_than_deadline() {
+    let request = HttpRequest {
+        method: "GET".into(),
+        url: "https://fixture".into(),
+        timeout_ms: Some(1),
+        headers: Default::default(),
+        body: None,
+    };
+    let mut calls = 0;
+    let response = crate::host::block_on(send_with_retry(&request, RetryMode::Transient, || {
+        calls += 1;
+        std::future::ready(Err(HostError::new("http_timeout", "timeout")))
+    }));
+    assert!(response.is_err());
+    assert_eq!(calls, 1);
 }
