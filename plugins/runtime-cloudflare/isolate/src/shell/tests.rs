@@ -94,6 +94,8 @@ fn expanded_host_operands_are_not_pattern_text() {
         "sed -n '/start/,/end/p' f",
         "grep -rn '/api/v1' src",
         "echo /api",
+        "cut -d / -f1",
+        "echo /etc | xargs echo",
         "awk '/foo/' f",
     ] {
         assert_eq!(super::command_needs_container(cmd), None);
@@ -101,6 +103,9 @@ fn expanded_host_operands_are_not_pattern_text() {
     for cmd in [
         "OUT=/persist/result; echo saved > $OUT",
         "F=/etc/hosts; cat $F",
+        "rg --files /etc",
+        "echo /etc/hosts | xargs cat",
+        "echo hosts | xargs -I{} cat /etc/{}",
         "echo x > /workspace/../persist/result",
     ] {
         assert_eq!(runner.run(cmd).missing_command.as_deref(), Some("host-fs"));

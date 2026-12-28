@@ -80,6 +80,14 @@ pub struct LocalFsReadRes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalFsFullReadRes {
+    #[serde(flatten)]
+    pub file: LocalFsReadRes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalFsMutation<T> {
     #[serde(flatten)]
     pub file: T,

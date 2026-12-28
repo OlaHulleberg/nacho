@@ -96,6 +96,29 @@ fn prune_candidate(dir: &OwnedFd, name: &std::ffi::CStr) -> rustix::io::Result<(
     unlinkat(dir, stage_name.as_str(), AtFlags::REMOVEDIR)
 }
 
+fn matches_package(mut entry: impl std::io::Read, package: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        package: Package,
+    }
+    #[derive(serde::Deserialize)]
+    struct Package {
+        name: String,
+        version: String,
+    }
+    let mut text = String::new();
+    if entry.read_to_string(&mut text).is_err() {
+        return false;
+    }
+    let Ok(Manifest {
+        package: Package { name, version },
+    }) = toml::from_str(&text)
+    else {
+        return false;
+    };
+    !name.is_empty() && !version.is_empty() && format!("{name}-{version}") == package
+}
+
 fn validate(stage: &OwnedFd, package: &str) -> std::io::Result<()> {
     use std::io::{ErrorKind, Read};
     let file = std::fs::File::from(openat(
@@ -124,7 +147,12 @@ fn validate(stage: &OwnedFd, package: &str) -> std::io::Result<()> {
         {
             return Err(ErrorKind::InvalidData.into());
         }
-        manifest |= relative == std::path::Path::new("Cargo.toml") && entry.size() > 0;
+        if relative == std::path::Path::new("Cargo.toml") {
+            if manifest || entry.size() > 1024 * 1024 || !matches_package(entry, package) {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            manifest = true;
+        }
     }
     let mut stream = archive.into_inner();
     std::io::copy(&mut stream, &mut std::io::sink())?;
@@ -138,6 +166,18 @@ fn validate(stage: &OwnedFd, package: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fixture(file: &std::path::Path, data: &str) -> std::io::Result<()> {
+        let encoder =
+            flate2::write::GzEncoder::new(std::fs::File::create(file)?, Default::default());
+        let mut tar = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        tar.append_data(&mut header, "generated-1.0.0/Cargo.toml", data.as_bytes())?;
+        tar.into_inner()?.finish()?;
+        Ok(())
+    }
+
     #[test]
     fn cache_prune_rejects_mixed_and_linked_trees() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
@@ -160,15 +200,16 @@ mod tests {
         std::fs::remove_file(cache.join("link"))?;
         prune_registry(root.path())?;
         assert!(file.exists());
-        let encoder =
-            flate2::write::GzEncoder::new(std::fs::File::create(&file)?, Default::default());
-        let mut tar = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        let data = b"[package]";
-        header.set_size(data.len() as u64);
-        header.set_cksum();
-        tar.append_data(&mut header, "generated-1.0.0/Cargo.toml", data.as_slice())?;
-        tar.into_inner()?.finish()?;
+        for manifest in [
+            "[package]",
+            "[package]\nname='other'\nversion='1.0.0'",
+            "[package]\nname='generated'\nversion='1.0.1'",
+        ] {
+            fixture(&file, manifest)?;
+            prune_registry(root.path())?;
+            assert!(file.exists());
+        }
+        fixture(&file, "[package]\nname='generated'\nversion='1.0.0'")?;
         std::fs::create_dir(root.path().join(".git"))?;
         let _ = prune_registry(root.path());
         assert!(file.exists());

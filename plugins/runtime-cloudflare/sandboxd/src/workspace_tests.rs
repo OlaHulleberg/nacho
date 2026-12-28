@@ -328,14 +328,12 @@ async fn unborn_head_keeps_tags_and_bundle_bases_reachable()
     git(
         &root,
         &[
-            "show-ref",
-            "--verify",
-            &format!(
-                "refs/nacho/handoff/{}",
-                state["refs"]["refs/heads/main"].as_str().ok_or("main")?
-            ),
+            "cat-file",
+            "-e",
+            state["refs"]["refs/heads/main"].as_str().ok_or("main")?,
         ],
     )?;
+    assert_no_pins(&root)?;
     post(
         &app,
         "attach",
@@ -350,5 +348,73 @@ async fn unborn_head_keeps_tags_and_bundle_bases_reachable()
                 .next()
                 .is_none()
     );
+    Ok(())
+}
+
+fn assert_no_pins(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let out = std::process::Command::new("/usr/bin/git")
+        .current_dir(root)
+        .args(["for-each-ref", "refs/nacho"])
+        .output()?;
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fresh_incremental_bundle_pins_base_and_cleans_after_failed_retry()
+-> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine as _;
+    let (dir, app) = new_test_app();
+    let bare = seed_remote(dir.path())?;
+    let root = dir.path().join("workspace");
+    let seed = dir.path().join("seed");
+    let bundle = dir.path().join("repo.bundle");
+    std::fs::write(seed.join("new"), "unpushed")?;
+    git(&seed, &["add", "new"])?;
+    git(&seed, &["commit", "-m", "pending"])?;
+    git(
+        &seed,
+        &[
+            "bundle",
+            "create",
+            bundle.to_str().ok_or("path")?,
+            "HEAD",
+            "^HEAD~1",
+        ],
+    )?;
+    let mut data = std::fs::read(bundle)?;
+    let request = |data: &[u8]| json!({"remote_url":bare,"bundle_base64":base64::engine::general_purpose::STANDARD.encode(data)});
+    assert_eq!(
+        post(&app, "hydrate-repo", request(&data)).await["hydrated"],
+        true
+    );
+    assert_eq!(std::fs::read_to_string(root.join("new"))?, "unpushed");
+    assert_no_pins(&root)?;
+    data.truncate(data.len() - 32);
+    let (status, _) = call_json(
+        &app,
+        Method::POST,
+        "/ws/v2/hydrate-repo",
+        Some(request(&data)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_no_pins(&root)
+}
+
+#[tokio::test]
+async fn owner_batch_preserves_executable_mode() -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, app) = new_test_app();
+    post(&app, "attach", json!({"epoch":1})).await;
+    post(
+        &app,
+        "fs/apply_batch",
+        json!({"epoch":1,"device":"desktop","files":{"run":"exec true"},"modes":{"run":0o100755}}),
+    )
+    .await;
+    let script = dir.path().join("workspace/run");
+    assert_eq!(script.metadata()?.permissions().mode() & 0o777, 0o755);
     Ok(())
 }

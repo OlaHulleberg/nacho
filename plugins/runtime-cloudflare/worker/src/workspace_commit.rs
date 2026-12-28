@@ -297,8 +297,14 @@ async fn apply_upload(
         deleted_files: next.deleted_files.iter().cloned().collect(),
         ..Default::default()
     };
-    crate::workspace_broker::owner_file(&exec.broker, (env, &ctx), session, &request, Some(device))
-        .await?;
+    crate::workspace_broker::owner_file(
+        &exec.broker,
+        (env, &ctx),
+        session,
+        &request,
+        Some((device, next)),
+    )
+    .await?;
     Ok(true)
 }
 

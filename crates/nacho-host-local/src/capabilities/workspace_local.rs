@@ -14,10 +14,10 @@ use std::time::{Duration, Instant};
 use nacho_contracts::projects::{
     GitChangedFile, GitDiffReq, GitDiffRes, GitIsAncestorReq, GitPushExactReq, GitPushExactRes,
     GitRefShaReq, GitStatusReq, GitStatusRes, GitWorktreeAddReq, GitWorktreeAddRes,
-    GitWorktreeRemoveReq, LocalFileEntry, LocalFsDeleteReq, LocalFsEditReq, LocalFsListReq,
-    LocalFsListRes, LocalFsMutation, LocalFsReadReq, LocalFsReadRes, LocalFsSearchReq,
-    LocalFsSearchRes, LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq, ShellRunRes,
-    ShellRunWithLimitsReq,
+    GitWorktreeRemoveReq, LocalFileEntry, LocalFsDeleteReq, LocalFsEditReq, LocalFsFullReadRes,
+    LocalFsListReq, LocalFsListRes, LocalFsMutation, LocalFsReadReq, LocalFsReadRes,
+    LocalFsSearchReq, LocalFsSearchRes, LocalFsWriteReq, SearchHit, ShellCancelReq, ShellRunReq,
+    ShellRunRes, ShellRunWithLimitsReq,
 };
 use nacho_contracts::tools::CancelTurnReq;
 use nacho_contracts::ui::{DiffLine, DiffLineKind};
@@ -482,20 +482,34 @@ fn fs_read(req: LocalFsReadReq) -> Result<Payload, KernelError> {
             format!("{} exceeds {MAX_FULL_READ_BYTES} bytes", req.path),
         )
     };
-    if full && fs::metadata(&target).map_err(io_err)?.len() > MAX_FULL_READ_BYTES as u64 {
-        return Err(too_large());
-    }
-    let raw = fs::read_to_string(&target).map_err(io_err)?;
-    if full && raw.len() > MAX_FULL_READ_BYTES {
-        return Err(too_large());
-    }
-    let total_lines = raw.lines().count() as u32;
     if full {
-        return Payload::json(&LocalFsReadRes {
-            content: raw,
-            total_lines,
+        use std::io::Read;
+        let file = fs::File::open(&target).map_err(io_err)?;
+        let metadata = file.metadata().map_err(io_err)?;
+        if metadata.len() > MAX_FULL_READ_BYTES as u64 {
+            return Err(too_large());
+        }
+        let mut content = String::new();
+        file.take(MAX_FULL_READ_BYTES as u64 + 1)
+            .read_to_string(&mut content)
+            .map_err(io_err)?;
+        if content.len() > MAX_FULL_READ_BYTES {
+            return Err(too_large());
+        }
+        #[cfg(unix)]
+        let mode = Some(std::os::unix::fs::MetadataExt::mode(&metadata));
+        #[cfg(not(unix))]
+        let mode = None;
+        return Payload::json(&LocalFsFullReadRes {
+            file: LocalFsReadRes {
+                total_lines: content.lines().count() as u32,
+                content,
+            },
+            mode,
         });
     }
+    let raw = fs::read_to_string(&target).map_err(io_err)?;
+    let total_lines = raw.lines().count() as u32;
     let all_lines: Vec<&str> = raw.lines().collect();
     let start = req.start_line.unwrap_or(1).max(1) as usize - 1;
     let end = req

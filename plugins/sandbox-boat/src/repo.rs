@@ -23,7 +23,16 @@ if [ -z "$remote" ] && [ -z "$bundle" ]; then
   exit 0
 fi
 stage=$(mktemp -d /home/user/.nacho/clone.XXXXXX)
+pin_root="refs/nacho/hydrate/${stage##*/}"
+pins=""
+clear_pins() {
+  for oid in $pins; do
+    git -C "$stage" update-ref --no-deref -d "$pin_root/$oid" "$oid" || true
+  done
+  pins=""
+}
 cleanup() {
+  clear_pins
   if [ "$stage" != "$ws" ]; then rm -rf "$stage"; fi
   if [ -n "$bundle" ]; then rm -f "$bundle"; fi
   if [ -n "$patch" ]; then rm -f "$patch"; fi
@@ -33,8 +42,8 @@ clone_once() {
   rm -rf "$stage"
   mkdir -p "$stage"
   if [ -n "$bundle" ]; then
-    git clone "$bundle" "$stage"
-    return 0
+    git -C "$stage" init -q
+    return $?
   fi
   if [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
     if git clone --depth 50 --no-tags --single-branch --branch "$branch" -- "$remote" "$stage"; then
@@ -74,10 +83,20 @@ if [ -n "$origin" ]; then
 elif [ -n "$bundle" ]; then
   git -C "$stage" remote remove origin >/dev/null 2>&1 || true
 fi
-for oid in ${NACHO_HYDRATE_PREREQUISITES:-}; do
-  git -C "$stage" cat-file -e "$oid" 2>/dev/null || git -C "$stage" fetch --no-tags origin "$oid:refs/nacho/handoff/$oid"
+prerequisites="${NACHO_HYDRATE_PREREQUISITES:-}"
+if [ -n "$bundle" ]; then
+  header=$(LC_ALL=C sed -n '/^$/q;s/^-\([[:xdigit:]]\{40\}\) .*/\1/p' "$bundle")
+  prerequisites="$prerequisites $header"
+fi
+for oid in $prerequisites; do
+  pins="$pins $oid"
+  if git -C "$stage" cat-file -e "$oid" 2>/dev/null; then
+    git -C "$stage" update-ref --no-deref "$pin_root/$oid" "$oid"
+  else
+    git -C "$stage" fetch --no-tags origin "$oid:$pin_root/$oid"
+  fi
 done
-if [ "$existing" = 1 ] && [ -n "$bundle" ]; then
+if [ -n "$bundle" ]; then
   heads=$(git -C "$stage" bundle unbundle "$bundle")
   if [ -z "$commit" ]; then
     ref=HEAD
@@ -125,6 +144,7 @@ if git -C "$stage" config --get remote.origin.url >/dev/null 2>&1; then
     set_default "branch.${cur_branch}.merge" "refs/heads/${cur_branch}"
   fi
 fi
+clear_pins
 if [ "$existing" = 1 ]; then
   printf 'already_hydrated\n'
   exit 0

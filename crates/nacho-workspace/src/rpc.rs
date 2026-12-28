@@ -10,6 +10,8 @@ struct Batch {
     files: BTreeMap<String, String>,
     #[serde(default)]
     deleted_files: Vec<String>,
+    #[serde(default)]
+    modes: BTreeMap<String, u32>,
     device: Option<String>,
 }
 impl WorkspaceEngine {
@@ -21,9 +23,7 @@ impl WorkspaceEngine {
         let path = q["path"].as_str().unwrap_or_default().to_owned();
         match method {
             "fs/git_export" => Ok(serde_json::to_value(self.export_git()?)?),
-            "fs/read" => {
-                self.read_response(&path, q["text_only"] == true, q["bounded"] == true)
-            }
+            "fs/read" => self.read_response(&path, q["text_only"] == true, q["bounded"] == true),
             "fs/stat" => Ok(serde_json::to_value(self.fs.fs_stat(&path)?)?),
             "fs/list" if q["recursive"] == true => {
                 let sizes: BTreeMap<_, _> = self
@@ -129,7 +129,8 @@ impl WorkspaceEngine {
             self.fs.fs_delete(&path)?;
         }
         for (path, text) in b.files {
-            self.fs.fs_write(&path, text.as_bytes(), None)?;
+            self.fs
+                .fs_write(&path, text.as_bytes(), b.modes.get(&path).copied())?;
         }
         Ok(paths)
     }

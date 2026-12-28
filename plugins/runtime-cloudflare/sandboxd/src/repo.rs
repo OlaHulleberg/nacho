@@ -88,7 +88,7 @@ pub async fn hydrate_repo(
     let stage = StageDir::create(&state.tmp_dir)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let work = stage.path().join("repo");
-    clone_with_retries(&work, stage.path(), bundle, remote, &req)
+    clone_with_retries(&work, bundle, remote, &req)
         .await
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
     configure_repo(&work, remote, bundle.is_some(), &req, false)
@@ -120,7 +120,6 @@ async fn run_git(
 
 async fn clone_with_retries(
     work: &Path,
-    tmp: &Path,
     bundle: Option<&str>,
     remote: Option<&str>,
     req: &HydrateRepoReq,
@@ -129,7 +128,7 @@ async fn clone_with_retries(
     for attempt in 1..=3_u64 {
         let _ = fs::remove_dir_all(work);
         fs::create_dir_all(work).map_err(|e| e.to_string())?;
-        let res = clone_once(work, tmp, bundle, remote, req).await;
+        let res = clone_once(work, bundle, remote, req).await;
         match res {
             Ok(()) => return Ok(()),
             Err(err) => {
@@ -145,21 +144,12 @@ async fn clone_with_retries(
 
 async fn clone_once(
     work: &Path,
-    tmp: &Path,
     bundle: Option<&str>,
     remote: Option<&str>,
     req: &HydrateRepoReq,
 ) -> Result<(), String> {
-    if let Some(b64) = bundle {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|e| format!("invalid bundle: {e}"))?;
-        let bundle_path = tmp.join("repo.bundle");
-        fs::write(&bundle_path, bytes).map_err(|e| e.to_string())?;
-        let path_str = bundle_path.to_string_lossy().into_owned();
-        return run_git(work, &["clone", &path_str, "."], &req.env)
-            .await
-            .map(|_| ());
+    if bundle.is_some() {
+        return run_git(work, &["init", "-q"], &req.env).await.map(|_| ());
     }
     let remote = remote.ok_or_else(|| "missing remote url".to_owned())?;
     let branch = non_empty(req.branch.as_deref()).filter(|b| *b != "HEAD");
@@ -226,9 +216,12 @@ async fn configure_repo(
 ) -> Result<(), String> {
     let origin = non_empty(req.env.get("NACHO_GIT_CANONICAL_URL").map(String::as_str)).or(remote);
     configure_origin(work, origin, from_bundle, req).await?;
-    fetch_prerequisites(work, req).await?;
-    if existing && from_bundle {
-        import_bundle(work, req).await?;
+    let mut pins = HydrationPins::new(work)?;
+    for oid in &req.prerequisites {
+        pins.pin(oid, req).await?;
+    }
+    if from_bundle {
+        import_bundle(&mut pins, req).await?;
     }
     if existing
         && !from_bundle
@@ -257,28 +250,87 @@ async fn configure_repo(
     ensure_defaults(work, &req.env).await
 }
 
-async fn fetch_prerequisites(work: &Path, req: &HydrateRepoReq) -> Result<(), String> {
-    for oid in &req.prerequisites {
+struct HydrationPins<'a> {
+    work: &'a Path,
+    prefix: String,
+    oids: std::collections::BTreeSet<String>,
+}
+
+impl<'a> HydrationPins<'a> {
+    fn new(work: &'a Path) -> Result<Self, String> {
+        let nonce = getrandom::u64().map_err(|e| e.to_string())?;
+        Ok(Self {
+            work,
+            prefix: format!("refs/nacho/hydrate/{nonce:016x}"),
+            oids: Default::default(),
+        })
+    }
+
+    async fn pin(&mut self, oid: &str, req: &HydrateRepoReq) -> Result<(), String> {
         if oid.len() != 40 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("Invalid prerequisite".into());
         }
-        if run_git(work, &["cat-file", "-e", oid], &req.env)
-            .await
-            .is_err()
-        {
-            let spec = format!("{oid}:refs/nacho/handoff/{oid}");
-            run_git(work, &["fetch", "--no-tags", "origin", &spec], &req.env).await?;
+        if !self.oids.insert(oid.to_owned()) {
+            return Ok(());
         }
+        let name = format!("{}/{oid}", self.prefix);
+        if run_git(self.work, &["cat-file", "-e", oid], &req.env)
+            .await
+            .is_ok()
+        {
+            run_git(
+                self.work,
+                &["update-ref", "--no-deref", &name, oid],
+                &req.env,
+            )
+            .await?;
+        } else {
+            let spec = format!("{oid}:{name}");
+            run_git(
+                self.work,
+                &["fetch", "--no-tags", "origin", &spec],
+                &req.env,
+            )
+            .await?;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-async fn import_bundle(work: &Path, req: &HydrateRepoReq) -> Result<(), String> {
+impl Drop for HydrationPins<'_> {
+    fn drop(&mut self) {
+        for oid in &self.oids {
+            let name = format!("{}/{oid}", self.prefix);
+            let _ = std::process::Command::new("/usr/bin/git")
+                .current_dir(self.work)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    &name,
+                    oid,
+                ])
+                .status();
+        }
+    }
+}
+
+async fn import_bundle(pins: &mut HydrationPins<'_>, req: &HydrateRepoReq) -> Result<(), String> {
+    let work = pins.work;
     let dir = StageDir::create(&std::env::temp_dir()).map_err(|e| e.to_string())?;
     let file = dir.path().join("repo.bundle");
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(req.bundle_base64.as_deref().unwrap_or_default().trim())
         .map_err(|e| e.to_string())?;
+    for line in bytes.split(|&b| b == b'\n').take_while(|l| !l.is_empty()) {
+        if let Some(prereq) = line.strip_prefix(b"-") {
+            let oid = prereq.split(|&b| b == b' ').next().unwrap_or_default();
+            pins.pin(std::str::from_utf8(oid).map_err(|e| e.to_string())?, req)
+                .await?;
+        }
+    }
     fs::write(&file, bytes).map_err(|e| e.to_string())?;
     let heads = run_git(
         work,

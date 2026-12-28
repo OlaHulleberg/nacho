@@ -199,6 +199,24 @@ fn exercise(
     files::response(&q, v, "").map_err(err)
 }
 
+fn verify_upload(
+    b: &Broker<'_, Connection>,
+    engine: &mut nacho_workspace::WorkspaceEngine,
+) -> Result<()> {
+    exercise(b, engine, "commit", "laptop".into())?;
+    let backup = engine
+        .manifest()
+        .entries
+        .keys()
+        .find(|path| path.starts_with(".nacho/conflicts/laptop/") && path.ends_with("/log"))
+        .ok_or("missing preserved change")?;
+    assert_eq!(engine.fs.fs_read(backup).map_err(err)?, b"edited");
+    let delta = b.delta(Some((2, 2)), None)?.ok_or("delta")?;
+    assert_eq!(delta["cursor"], serde_json::json!([2, 3]));
+    assert_eq!(delta["files"], serde_json::json!({"log":"local"}));
+    Ok(())
+}
+
 #[test]
 fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
     let db = setup()?;
@@ -224,17 +242,7 @@ fn owner_tools_and_device_upload_share_a_committed_cursor() -> Result<()> {
     assert_eq!(tool("stat")?.file_sizes["log"], 6);
     assert_eq!(tool("list_files")?.listed, ["log"]);
     assert_eq!(b.blob(&b.lookup("log")?.ok_or("log")?.hash)?, b"edited");
-    exercise(&b, &mut engine, "commit", "laptop".into())?;
-    let backup = engine
-        .manifest()
-        .entries
-        .keys()
-        .find(|path| path.starts_with(".nacho/conflicts/laptop/") && path.ends_with("/log"))
-        .ok_or("missing preserved change")?;
-    assert_eq!(engine.fs.fs_read(backup).map_err(err)?, b"edited");
-    let delta = b.delta(Some((2, 2)), None)?.ok_or("delta")?;
-    assert_eq!(delta["cursor"], serde_json::json!([2, 3]));
-    assert_eq!(delta["files"], serde_json::json!({"log":"local"}));
+    verify_upload(&b, &mut engine)?;
     exercise(&b, &mut engine, "delete_file", serde_json::Value::Null)?;
     assert_eq!(
         b.delta(Some((2, 3)), None)?.ok_or("delta")?["deleted_files"],

@@ -244,10 +244,12 @@ fn is_host_abs_path(arg: &str) -> bool {
 
 fn host_operands(cmd: &str, args: &[String]) -> bool {
     match cmd {
-        "grep" | "rg" | "egrep" | "fgrep" | "sed" | "awk" | "jq" => pattern_paths(args),
+        "grep" | "rg" | "egrep" | "fgrep" | "sed" | "awk" | "jq" | "cut" => {
+            pattern_paths(cmd, args)
+        }
         "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "nl" | "tac" | "rev"
         | "diff" | "tee" | "realpath" | "readlink" | "stat" | "du" | "touch" | "rm" | "rmdir"
-        | "cp" | "mv" | "mkdir" | "cut" => args.iter().any(|a| is_host_abs_path(a)),
+        | "cp" | "mv" | "mkdir" => args.iter().any(|a| is_host_abs_path(a)),
         "test" | "[" => args.windows(2).any(|a| {
             matches!(
                 a[0].as_str(),
@@ -262,14 +264,21 @@ fn host_operands(cmd: &str, args: &[String]) -> bool {
     }
 }
 
-fn pattern_paths(args: &[String]) -> bool {
-    let mut pattern = true;
+fn pattern_paths(cmd: &str, args: &[String]) -> bool {
+    let mut pattern = cmd != "cut";
     let mut options = true;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if options && arg.starts_with('-') {
             match arg.as_str() {
                 "--" => options = false,
+                "--files" if cmd == "rg" => pattern = false,
+                "-d" | "--delimiter" | "-b" | "--bytes" | "-c" | "--characters" | "-f"
+                | "--fields" | "--output-delimiter"
+                    if cmd == "cut" =>
+                {
+                    it.next();
+                }
                 "-e" | "--regexp" | "--expression" => {
                     pattern = false;
                     it.next();
@@ -407,13 +416,7 @@ fn run_pipeline(state: &mut ShellState, pipeline: &str, abort_on_missing: bool) 
             return;
         }
         let parsed = parse_stage(stage, &state.env, state.exit_code, &state.cwd, &state.known);
-        if abort_on_missing
-            && (redirects_host_abs(&parsed.redirects)
-                || parsed
-                    .argv
-                    .split_first()
-                    .is_some_and(|(cmd, args)| host_operands(cmd, args)))
-        {
+        if abort_on_missing && redirects_host_abs(&parsed.redirects) {
             state.missing_command = Some("host-fs".into());
             return;
         }
@@ -546,6 +549,9 @@ fn run_xargs(state: &mut ShellState, args: &[String], stdin: &str) -> (String, S
             }
             let argv: Vec<String> = template.iter().map(|t| t.replace(&marker, line)).collect();
             let (out, err, code) = execute_command(state, &argv[0], &argv[1..], "");
+            if state.missing_command.is_some() {
+                break;
+            }
             if !out.is_empty() {
                 outputs.push(out);
             }
@@ -597,6 +603,10 @@ fn execute_command(
     args: &[String],
     stdin: &str,
 ) -> (String, String, i32) {
+    if host_operands(cmd, args) {
+        state.missing_command = Some("host-fs".into());
+        return (String::new(), String::new(), 127);
+    }
     prefetch_command(state, cmd, args);
     if state.interrupted() {
         return (String::new(), String::new(), 0);

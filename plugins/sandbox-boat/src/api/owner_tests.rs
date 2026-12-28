@@ -386,3 +386,55 @@ fn boat_normalizes_home_and_hydrates_git_repo_when_bound() {
         .unwrap()
     );
 }
+
+#[test]
+fn boat_hydrates_incremental_bundle_and_removes_pins_on_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let f = Fixture::new();
+    let bare = f.dir.path().join("bare");
+    let seed = f.dir.path().join("seed");
+    let bundle = f.dir.path().join("pending.bundle");
+    let root = f.dir.path().join("workspace");
+    init_bare_repo(&bare, &seed);
+    fs::write(seed.join("README.md"), "pending")?;
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .current_dir(&seed)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.test"])
+            .args(args)
+            .status()
+    };
+    assert!(git(&["commit", "-am", "pending"])?.success());
+    let path = bundle.to_str().ok_or("bundle")?;
+    assert!(git(&["bundle", "create", path, "HEAD", "^HEAD~1"])?.success());
+    let data = fs::read(&bundle)?;
+    let env = BTreeMap::from([
+        (
+            "NACHO_HYDRATE_REMOTE".into(),
+            bare.to_string_lossy().into_owned(),
+        ),
+        ("NACHO_HYDRATE_BUNDLE_PATH".into(), path.to_owned()),
+    ]);
+    let hydrate = || {
+        block_on(crate::repo::ensure_hydrated(
+            &f,
+            &busy_config(),
+            "vm",
+            None,
+            &env,
+        ))
+    };
+    let pins = || {
+        Command::new("git")
+            .current_dir(&root)
+            .args(["for-each-ref", "refs/nacho"])
+            .output()
+    };
+    assert!(matches!(hydrate(), Ok(true)));
+    assert_eq!(fs::read_to_string(root.join("README.md"))?, "pending");
+    assert!(pins()?.stdout.is_empty());
+    fs::write(&bundle, &data[..data.len() - 32])?;
+    assert!(hydrate().is_err());
+    assert!(pins()?.stdout.is_empty());
+    Ok(())
+}

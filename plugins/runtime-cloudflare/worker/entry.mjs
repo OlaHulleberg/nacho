@@ -242,16 +242,18 @@ export class SandboxContainer extends DurableObject {
     if (this.stopping) return this.stopping;
     if (this.starting || this.inFlight) throw new Error("container busy");
     if (!this.sessionId) throw new Error("missing workspace identity");
-    this.stopping = this.retire(container, this.owner, this.bootId)
+    this.stopping = this.retire(container, this.owner)
       .finally(() => { this.stopping = null; });
     return this.stopping;
   }
 
-  async retire(container, owner, boot) {
-    const expectedBoot = boot ?? await this.healthBootId(container);
-    if (!expectedBoot) throw new Error("unknown retiring generation");
+  async retire(container, owner) {
     const sessions = this.env.NACHO_SESSION;
     if (!owner?.id || !/^[1-9]\d*$/.test(owner.epoch)) throw new Error("missing verified workspace owner");
+    const expectedBoot = owner.boot_id;
+    if (!expectedBoot || await this.healthBootId(container) !== expectedBoot) {
+      throw new Error("retiring workspace changed");
+    }
     const session = sessions.get(sessions.idFromString(owner.id));
     const headers = {"x-nacho-session-id": this.sessionId};
     if (owner?.epoch) headers["x-nacho-owner-epoch"] = owner.epoch;
@@ -373,7 +375,7 @@ export class SandboxContainer extends DurableObject {
         if (!id || !epoch || String(info.epoch) !== epoch || info.boot_id !== this.bootId) {
           throw new Error("workspace generation mismatch");
         }
-        this.owner = {id, epoch};
+        this.owner = {id, epoch, boot_id: info.boot_id};
         await this.ctx.storage.put("workspace-owner", this.owner);
       }
       if (url.pathname === "/exec/stream" && response.body) {

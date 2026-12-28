@@ -16,10 +16,14 @@ pub struct Stamp {
 
 impl Stamp {
     pub fn new(content: &str) -> Self {
+        Self::with_mode(content, None)
+    }
+
+    pub fn with_mode(content: &str, mode: Option<u32>) -> Self {
         Self {
             sha256: hex_lower(Sha256::digest(content.as_bytes())),
             size: content.len(),
-            mode: None,
+            mode: mode.map(|m| if m & 0o111 == 0 { 0o100644 } else { 0o100755 }),
         }
     }
 }

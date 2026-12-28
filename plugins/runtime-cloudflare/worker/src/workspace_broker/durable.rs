@@ -702,7 +702,7 @@ pub(crate) async fn owner_file(
     target: (&Env, &Context),
     id: &str,
     q: &nacho_contracts::exec::ExecWorkspaceReq,
-    device: Option<&str>,
+    device: Option<(&str, &crate::workspace::Receipt)>,
 ) -> std::result::Result<nacho_contracts::exec::ExecWorkspaceRes, nacho_kernel::KernelError> {
     let b = Broker { db, id };
     let s = b.status().map_err(broker_err)?;
@@ -712,8 +712,14 @@ pub(crate) async fn owner_file(
         _ => return Err(broker_err("owner fenced")),
     };
     let (method, mut body) = files::request(q, s.epoch)?;
-    if let Some(device) = device {
+    if let Some((device, receipt)) = device {
         body["device"] = json!(device);
+        let modes = q
+            .files
+            .keys()
+            .filter_map(|path| Some((path, receipt.files.get(path)?.mode?)))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        body["modes"] = json!(modes);
     }
     let previous = if method == "fs/write" {
         let old: Value = remote

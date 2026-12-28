@@ -37,7 +37,10 @@ if [ -f {} ]; then printf file; elif [ ! -e {} ]; then printf absent; else exit 
         quote(path)
     );
     match run_git(host, root, &command).await?.as_str() {
-        "file" => Ok(Some(Stamp::new(&read_local_file(host, root, path).await?))),
+        "file" => {
+            let r = read_local_file(host, root, path).await?;
+            Ok(Some(Stamp::with_mode(&r.file.content, r.mode)))
+        }
         "absent" => Ok(None),
         _ => Err(conflict(path)),
     }
@@ -59,7 +62,10 @@ async fn preflight<H: Host>(
         expected.insert(path.clone(), local.as_ref().map(|s| s.sha256.clone()));
         let incoming = payload.files.get(path).map(|text| Stamp::new(text));
         let base = receipt.files.get(path);
-        if local.is_some() && local != incoming && local.as_ref() != base {
+        if local.is_some()
+            && local.as_ref().map(|s| &s.sha256) != incoming.as_ref().map(|s| &s.sha256)
+            && local.as_ref() != base
+        {
             let backup = format!(".nacho/conflicts/local/{ts}/{path}");
             if current(host, root, &backup).await?.is_some() {
                 return Err(conflict(&backup));
@@ -70,7 +76,7 @@ async fn preflight<H: Host>(
                 file: LocalFsWriteReq {
                     root: root.into(),
                     path: backup,
-                    content: read_local_file(host, root, path).await?,
+                    content: read_local_file(host, root, path).await?.file.content,
                 },
             };
             call_void(host, services::FS_LOCAL, "write", &req).await?;
@@ -100,9 +106,12 @@ pub(crate) async fn pull_changes<H: Host>(
     if payload.full {
         diff_manifest(&mut payload, &receipt);
     }
-    payload
-        .files
-        .retain(|path, text| receipt.files.get(path) != Some(&Stamp::new(text)));
+    payload.files.retain(|path, text| {
+        receipt
+            .files
+            .get(path)
+            .is_none_or(|s| s.sha256 != Stamp::new(text).sha256)
+    });
     payload
         .deleted_files
         .retain(|path| receipt.files.contains_key(path));
@@ -132,7 +141,10 @@ async fn apply_changes(
     let mut expected = preflight(host, root, receipt, &payload).await?;
     let mut applied = Vec::new();
     for (path, content) in payload.files {
-        receipt.files.insert(path.clone(), Stamp::new(&content));
+        let mode = receipt.files.get(&path).and_then(|s| s.mode);
+        receipt
+            .files
+            .insert(path.clone(), Stamp::with_mode(&content, mode));
         let expected_sha256 = expected.remove(&path).ok_or_else(|| conflict(&path))?;
         let req = LocalFsMutation {
             expected_absent: expected_sha256.is_none(),

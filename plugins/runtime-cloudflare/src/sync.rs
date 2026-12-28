@@ -6,7 +6,7 @@ pub(crate) use pull::pull_changes;
 mod upload;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
-    GetSessionProjectReq, GitDiffRes, GitStatusRes, LocalFsReadReq, LocalFsReadRes,
+    GetSessionProjectReq, GitDiffRes, GitStatusRes, LocalFsFullReadRes, LocalFsReadReq,
     LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
     ShellRunWithLimitsReq,
 };
@@ -42,7 +42,11 @@ pub(crate) struct RemoteChangesPayload {
     pub deleted_files: Vec<String>,
 }
 
-async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Result<String, HostError> {
+async fn read_local_file<H: Host>(
+    host: &H,
+    root: &str,
+    path: &str,
+) -> Result<LocalFsFullReadRes, HostError> {
     let req = LocalFsReadReq {
         root: root.to_owned(),
         path: path.to_owned(),
@@ -50,9 +54,7 @@ async fn read_local_file<H: Host>(host: &H, root: &str, path: &str) -> Result<St
         end_line: None,
         full: true,
     };
-    call_json::<_, _, LocalFsReadRes>(host, services::FS_LOCAL, "read", &req)
-        .await
-        .map(|res| res.content)
+    call_json::<_, _, LocalFsFullReadRes>(host, services::FS_LOCAL, "read", &req).await
 }
 
 async fn run_git<H: Host>(host: &H, root: &str, command: &str) -> Result<String, HostError> {

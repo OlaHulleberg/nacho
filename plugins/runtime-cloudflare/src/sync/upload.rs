@@ -6,7 +6,7 @@ use super::{
 use crate::api::{auth_headers, http_status_error};
 use crate::host::{call_json, encode, join2};
 use crate::workspace::{
-    Ack, Batch, Commit, Files, Receipt, Stamp, normalize_github_origin, stamps, valid_path,
+    Ack, Batch, Commit, Files, Receipt, Stamp, normalize_github_origin, valid_path,
 };
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{GetSessionProjectReq, ProjectInfo};
@@ -199,7 +199,11 @@ impl<'a, H: Host> Uploader<'a, H> {
             snapshot(self.host, &self.project.root_path, self.session),
         )
         .await;
-        let (files, skipped) = match snap_res {
+        let Snapshot {
+            files,
+            skipped,
+            metadata,
+        } = match snap_res {
             Ok(snap) => snap,
             Err(err) if missing_local_workspace(&err) => return Ok(()),
             Err(err) => return Err(err),
@@ -207,7 +211,7 @@ impl<'a, H: Host> Uploader<'a, H> {
         let mut head = head_res?;
         self.upload_base(&mut head, local.as_ref())?;
         let mut metadata = snapshot_stamps(
-            &files,
+            metadata,
             skipped,
             head.receipt
                 .as_ref()
@@ -470,11 +474,10 @@ async fn verified_deletions<H: Host>(
 }
 
 fn snapshot_stamps(
-    files: &Files,
+    mut metadata: BTreeMap<String, Stamp>,
     skipped: BTreeSet<String>,
     remote: Option<&Receipt>,
 ) -> BTreeMap<String, Stamp> {
-    let mut metadata = stamps(files);
     if let Some(old) = remote {
         for path in skipped {
             if let Some(stamp) = old.files.get(&path) {
@@ -495,9 +498,10 @@ fn missing<'a>(
         .filter(|ack| ack.revision == next.revision)
         .map(|ack| ack.staged)
         .unwrap_or_default();
-    files
-        .into_iter()
-        .filter(move |(p, _)| old.get(p) != next.files.get(p) && staged.get(p) != next.files.get(p))
+    files.into_iter().filter(move |(p, _)| {
+        old.get(p) != next.files.get(p)
+            && staged.get(p).map(|s| &s.sha256) != next.files.get(p).map(|s| &s.sha256)
+    })
 }
 
 fn batch_call(
@@ -672,11 +676,13 @@ fn uploadable_text(
     Ok(Some(text))
 }
 
-async fn snapshot<H: Host>(
-    host: &H,
-    root: &str,
-    session: &str,
-) -> Result<(Files, BTreeSet<String>), HostError> {
+struct Snapshot {
+    files: Files,
+    skipped: BTreeSet<String>,
+    metadata: BTreeMap<String, Stamp>,
+}
+
+async fn snapshot<H: Host>(host: &H, root: &str, session: &str) -> Result<Snapshot, HostError> {
     let command = r#"if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
 git ls-files -z --cached --others --exclude-standard && printf '\0' && git ls-files -z --deleted
 else
@@ -702,6 +708,7 @@ fi"#;
         return Err(failure("Workspace inventory contains invalid paths"));
     }
     let mut files = Files::new();
+    let mut metadata = BTreeMap::new();
     let mut bytes = 0;
     for chunk in paths.chunks(READ_CONCURRENCY) {
         let reads = chunk
@@ -709,7 +716,8 @@ fi"#;
             .map(|path| read_local_file(host, root, path))
             .collect();
         for (path, result) in chunk.iter().zip(join_all(reads).await) {
-            let Some(text) = uploadable_text(result, path, session)? else {
+            let mode = result.as_ref().ok().and_then(|r| r.mode);
+            let Some(text) = uploadable_text(result.map(|r| r.file.content), path, session)? else {
                 skipped.insert((*path).to_owned());
                 continue;
             };
@@ -717,8 +725,13 @@ fi"#;
             if files.len() >= MAX_TOTAL_FILES || bytes > MAX_TOTAL_BYTES {
                 return Err(failure(format!("Workspace upload limit reached at {path}")));
             }
+            metadata.insert((*path).to_owned(), Stamp::with_mode(&text, mode));
             files.insert((*path).to_owned(), text);
         }
     }
-    Ok((files, skipped))
+    Ok(Snapshot {
+        files,
+        skipped,
+        metadata,
+    })
 }

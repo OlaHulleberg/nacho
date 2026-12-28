@@ -66,3 +66,31 @@ test("sleep waits for the session to fence the owner before destroying the VM", 
   assert.ok(events.indexOf("destroy") < events.indexOf("/exec"));
   assert.ok(events.indexOf("destroy") < events.findIndex(p=>p.startsWith("/ws/v2/blob/a")));
 });
+
+test("a restarted DO cannot demote a replacement boot using an earlier attachment", async () => {
+  const storage = new Map();
+  let boot = "A";
+  let ready;
+  const container = {
+    running: true,
+    getTcpPort() { return this; },
+    fetch() { return Response.json({epoch:2, boot_id:boot}); },
+    destroy() { assert.fail("replacement boot destroyed"); },
+  };
+  const ctx = {
+    container,
+    blockConcurrencyWhile(fn) { ready = fn(); },
+    storage: {get:key=>storage.get(key), put:(key,value)=>storage.set(key,value),setAlarm(){}},
+  };
+  const env = {NACHO_SESSION:{idFromString(){ assert.fail("stale demotion callback"); }}};
+  const original = new SandboxContainer(ctx,env);
+  await ready;
+  await original.fetch(new Request("https://test/ws/v2/attach",{method:"POST",headers:{
+    "x-nacho-session-id":"s","x-nacho-owner-do":"root","x-nacho-owner-epoch":"2",
+  }}));
+  assert.equal(storage.get("workspace-owner").boot_id,"A");
+  boot = "B";
+  const restarted = new SandboxContainer(ctx,env);
+  await ready;
+  await assert.rejects(restarted.alarm(), /retiring workspace changed/);
+});
