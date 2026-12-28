@@ -716,12 +716,6 @@ async fn finish_handled_command<H: Host>(
 }
 
 async fn needs_provider<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let previous = nacho_contracts::storage::KvPutReq {
-        namespace: state::NAMESPACE.into(),
-        key: "previous_view".into(),
-        value: json!(state::CHAT),
-    };
-    call_void(host, services::STORAGE, "kv_put", &previous).await?;
     update(host, |studio| {
         studio.status_banner = Some(crate::chat::SETUP_MESSAGE.into());
         studio.active_view = "settings".into();

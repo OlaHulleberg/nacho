@@ -176,6 +176,19 @@ impl NachoApp {
         true
     }
 
+    pub(crate) fn suggest_visible(&self) -> bool {
+        self.suggest_popup
+            .as_ref()
+            .is_some_and(|popup| self.open_suggest(&popup.field_id).is_some())
+    }
+
+    pub(crate) fn dismiss_open_suggest(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(popup) = &self.suggest_popup else {
+            return false;
+        };
+        self.dismiss_suggest(&popup.field_id.clone(), cx)
+    }
+
     fn dismiss_suggest(&mut self, field_id: &str, cx: &mut Context<Self>) -> bool {
         if self.open_suggest(field_id).is_none() {
             return false;

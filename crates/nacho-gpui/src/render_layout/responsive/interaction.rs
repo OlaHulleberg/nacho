@@ -102,9 +102,6 @@ impl PaneState {
         if open {
             self.active = self.drawer_key().map(str::to_owned);
         } else {
-            if self.active == self.drawer_origin {
-                self.drawer_origin = None;
-            }
             self.active.clone_from(&self.primary);
         }
     }
