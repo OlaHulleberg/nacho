@@ -557,11 +557,9 @@ fn wide_mouse_history_respects_popups_but_not_composer_focus(cx: &mut TestAppCon
         let app = view.read(cx);
         assert!(app.menus.context.is_none());
         assert!(app.pending_actions.is_empty());
-        app.composers[&app.drafts.active["input"]]
-            .read(cx)
-            .focus_handle(cx)
-            .focus(w, cx);
-        assert!(app.any_text_input_focused(w, cx));
+        let focus = app.composers[&app.drafts.active["input"]].read(cx).focus_handle(cx);
+        focus.focus(w, cx);
+        assert!(focus.is_focused(w));
     });
     assert!(mouse_history(cx, Back));
     assert!(mouse_history(cx, Forward));

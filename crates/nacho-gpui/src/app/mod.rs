@@ -626,6 +626,18 @@ impl NachoApp {
         }
     }
 
+    fn finish_root(&self, mut root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
+        root = root.children(
+            self.connection_banner(self.palette, cx)
+                .map(|el| gpui::deferred(el).with_priority(layers::CONNECTION_BANNER_PRIORITY)),
+        );
+        if !self.toasts.is_empty() {
+            let toasts = render_toasts_overlay(&self.toasts, self.palette, self.pane_state.viewport);
+            root = root.child(gpui::deferred(toasts).with_priority(layers::TOASTS_PRIORITY));
+        }
+        root.children(self.overlay_mouse_capture(cx))
+    }
+
     fn overlay_mouse_capture(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         self.navigation_blocked().then(|| {
             let capture = div()
@@ -759,15 +771,7 @@ impl Render for NachoApp {
             );
         }
         self.sync_layers(has_overlays, window, cx);
-        root = root.children(
-            self.connection_banner(palette, cx)
-                .map(|el| gpui::deferred(el).with_priority(layers::CONNECTION_BANNER_PRIORITY)),
-        );
-        if !self.toasts.is_empty() {
-            let toasts = render_toasts_overlay(&self.toasts, palette, self.pane_state.viewport);
-            root = root.child(gpui::deferred(toasts).with_priority(layers::TOASTS_PRIORITY));
-        }
-        root.children(self.overlay_mouse_capture(cx))
+        self.finish_root(root, cx)
     }
 }
 
