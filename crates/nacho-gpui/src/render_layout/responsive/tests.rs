@@ -139,8 +139,16 @@ impl UiBackend for Fixture {
         Box::pin(async { Ok(UiUpdateRes::Unchanged { version: 0 }) })
     }
 
-    fn dispatch_ui_action(&self, _: UiActionReq, _: UiClientContext) -> UiFuture<'_, UiActionRes> {
-        panic!("pane navigation should not dispatch a plugin action")
+    fn dispatch_ui_action(
+        &self,
+        req: UiActionReq,
+        _: UiClientContext,
+    ) -> UiFuture<'_, UiActionRes> {
+        assert!(matches!(
+            req.surface_id.as_str(),
+            "pane-back-b" | "pane-forward-b"
+        ));
+        Box::pin(std::future::pending())
     }
 }
 
@@ -487,7 +495,7 @@ fn routes_validate_keys_match_explicit_dismissals_and_forward_back_payloads() {
             ..Default::default()
         },
     );
-    let back = state.back_request().unwrap();
+    let back = state.history_request(false).unwrap();
     assert_eq!(back.service, "test");
     assert_eq!(back.plugin_id, "contributor");
     assert_eq!(back.action_id, "previous");
@@ -505,37 +513,61 @@ fn routes_validate_keys_match_explicit_dismissals_and_forward_back_payloads() {
     assert_eq!(state.selected(), Some("b"));
 }
 
-#[test]
-fn drawer_return_survives_a_late_or_unchanged_selection_without_looping() {
-    let viewport = Viewport {
-        width: 360.,
-        height: 600.,
-        ..Default::default()
+fn mouse_history(cx: &mut VisualTestContext, direction: gpui::NavigationDirection) -> bool {
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let event = gpui::MouseDownEvent {
+            button: gpui::MouseButton::Navigate(direction),
+            position: point(px(480.), px(140.)),
+            modifiers: Default::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let result = window.dispatch_event(gpui::PlatformInput::MouseDown(event), cx);
+        assert!(result.propagate || result.default_prevented);
+        !result.propagate
+    })
+}
+
+#[gpui::test]
+fn wide_mouse_history_respects_popups_but_not_composer_focus(cx: &mut TestAppContext) {
+    use gpui::{
+        Focusable as _,
+        NavigationDirection::{Back, Forward},
     };
-    let pick = UiActionReq {
-        surface_id: "row".into(),
-        service: "example".into(),
-        plugin_id: "contributor".into(),
-        action_id: "pick".into(),
-        payload: json!({}),
-    };
-    for (before, after) in [("one", "two"), ("one", "one"), ("two", "two")] {
-        let mut state = PaneState::default();
-        state.prepare(&layout("one"), viewport);
-        state.open("a");
-        assert!(!state.handle_action(&pick));
-        state.prepare(&layout(before), viewport);
-        assert_eq!(state.selected(), Some("b"));
-        state.open("c");
-        state.close();
-        assert!(state.restore_drawer());
-        state.prepare(&layout(after), viewport);
-        assert_eq!(state.selected(), Some("a"));
-        state.close();
-        state.prepare(&layout(after), viewport);
-        assert!(!state.restore_drawer());
-        assert_eq!(state.selected(), Some("b"));
+    let (view, cx) = mount(cx, layout("one"));
+    cx.simulate_resize(size(px(1100.), px(720.)));
+    assert!(!mouse_history(cx, Back));
+    assert!(!mouse_history(cx, Forward));
+    let mut tree = serde_json::to_value(layout("one")).unwrap();
+    for action in ["back", "forward"] {
+        tree["children"][1]["style"]["compact_pane"][action] = json!({
+            "service":"example","plugin_id":"contributor","action_id":action,"payload":{}
+        });
     }
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.ui_root = Some(Arc::new(serde_json::from_value(tree).unwrap()));
+            app.open_context_menu("menu".into(), point(px(80.), px(200.)), vec![], cx);
+        })
+    });
+    assert!(!mouse_history(cx, Forward));
+    assert!(mouse_history(cx, Back));
+    cx.update(|w, cx| {
+        let app = view.read(cx);
+        assert!(app.menus.context.is_none());
+        assert!(app.pending_actions.is_empty());
+        let focus = app.composers[&app.drafts.active["input"]].read(cx).focus_handle(cx);
+        focus.focus(w, cx);
+        assert!(focus.is_focused(w));
+    });
+    assert!(mouse_history(cx, Back));
+    assert!(mouse_history(cx, Forward));
+    cx.update(|_, cx| {
+        let pending = &view.read(cx).pending_actions;
+        assert!(pending.contains("pane-back-b"));
+        assert!(pending.contains("pane-forward-b"));
+    });
 }
 
 #[gpui::test]

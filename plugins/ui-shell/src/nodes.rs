@@ -120,7 +120,12 @@ fn compose_rail(mut children: Vec<UiNode>, expanded: bool) -> Option<UiNode> {
     })
 }
 
-pub(crate) fn stage(studio: &StudioState, mut main: Vec<UiNode>, mut bar: Vec<UiNode>) -> UiNode {
+pub(crate) fn stage(
+    history: &crate::nav::NavHistory,
+    studio: &StudioState,
+    mut main: Vec<UiNode>,
+    mut bar: Vec<UiNode>,
+) -> UiNode {
     let view = &studio.active_view;
     main.retain(|node| !matches!(node, UiNode::Spacer));
     bar.retain(|node| !matches!(node, UiNode::Spacer));
@@ -134,7 +139,8 @@ pub(crate) fn stage(studio: &StudioState, mut main: Vec<UiNode>, mut bar: Vec<Ui
             _ => ("Content", "panels-top-left"),
         };
         Box::new(CompactPane {
-            back: back_target(studio),
+            back: crate::nav::back_target(history),
+            forward: crate::nav::forward_target(history),
             label: label.into(),
             icon: icon.into(),
             primary_selection: Some(format!(
@@ -172,6 +178,7 @@ fn navigation_preview() -> Box<ActionPreview> {
     let on = [
         (SERVICE, "set_view"),
         (SERVICE, "back"),
+        (SERVICE, "forward"),
         (SERVICE, "select_session"),
         ("service.ui.sidebar", "new_thread"),
         ("service.ui.sidebar", "pick_thread"),
@@ -196,23 +203,6 @@ fn navigation_preview() -> Box<ActionPreview> {
                 size: Some(22),
             }],
         },
-    })
-}
-
-fn back_target(studio: &StudioState) -> Option<UiActionTarget> {
-    let (action, payload) = match studio.active_view.as_str() {
-        crate::state::CHAT => return None,
-        "settings" if studio.settings_tab != "__index" => (
-            "set_view",
-            serde_json::json!({"view": "settings", "tab": "__index"}),
-        ),
-        _ => ("back", serde_json::json!({})),
-    };
-    Some(UiActionTarget {
-        service: SERVICE.into(),
-        plugin_id: ID.into(),
-        action_id: action.into(),
-        payload,
     })
 }
 

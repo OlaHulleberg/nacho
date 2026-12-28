@@ -609,6 +609,8 @@ pub struct CompactPane {
     pub dismiss_on: Vec<ActionMatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub back: Option<super::UiActionTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward: Option<super::UiActionTarget>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

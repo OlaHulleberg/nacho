@@ -733,10 +733,23 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.navigate_back_inner(
+            keyboard_visible || self.any_text_input_focused(window, cx),
+            window,
+            cx,
+        )
+    }
+
+    pub(super) fn navigate_back_inner(
+        &mut self,
+        dismiss_input: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if self.menus.hold.dismiss(cx) {
             return true;
         }
-        if keyboard_visible || self.any_text_input_focused(window, cx) {
+        if dismiss_input {
             self.focus_handle.focus(window, cx);
             self.keyboard(false);
             return true;
@@ -751,7 +764,21 @@ impl NachoApp {
         }
         self.dismiss(cx)
             || self.layers.dismissal().is_some()
-            || self.navigate_panes(window, cx)
+            || (!self.pane_state.overlay_visible && self.navigate_panes(false, window, cx))
+    }
+
+    pub(super) fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        !self.navigation_blocked() && self.navigate_panes(true, window, cx)
+    }
+
+    pub(super) fn navigation_blocked(&self) -> bool {
+        self.menus.hold.active()
+            || self.lightbox.is_some()
+            || self.menus.context.is_some()
+            || self.dropdown.id.is_some()
+            || self.suggest_visible()
+            || self.pane_state.overlay_visible
+            || self.layers.dismissal().is_some()
     }
 
     fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
@@ -764,6 +791,8 @@ impl NachoApp {
             self.close_context_menu(cx);
         } else if self.dropdown.id.is_some() {
             self.close_dropdown(cx);
+        } else if self.dismiss_open_suggest(cx) {
+            return true;
         } else if let Some(req) = self.layers.dismissal()
             && !self.pending_actions.contains(&req.surface_id)
         {

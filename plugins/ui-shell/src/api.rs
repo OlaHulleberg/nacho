@@ -136,7 +136,8 @@ async fn ui_action<H: Host>(
         "toggle_sidebar" => toggle_sidebar(host).await?,
         "resize_sidebar" => resize_sidebar(host, &request.payload).await?,
         "set_view" => set_view(host, &request.payload).await?,
-        "back" => back(host).await?,
+        "back" => crate::nav::step(host, false).await?,
+        "forward" => crate::nav::step(host, true).await?,
         "select_session" => select_session(host, &request.payload).await?,
         "toggle_panel" => toggle_panel(host).await?,
         "close_drawer" => close_drawer(host).await?,
@@ -194,9 +195,7 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
         return Ok(failed(format!("unknown view {view}")));
     }
     let mut studio = state::load(host).await?;
-    if studio.active_view != view {
-        state::save_previous_view(host, Some(&studio.active_view)).await?;
-    }
+    let before = crate::nav::NavEntry::from(&studio);
     if view == "settings"
         && let Some(tab) = state::payload_string(payload, "tab")
         && studio.settings_tab != tab
@@ -205,21 +204,8 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
         studio.status_banner = None;
     }
     studio.navigate(&view);
-    persist(host, &studio).await?;
+    crate::nav::record_transition(host, before, &studio).await?;
     Ok(done(json!({ "active_view": view })))
-}
-
-async fn back<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
-    let mut studio = state::load(host).await?;
-    let target = match state::load_previous_view(host).await? {
-        Some(view) if view != studio.active_view && is_valid_view(host, &view).await => view,
-        _ => CHAT.to_owned(),
-    };
-    studio.navigate(&target);
-    studio.clear_view_state();
-    state::save_previous_view(host, None).await?;
-    persist(host, &studio).await?;
-    Ok(done(json!({ "active_view": target })))
 }
 
 async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, HostError> {
@@ -227,13 +213,13 @@ async fn select_session<H: Host>(host: &H, payload: &Value) -> Result<UiActionRe
         return Ok(failed("missing session_id".to_owned()));
     };
     let mut studio = state::load(host).await?;
+    let before = crate::nav::NavEntry::from(&studio);
     if studio.selected_session_id.as_ref() != Some(&id) {
         studio.selected_session_id = Some(id.clone());
         studio.clear_view_state();
     }
     studio.navigate(CHAT);
-    state::save_previous_view(host, None).await?;
-    persist(host, &studio).await?;
+    crate::nav::record_transition(host, before, &studio).await?;
     Ok(done(json!({ "session_id": id })))
 }
 
@@ -314,7 +300,7 @@ async fn persist<H: Host>(host: &H, studio: &state::StudioState) -> Result<(), H
     state::emit_updated(host).await
 }
 
-fn done(data: Value) -> UiActionRes {
+pub(crate) fn done(data: Value) -> UiActionRes {
     UiActionRes {
         ok: true,
         message: None,

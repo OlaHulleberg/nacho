@@ -90,11 +90,12 @@ async fn window_cached<H: Host>(
             .remove(CENTER)
             .unwrap_or_default();
     }
+    let history = crate::nav::reconcile(host, &studio).await?;
     let compact = key
         .client_context
         .is_some_and(|client| matches!(client.viewport, UiViewport::Compact | UiViewport::Medium));
     Ok(assemble_surface(
-        (&studio, compact),
+        (&studio, compact, &history),
         resolved.remove(LEFT_RAIL).unwrap_or_default(),
         main,
         resolved.remove(STATUS_BAR).unwrap_or_default(),
@@ -174,7 +175,7 @@ fn has_content(nodes: &[UiNode]) -> bool {
 }
 
 fn assemble_surface(
-    (studio, compact): (&StudioState, bool),
+    (studio, compact, history): (&StudioState, bool, &crate::nav::NavHistory),
     mut left: Vec<UiNode>,
     mut main: Vec<UiNode>,
     mut bar: Vec<UiNode>,
@@ -189,7 +190,7 @@ fn assemble_surface(
     if compact || !studio.focused() || !has_content(&main) {
         children.extend(nodes::rail(left, studio, compact));
     }
-    children.push(nodes::stage(studio, main, bar));
+    children.push(nodes::stage(history, studio, main, bar));
     children.extend(nodes::overlay_stack(layers));
     surface(children)
 }
@@ -221,7 +222,7 @@ mod tests {
             children: vec![UiNode::Divider],
         };
         let surface = assemble_surface(
-            (studio, false),
+            (studio, false, &Default::default()),
             vec![slot()],
             vec![slot()],
             vec![],
@@ -298,7 +299,13 @@ mod tests {
             },
             children: vec![UiNode::Divider],
         };
-        let surface = assemble_surface((&studio, true), vec![slot()], vec![slot()], vec![], vec![]);
+        let surface = assemble_surface(
+            (&studio, true, &Default::default()),
+            vec![slot()],
+            vec![slot()],
+            vec![],
+            vec![],
+        );
         let UiNode::Box { children, .. } = surface.root else {
             panic!()
         };
@@ -318,10 +325,6 @@ mod tests {
         );
         assert_eq!(panes(&studio).len(), 1);
         studio.active_view = "settings".into();
-        let back = panes(&studio)[1].1.back.clone().unwrap();
-        assert_eq!(back.action_id, "set_view");
-        assert_eq!(back.payload["tab"], "__index");
-        studio.settings_tab = "__index".into();
-        assert_eq!(panes(&studio)[1].1.back.as_ref().unwrap().action_id, "back");
+        assert!(panes(&studio)[1].1.back.is_none());
     }
 }

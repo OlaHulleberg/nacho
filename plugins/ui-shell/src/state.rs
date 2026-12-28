@@ -9,7 +9,7 @@ pub(crate) const MIN_RAIL_WIDTH: u16 = 200;
 pub(crate) const MAX_RAIL_WIDTH: u16 = 480;
 pub(crate) const NAMESPACE: &str = "ui_state";
 pub(crate) const KEY: &str = "studio";
-pub(crate) const PREVIOUS_VIEW_KEY: &str = "previous_view";
+pub(crate) const NAV_HISTORY_KEY: &str = "nav_history";
 pub(crate) const CLOSED: &str = "closed";
 pub(crate) const CHANGES: &str = "changes";
 pub(crate) const CHAT: &str = "chat";
@@ -100,31 +100,6 @@ pub(crate) async fn save<H: Host>(host: &H, state: &StudioState) -> Result<(), H
     call_void(host, services::STORAGE, "kv_put", &request).await
 }
 
-pub(crate) async fn load_previous_view<H: Host>(host: &H) -> Result<Option<String>, HostError> {
-    let request = KvGetReq {
-        namespace: NAMESPACE.to_owned(),
-        key: PREVIOUS_VIEW_KEY.to_owned(),
-    };
-    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
-    match response.value {
-        Some(value) => serde_json::from_value(value)
-            .map_err(|error| HostError::new("decode", error.to_string())),
-        None => Ok(None),
-    }
-}
-
-pub(crate) async fn save_previous_view<H: Host>(
-    host: &H,
-    view: Option<&str>,
-) -> Result<(), HostError> {
-    let request = KvPutReq {
-        namespace: NAMESPACE.to_owned(),
-        key: PREVIOUS_VIEW_KEY.to_owned(),
-        value: encode(&view)?,
-    };
-    call_void(host, services::STORAGE, "kv_put", &request).await
-}
-
 pub(crate) async fn emit_updated<H: Host>(host: &H) -> Result<(), HostError> {
     host.emit(topics::UI_UPDATED, json!({ "kind": "state" }))
         .await
@@ -142,12 +117,7 @@ pub(crate) async fn forget_views<H: Host>(
     if removed.contains(&studio.active_view) {
         studio.navigate(CHAT);
         save(host, &studio).await?;
-        save_previous_view(host, None).await?;
-    } else if load_previous_view(host)
-        .await?
-        .is_some_and(|view| removed.contains(&view))
-    {
-        save_previous_view(host, None).await?;
     }
+    crate::nav::forget(host, removed, &studio).await?;
     Ok(studio)
 }
