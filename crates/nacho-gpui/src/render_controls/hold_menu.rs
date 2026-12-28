@@ -7,9 +7,9 @@ use crate::{
 };
 use gpui::{
     Anchor, Bounds, Context, DispatchPhase, Div, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, TouchDragEvent, TouchPhase, Window,
-    anchored, canvas, deferred, div, point, px,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, TouchDragEvent,
+    TouchPhase, Window, anchored, canvas, deferred, div, point, px,
 };
 use gpui_component::{h_flex, v_flex};
 use nacho_contracts::ui::{DropdownItem, MenuDivider, UiActionReq};
@@ -385,8 +385,10 @@ fn popup(
         .opacity(alpha)
         .top(px(14. * (1. - progress)))
         .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-        .on_mouse_down_out(rctx.cx.listener(|app, _, _, cx| {
-            app.menus.hold.dismiss(cx);
+        .on_mouse_down_out(rctx.cx.listener(|app, ev: &MouseDownEvent, _, cx| {
+            if !matches!(ev.button, MouseButton::Navigate(_)) {
+                app.menus.hold.dismiss(cx);
+            }
         }));
     let mut list = v_flex()
         .w_full()

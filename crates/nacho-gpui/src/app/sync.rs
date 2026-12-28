@@ -764,7 +764,7 @@ impl NachoApp {
         }
         self.dismiss(cx)
             || self.layers.dismissal().is_some()
-            || self.navigate_panes(false, window, cx)
+            || (!self.pane_state.overlay_visible && self.navigate_panes(false, window, cx))
     }
 
     pub(super) fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {

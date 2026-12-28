@@ -23,7 +23,9 @@ impl From<&StudioState> for NavEntry {
     fn from(studio: &StudioState) -> Self {
         Self {
             view: studio.active_view.clone(),
-            session_id: studio.selected_session_id.clone(),
+            session_id: (studio.active_view == state::CHAT)
+                .then(|| studio.selected_session_id.clone())
+                .flatten(),
             settings_tab: (studio.active_view == "settings").then(|| {
                 match studio.settings_tab.as_str() {
                     "agents" => "runtimes".into(),
@@ -75,7 +77,9 @@ impl NavHistory {
             }
             studio.navigate(&target.view);
             studio.clear_view_state();
-            studio.selected_session_id.clone_from(&target.session_id);
+            if target.view == state::CHAT {
+                studio.selected_session_id.clone_from(&target.session_id);
+            }
             if let Some(tab) = &target.settings_tab {
                 studio.settings_tab.clone_from(tab);
             }
@@ -180,11 +184,32 @@ pub(crate) async fn step(host: &impl Host, forward: bool) -> Result<UiActionRes,
     let mut studio = state::load(host).await?;
     let mut history = load(host).await?;
     history.observe((&studio).into());
-    let navigated = history.advance(host, forward, &mut studio).await?;
-    persist(host, &history, &studio).await?;
+    let navigated = history.advance(host, forward, &mut studio).await?
+        || (!forward && fallback_chat(&mut history, &mut studio));
+    if navigated {
+        persist(host, &history, &studio).await?;
+    } else {
+        save(host, &history).await?;
+        state::emit_updated(host).await?;
+    }
     Ok(done(
         json!({"navigated": navigated, "active_view": studio.active_view, "selected_session_id":studio.selected_session_id}),
     ))
+}
+
+fn fallback_chat(history: &mut NavHistory, studio: &mut StudioState) -> bool {
+    if studio.active_view == state::CHAT {
+        return false;
+    }
+    studio.navigate(state::CHAT);
+    studio.clear_view_state();
+    if let Some(old) = history.current.replace((&*studio).into()) {
+        history.forward.push(old);
+        if history.forward.len() > MAX_HISTORY {
+            history.forward.remove(0);
+        }
+    }
+    true
 }
 
 fn target(action: &str) -> UiActionTarget {
@@ -345,6 +370,24 @@ mod tests {
                 "a"
             );
             assert_eq!(step(host, false).await.unwrap().data["navigated"], false);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn cold_boot_back_leaves_non_chat_views_and_deleted_sessions_keep_settings() {
+        poll_once(async {
+            let host = &Memory::default();
+            let cold = page("settings", "deleted", "appearance");
+            state::save(host, &cold).await.unwrap();
+            assert!(back_target(&reconcile(host, &cold).await.unwrap()).is_none());
+            let back = step(host, false).await.unwrap();
+            assert_eq!(back.data["navigated"], true);
+            assert_eq!(back.data["active_view"], "chat");
+            let forward = step(host, true).await.unwrap();
+            assert_eq!(forward.data["navigated"], true);
+            assert_eq!(forward.data["active_view"], "settings");
+            assert_eq!(state::load(host).await.unwrap().settings_tab, "appearance");
         })
         .unwrap();
     }
