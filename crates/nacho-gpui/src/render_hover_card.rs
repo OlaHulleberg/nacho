@@ -26,35 +26,22 @@ const SECTION_LINES: usize = 8;
 pub(crate) struct HoverCardView {
     card: Rc<HoverCard>,
     palette: NachoPalette,
-    _tick: Option<Task<()>>,
-}
-
-impl HoverCardView {
-    pub(crate) fn new(card: Rc<HoverCard>, palette: NachoPalette, cx: &mut Context<Self>) -> Self {
-        let live = card
-            .status
-            .as_ref()
-            .is_some_and(|status| status.started_at_ms.is_some());
-        let tick = live.then(|| {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        return;
-                    }
-                }
-            })
-        });
-        Self {
-            card,
-            palette,
-            _tick: tick,
-        }
-    }
+    tick: Option<Task<()>>,
 }
 
 impl Render for HoverCardView {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let live = self
+            .card
+            .status
+            .as_ref()
+            .is_some_and(|status| status.started_at_ms.is_some());
+        self.tick = live.then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+        });
         render_card(&self.card, self.palette, window)
     }
 }
@@ -70,7 +57,11 @@ pub(crate) fn with_hover(
     };
     let card = Rc::new(card.clone());
     el.tooltip(move |window, cx| {
-        let view = cx.new(|cx| HoverCardView::new(card.clone(), palette, cx));
+        let view = cx.new(|_| HoverCardView {
+            card: card.clone(),
+            palette,
+            tick: None,
+        });
         Tooltip::element(move |_, _| view.clone())
             .p(px(PADDING))
             .rounded(px(10.))
