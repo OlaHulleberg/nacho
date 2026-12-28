@@ -248,30 +248,26 @@ fn is_task_active(state: WorkState) -> bool {
     )
 }
 
+fn started_at(session: &SessionMeta, task: Option<&TaskView>) -> Option<u64> {
+    match task {
+        Some(task) => task.started_at_ms,
+        None => (session.created_at_ms > 0).then_some(session.created_at_ms),
+    }
+}
+
 fn duration_for(
     session: &SessionMeta,
     task: Option<&TaskView>,
     running: bool,
     now_ms: u64,
 ) -> Option<u64> {
-    if let Some(task) = task {
-        let start = task.started_at_ms?;
-        return if running {
-            Some(now_ms.saturating_sub(start))
-        } else {
-            task.finished_at_ms
-                .map(|finished| finished.saturating_sub(start))
-        };
-    }
-    if session.created_at_ms == 0 {
-        return None;
-    }
-    if running {
-        Some(now_ms.saturating_sub(session.created_at_ms))
-    } else {
-        (session.updated_at_ms > session.created_at_ms)
-            .then(|| session.updated_at_ms.saturating_sub(session.created_at_ms))
-    }
+    let start = started_at(session, task)?;
+    let end = match task {
+        _ if running => now_ms,
+        Some(task) => task.finished_at_ms?,
+        None => Some(session.updated_at_ms).filter(|updated| *updated > start)?,
+    };
+    end.checked_sub(start)
 }
 
 fn depth_of(id: &str, root_id: &str, parents: &BTreeMap<String, String>) -> u16 {

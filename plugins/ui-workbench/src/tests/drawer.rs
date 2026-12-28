@@ -97,7 +97,7 @@ fn lineage_rows_describe_agents_on_hover() {
         "service.orchestration.list_task_views".into(),
         json!({"tasks":[{
             "task_id":"live", "parent_session_id":"sess-1", "child_session_id":"sess-2",
-            "title":title, "work_state":"working", "summary":"Partial",
+            "title":title, "work_state":"working", "summary":"Partial", "started_at_ms":1,
             "provider_id":"harness", "model":"large", "reasoning_effort":"high",
             "role":"review", "isolation":"worktree", "runtime_id":"local",
             "worktree_branch":"task/live", "worktree_path":"/home/me/trees/live",
@@ -121,7 +121,7 @@ fn lineage_rows_describe_agents_on_hover() {
     let card = |id| find(&root, id).unwrap()["style"]["hover_card"].clone();
     let live = card("lineage-sess-2");
     assert_eq!(live["title"], title);
-    assert_eq!(live["status"], json!({"label":"Running","tone":"accent"}));
+    assert_eq!(live["status"], json!({"label":"Running","tone":"accent","started_at_ms":1}));
     let rows = |card: &Value| {
         let rows = card["rows"].as_array().cloned().unwrap_or_default();
         rows.iter()
@@ -150,6 +150,28 @@ fn lineage_rows_describe_agents_on_hover() {
         old["sections"],
         json!([{"label":"Error","text":"Exit 1","tone":"danger"}])
     );
+}
+
+#[test]
+fn skewed_clocks_omit_durations() {
+    let mut host = host();
+    host.seed_studio(json!({"drawer":"changes","selected_session_id":"sess-1"}));
+    host.responses.insert(
+        "service.orchestration.list_task_views".into(),
+        json!({"tasks":[
+            {"task_id":"live", "parent_session_id":"sess-1", "child_session_id":"sess-2",
+             "title":"Live", "work_state":"working", "started_at_ms":u64::MAX},
+            {"task_id":"old", "parent_session_id":"sess-1", "child_session_id":"sess-4",
+             "title":"Old", "work_state":"result_available", "started_at_ms":9, "finished_at_ms":1}
+        ]}),
+    );
+    assert!(action(&host, "toggle_previous_agents", json!({})).ok);
+    let root = page(&host, "wide");
+    for (id, label) in [("lineage-sess-2", "Running"), ("lineage-sess-4", "Done")] {
+        let row = find(&root, id).unwrap();
+        assert_eq!(row["style"]["hover_card"]["status"]["label"], label);
+        assert!(!row["children"][1].to_string().contains("\"mono\":true"));
+    }
 }
 
 #[test]

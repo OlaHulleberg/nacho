@@ -1,7 +1,7 @@
 use nacho_contracts::orchestration::{TaskRole, TaskView, WorkState, WorkspaceIsolation};
 use nacho_contracts::ui::{HoverCard, HoverCardRow, HoverCardSection, HoverCardStatus, UiTone};
 
-use super::{LineageEntry, format_duration_compact, truncate_title};
+use super::{LineageEntry, started_at, truncate_title};
 use crate::agents::{AgentIcons, role_label, target_label};
 
 const PREVIEW_CHARS: usize = 280;
@@ -28,20 +28,21 @@ fn status(entry: &LineageEntry, running: bool) -> HoverCardStatus {
         (false, _) => ("Idle", UiTone::Muted),
     };
     HoverCardStatus {
-        label: match entry.duration_ms {
+        label: match entry.duration_ms.filter(|_| !running) {
             Some(ms) => format!("{label} · {}", format_duration(ms)),
             None => label.to_owned(),
         },
         tone,
+        started_at_ms: started_at(&entry.session, entry.task.as_ref()).filter(|_| running),
     }
 }
 
 fn format_duration(ms: u64) -> String {
-    let minutes = ms / 60_000;
-    if minutes >= 60 && !minutes.is_multiple_of(60) {
-        format!("{}h {}m", minutes / 60, minutes % 60)
-    } else {
-        format_duration_compact(ms)
+    let seconds = ms / 1000;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds}s"),
+        (hours, minutes, _) => format!("{hours}h {minutes}m"),
     }
 }
 

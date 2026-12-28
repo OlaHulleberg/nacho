@@ -20,6 +20,8 @@ pub struct HoverCardStatus {
     pub label: String,
     #[serde(default)]
     pub tone: UiTone,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
