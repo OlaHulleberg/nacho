@@ -61,6 +61,34 @@ fn deliver(host: &FakeHost, req: webhook::Request) -> u16 {
 }
 
 #[test]
+fn merged_requires_a_merge_and_ignores_the_connected_sender_unless_enabled() {
+    let host = FakeHost::default();
+    let mut args = program();
+    args["trigger"]["config"]["events"] = json!(["pull_request.merged"]);
+    let item = tool(&host, "create", args.clone()).unwrap();
+    let send = |item: &Value, body: &Value, n| {
+        let mut req = request(item["id"].as_str().unwrap(), n);
+        req.body = body.to_string();
+        deliver(&host, req)
+    };
+    let mut body = payload(1);
+    body["action"] = json!("closed");
+    body["pull_request"]["merged"] = json!(false);
+    assert_eq!(send(&item, &body, 1), 204);
+    body["pull_request"]["merged"] = json!(true);
+    body["sender"] = json!({"login":"Octo"});
+    assert_eq!(send(&item, &body, 2), 204);
+    args["trigger"]["config"]["include_self"] = json!(true);
+    let opted_in = tool(&host, "create", args).unwrap();
+    assert_eq!(send(&opted_in, &body, 3), 202);
+    let update = json!({"id":opted_in["id"],"trigger":program()["trigger"]});
+    let updated = tool(&host, "update", update).unwrap();
+    assert_eq!(updated["trigger"]["config"]["include_self"], true);
+    body["sender"]["login"] = json!("peer");
+    assert_eq!(send(&item, &body, 4), 202);
+}
+
+#[test]
 fn rejects_replays_without_spending_another_run() {
     let host = FakeHost::default();
     let item = legacy(&host);

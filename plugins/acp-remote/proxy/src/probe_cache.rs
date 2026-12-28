@@ -360,7 +360,9 @@ impl ProbeCache {
         key: VersionCacheKey,
         value: AcpProxyInstalledVersion,
     ) {
-        self.versions.lock().await.insert(key, value);
+        if value.version.is_some() {
+            self.versions.lock().await.insert(key, value);
+        }
     }
 
     pub(crate) async fn evict_harness(&self, harness_id: &str) {

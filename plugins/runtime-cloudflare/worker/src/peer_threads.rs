@@ -202,6 +202,15 @@ pub(crate) fn parse_peer_error(status: u16, body: &str) -> KernelError {
     KernelError::plugin("peer_error", format!("Peer thread returned HTTP {status}"))
 }
 
+fn indexed_parent(row: &Value) -> Option<&str> {
+    if row["kind"] == "subagent" || (row["kind"] == "thread" && row["forked_from_seq"].is_null()) {
+        return row["parent_session_id"]
+            .as_str()
+            .filter(|id| !id.is_empty());
+    }
+    None
+}
+
 pub(crate) fn check_account_thread(id: &str, thread: Option<&Value>) -> Result<(), KernelError> {
     let Some(thread) = thread.filter(|row| row["session_id"] == id && row["deleted"] == false) else {
         return Err(KernelError::plugin(
@@ -280,6 +289,31 @@ impl CfPeerThreads {
         }
         serde_json::from_str(&text)
             .map_err(|err| KernelError::Serialization(err.to_string()))
+    }
+
+    async fn read_owner(&self, id: &str) -> Result<String, KernelError> {
+        let mut owner = id.to_owned();
+        for _ in 0..16 {
+            if !owner.starts_with("sub-") {
+                return Ok(owner);
+            }
+            let row = account::get_thread(&self.env, &owner)
+                .await
+                .ok_or_else(|| {
+                    KernelError::plugin(
+                        "thread_not_found",
+                        format!("No account thread for {owner}"),
+                    )
+                })?;
+            let Some(parent) = indexed_parent(&row) else {
+                return Ok(owner);
+            };
+            parent.clone_into(&mut owner);
+        }
+        Err(KernelError::plugin(
+            "invalid_request",
+            "Invalid subagent ancestry",
+        ))
     }
 
     async fn resolve_caller_context(
@@ -424,7 +458,8 @@ impl PeerThreads for CfPeerThreads {
         let origin = self.origin.clone();
         Box::pin(async move {
             let client = CfPeerThreads { state, env, origin };
-            if client.is_self_object(&req.thread_id)? {
+            let owner = client.read_owner(&req.thread_id).await?;
+            if client.is_self_object(&owner)? {
                 return Ok(ReadThreadRes {
                     page: Default::default(),
                     session: None,
@@ -433,7 +468,7 @@ impl PeerThreads for CfPeerThreads {
                 });
             }
             client
-                .post_session(&req.thread_id, "/internal/orchestration/read", &json!(req))
+                .post_session(&owner, "/internal/orchestration/read", &json!(req))
                 .await
         })
     }
@@ -470,7 +505,8 @@ impl PeerThreads for CfPeerThreads {
         let origin = self.origin.clone();
         Box::pin(async move {
             let client = CfPeerThreads { state, env, origin };
-            if client.is_self_object(&req.thread_id)? {
+            let owner = client.read_owner(&req.thread_id).await?;
+            if client.is_self_object(&owner)? {
                 return Err(KernelError::plugin(
                     "thread_not_found",
                     format!("thread {} not found", req.thread_id),
@@ -479,14 +515,14 @@ impl PeerThreads for CfPeerThreads {
             let body = PeerSendBody {
                 agent: req.agent,
                 automation: req.automation,
-                thread_id: req.thread_id.clone(),
+                thread_id: req.thread_id,
                 message: req.message,
                 mode: req.mode,
                 fallback_model_config: req.fallback_model_config,
                 fallback_context_window: req.fallback_context_window,
             };
             client
-                .post_session(&req.thread_id, "/internal/orchestration/send", &json!(body))
+                .post_session(&owner, "/internal/orchestration/send", &json!(body))
                 .await
         })
     }
@@ -500,7 +536,8 @@ impl PeerThreads for CfPeerThreads {
         let origin = self.origin.clone();
         Box::pin(async move {
             let client = CfPeerThreads { state, env, origin };
-            if client.is_self_object(&req.thread_id)? {
+            let owner = client.read_owner(&req.thread_id).await?;
+            if client.is_self_object(&owner)? {
                 return Ok(WaitThreadRes {
                     summary_truncated: false,
                     thread_id: req.thread_id,
@@ -510,7 +547,7 @@ impl PeerThreads for CfPeerThreads {
                 });
             }
             client
-                .post_session(&req.thread_id, "/internal/orchestration/wait", &json!(req))
+                .post_session(&owner, "/internal/orchestration/wait", &json!(req))
                 .await
         })
     }
@@ -937,7 +974,10 @@ async fn handle_wait(ctx: &InternalContext<'_>, mut req: WaitThreadReq) -> Resul
             summary: None,
         }));
     }
-    let max_ms = req.timeout_ms.unwrap_or(30_000).min(120_000);
+    let max_ms = req
+        .timeout_ms
+        .unwrap_or(30_000)
+        .min(nacho_orchestration::limits::WAIT_THREAD_MAX_MS);
     let Some(remaining_ms) = wait_for_active_turn(ctx, &req.thread_id, max_ms).await else {
         let mut summary = latest_event_summary(ctx.kernel, &req.thread_id).await;
         return Ok(json!(WaitThreadRes {
@@ -1014,6 +1054,16 @@ mod tests {
             json!({"remote_url":"https://github.com/org/repo"})
         );
         Ok(())
+    }
+
+    #[test]
+    fn reads_follow_indexed_subagents_but_not_forks() {
+        let mut row = json!({"kind":"subagent", "parent_session_id":"root"});
+        assert_eq!(indexed_parent(&row), Some("root"));
+        row["kind"] = json!("thread");
+        assert_eq!(indexed_parent(&row), Some("root"));
+        row["forked_from_seq"] = json!(5);
+        assert_eq!(indexed_parent(&row), None);
     }
 
     #[test]

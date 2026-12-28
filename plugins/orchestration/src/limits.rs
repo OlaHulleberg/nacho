@@ -14,6 +14,7 @@ pub const LIST_THREADS_MAX_LIMIT: usize = 500;
 pub const MAILBOX_DEFAULT_LIMIT: usize = 20;
 pub const MAILBOX_MAX_LIMIT: usize = 500;
 pub const MAILBOX_DEFAULT_MAX_CHARS: usize = 2_000;
+pub const WAIT_THREAD_MAX_MS: u64 = 90_000;
 pub const SUMMARY_DEFAULT_MAX_CHARS: usize = 8_000;
 
 pub fn cap_summary(summary: &mut Option<String>, full: bool, max_chars: Option<usize>) -> bool {
@@ -54,7 +55,7 @@ pub async fn thread_page<E, F: Future<Output = Result<GetEventsRes, E>>>(
     let mut page = ReadThreadPage::default();
     if tail {
         events.reverse();
-        page.has_older = events.len() > limit;
+        page.has_older = events.len() > limit || events.last().is_some_and(|e| e.seq > 1);
         if let Some(before) = req.before_seq {
             let probe = query(req, before.saturating_sub(1), None, 1);
             page.has_newer = !fetch(probe).await?.events.is_empty();
@@ -64,6 +65,12 @@ pub async fn thread_page<E, F: Future<Output = Result<GetEventsRes, E>>>(
             || events
                 .last()
                 .is_some_and(|e| req.before_seq.is_some_and(|n| e.seq >= n));
+        if !page.has_newer
+            && let Some(last) = events.last()
+        {
+            let probe = query(req, last.seq, None, 1);
+            page.has_newer = !fetch(probe).await?.events.is_empty();
+        }
         events.retain(|e| req.before_seq.is_none_or(|n| e.seq < n));
         if after > 0 {
             let probe = query(req, 0, Some(after.saturating_add(1)), 1);

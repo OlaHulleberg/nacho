@@ -13,6 +13,8 @@ pub(super) struct Config {
     pub name: String,
     pub repository: String,
     pub events: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub include_self: bool,
     #[serde(default)]
     pub prompt: Option<String>,
     #[serde(default)]
@@ -104,12 +106,37 @@ impl Config {
         Ok(())
     }
 
-    pub(super) fn matches(&self, event: &str, payload: &Value) -> bool {
+    pub(super) async fn matches(
+        &self,
+        host: &impl super::Host,
+        event: &str,
+        payload: &Value,
+    ) -> bool {
         let repo = string(&payload["repository"]["full_name"]);
         let action = string(&payload["action"]);
         let qualified = format!("{event}.{action}");
-        repo.eq_ignore_ascii_case(&self.repository)
-            && self.events.iter().any(|e| e == event || e == &qualified)
+        let merged = event == "pull_request"
+            && action == "closed"
+            && payload["pull_request"]["merged"] == true;
+        if !repo.eq_ignore_ascii_case(&self.repository)
+            || !self
+                .events
+                .iter()
+                .any(|e| e == event || e == &qualified || (merged && e == "pull_request.merged"))
+        {
+            return false;
+        }
+        let sender = string(&payload["sender"]["login"]);
+        if self.include_self || sender.is_empty() {
+            return true;
+        }
+        !host
+            .call(super::services::GITHUB, "status", Value::Null)
+            .await
+            .is_ok_and(|status| {
+                status["connected"] == true
+                    && sender.eq_ignore_ascii_case(string(&status["account"]))
+            })
     }
 
     pub(super) fn evaluate(
@@ -117,9 +144,6 @@ impl Config {
         event: &str,
         payload: &Value,
     ) -> Result<Option<String>, HostError> {
-        if !self.matches(event, payload) {
-            return Ok(None);
-        }
         let output = if let Some(code) = &self.code {
             let Some(result) = run(code, event, payload)? else {
                 return Ok(None);

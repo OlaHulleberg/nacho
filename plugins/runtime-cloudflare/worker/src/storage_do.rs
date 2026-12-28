@@ -18,6 +18,7 @@ use crate::stream_cf::StreamHub;
 pub(crate) const SCHEMA_VERSION: u32 = 1;
 const PLUGIN_ID: &str = "nacho.cf.storage-do";
 const VERSION: &str = "0.1.0";
+const LOG_PAGE_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_LOG_LIMIT: usize = 512;
 const MAX_LOG_LIMIT: usize = 4096;
 const DEFAULT_LIST_LIMIT: usize = 1024;
@@ -910,26 +911,41 @@ impl DoSqliteStoragePlugin {
             .ok_or_else(|| KernelError::plugin("storage", "Missing transaction result"))
     }
 
+    fn log_page(
+        &self,
+        query: &str,
+        bindings: Vec<SqlStorageValue>,
+    ) -> Result<storage::LogReadRes, KernelError> {
+        let cursor = self.exec(query, bindings)?;
+        let mut entries = Vec::new();
+        let mut remaining = LOG_PAGE_BYTES;
+        for row in cursor.next::<LogRow>() {
+            let row = row.map_err(storage_failure)?;
+            if !entries.is_empty() && row.data.len() > remaining {
+                break;
+            }
+            remaining = remaining.saturating_sub(row.data.len());
+            entries.push(storage::LogEntry {
+                seq: row.seq as u64,
+                data: decode(&row.data)?,
+            });
+            if remaining == 0 {
+                break;
+            }
+        }
+        Ok(storage::LogReadRes { entries })
+    }
+
     fn log_read(&self, req: storage::LogReadReq) -> Result<storage::LogReadRes, KernelError> {
         let limit = req.limit.unwrap_or(DEFAULT_LOG_LIMIT).min(MAX_LOG_LIMIT);
-        let rows: Vec<LogRow> = self.rows(
+        self.log_page(
             "SELECT seq, data FROM logs WHERE stream = ? AND seq > ? ORDER BY seq LIMIT ?",
             vec![
                 req.stream.into(),
                 (req.after_seq as i64).into(),
                 (limit as i64).into(),
             ],
-        )?;
-        let entries = rows
-            .into_iter()
-            .map(|row| {
-                Ok(storage::LogEntry {
-                    seq: row.seq as u64,
-                    data: decode(&row.data)?,
-                })
-            })
-            .collect::<Result<Vec<_>, KernelError>>()?;
-        Ok(storage::LogReadRes { entries })
+        )
     }
 
     fn log_tail(&self, req: storage::LogTailQuery) -> Result<storage::LogReadRes, KernelError> {
@@ -953,25 +969,12 @@ impl DoSqliteStoragePlugin {
         } else {
             "SELECT seq, data FROM logs WHERE stream = ? AND seq <= ? ORDER BY seq DESC LIMIT ?"
         };
-        let mut rows: Vec<LogRow> = self.rows(
+        let mut page = self.log_page(
             sql,
-            vec![
-                req.tail.stream.into(),
-                cursor.into(),
-                (limit as i64).into(),
-            ],
+            vec![req.tail.stream.into(), cursor.into(), (limit as i64).into()],
         )?;
-        rows.reverse();
-        let entries = rows
-            .into_iter()
-            .map(|row| {
-                Ok(storage::LogEntry {
-                    seq: row.seq as u64,
-                    data: decode(&row.data)?,
-                })
-            })
-            .collect::<Result<Vec<_>, KernelError>>()?;
-        Ok(storage::LogReadRes { entries })
+        page.entries.reverse();
+        Ok(page)
     }
 }
 

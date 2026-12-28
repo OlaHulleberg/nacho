@@ -209,6 +209,7 @@ impl Forwarder {
             let first = !draft.started;
             draft.record(&frame);
             let persist = (first && draft.started)
+                || (frame["type"] == "tool_result" && frame["ok"] == false)
                 || matches!(
                     frame["type"].as_str(),
                     Some("input_delivery" | "assistant_segment" | "usage" | "context_updated")

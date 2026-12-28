@@ -50,7 +50,7 @@ pub(crate) async fn receive(host: &impl Host, req: Request) -> Result<u16, HostE
             return Ok(204);
         }
         let mut next = item.clone();
-        let status = enqueue(&mut next, &req, &payload, digest, host.now_ms());
+        let status = enqueue(host, &mut next, &req, &payload, digest).await;
         if matches!(status, 429 | 410) {
             return Ok(status);
         }
@@ -65,14 +65,24 @@ pub(crate) async fn receive(host: &impl Host, req: Request) -> Result<u16, HostE
     Err(conflict())
 }
 
-fn enqueue(item: &mut Listener, req: &Request, payload: &Value, digest: [u8; 32], now: u64) -> u16 {
+async fn enqueue(
+    host: &impl Host,
+    item: &mut Listener,
+    req: &Request,
+    payload: &Value,
+    digest: [u8; 32],
+) -> u16 {
     item.last_event = Some(req.event.clone());
     item.last_error = None;
-    let result = if item.permission_mode.is_some() {
-        Ok(item
-            .config
-            .matches(&req.event, payload)
-            .then(|| Task::Input(program::event(&req.event, &req.delivery, payload, now))))
+    let result = if !item.config.matches(host, &req.event, payload).await {
+        Ok(None)
+    } else if item.permission_mode.is_some() {
+        Ok(Some(Task::Input(program::event(
+            &req.event,
+            &req.delivery,
+            payload,
+            host.now_ms(),
+        ))))
     } else {
         item.config
             .evaluate(&req.event, payload)

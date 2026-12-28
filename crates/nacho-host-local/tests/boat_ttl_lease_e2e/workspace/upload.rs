@@ -155,9 +155,41 @@ async fn reset_thread_sync(kernel: &Kernel, receipt_key: &str) -> Result<(), Box
     Ok(())
 }
 
+fn rerun_without_git_env() -> Result<bool, Box<dyn Error>> {
+    let mut keys = std::env::vars_os()
+        .map(|(key, _)| key)
+        .filter(|key| {
+            let name = key.to_string_lossy();
+            name.starts_with("NACHO_GIT_") || name.starts_with("GIT_CONFIG_")
+        })
+        .peekable();
+    if keys.peek().is_none() {
+        return Ok(false);
+    }
+    let thread = std::thread::current();
+    let name = thread
+        .name()
+        .filter(|name| name.contains("::"))
+        .ok_or("missing test name")?;
+    let mut child = std::process::Command::new(std::env::current_exe()?);
+    for key in keys {
+        child.env_remove(key);
+    }
+    assert!(
+        child
+            .args(["--exact", name, "--include-ignored"])
+            .status()?
+            .success()
+    );
+    Ok(true)
+}
+
 #[tokio::test]
 async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
 -> Result<(), Box<dyn Error>> {
+    if rerun_without_git_env()? {
+        return Ok(());
+    }
     let temp = Temp::new()?;
     let (kernel, _) = boot_full_kernel(None).await?;
     let server = Server::default();
@@ -198,6 +230,9 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
 
 #[tokio::test]
 async fn journal_pull_backs_up_local_edit_before_applying_remote_changes() -> Result<(), Box<dyn Error>> {
+    if rerun_without_git_env()? {
+        return Ok(());
+    }
     let local = Temp::new()?;
     let (kernel, _) = boot_full_kernel(None).await?;
     let server = Server::default();
@@ -228,6 +263,9 @@ async fn journal_pull_backs_up_local_edit_before_applying_remote_changes() -> Re
 #[tokio::test]
 #[ignore = "requires a local Nacho checkout"]
 async fn nacho_checkout_uploads_the_desktop_lockfile() -> Result<(), Box<dyn Error>> {
+    if rerun_without_git_env()? {
+        return Ok(());
+    }
     let root = Disk::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;

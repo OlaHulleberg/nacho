@@ -644,7 +644,15 @@ pub(crate) async fn task_status<H: Host>(
     request: TaskStatusReq,
     reader: Option<&str>,
 ) -> Result<TaskStatusRes, HostError> {
-    let mut task = recovery::reconcile_task(host, &request.task_id).await?;
+    let mut task = match recovery::reconcile_task(host, &request.task_id).await {
+        Err(error) if error.code == "task_not_found" => {
+            let child = store::find_by_child_session(host, &request.task_id)
+                .await?
+                .ok_or(error)?;
+            recovery::reconcile_task(host, &child.task_id).await?
+        }
+        result => result?,
+    };
     recovery::children(host, &task.child_session_id).await;
     let active_children = store::active_children_of(host, &task.child_session_id).await?;
     if task.work_state == WorkState::WaitingForChildren && active_children == 0 {
