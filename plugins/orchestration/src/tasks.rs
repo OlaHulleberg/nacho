@@ -17,7 +17,7 @@ use nacho_contracts::agent::LoopPhase;
 use nacho_contracts::orchestration::{
     DelegateTaskReq, DelegateTaskRes, DelegatedTask, ListTaskViewsReq, ListTaskViewsRes,
     ListTasksReq, ListTasksRes, TaskCancelReq, TaskCancelRes, TaskRole, TaskStatusReq,
-    TaskStatusRes, TaskView, WorkState, WorkspaceIsolation,
+    TaskContext, TaskStatusRes, TaskView, WorkState, WorkspaceIsolation,
 };
 use nacho_contracts::session::{AppendEventReq, CreateChildSessionReq, SessionMeta};
 use nacho_contracts::{services, topics};
@@ -1101,6 +1101,10 @@ pub(crate) fn task_view(task: &DelegatedTask) -> TaskView {
         finished_at_ms: task.finished_at_ms,
         created_seq: task.created_seq,
         revision: task.updated_seq,
+        context: TaskContext {
+            task: sanitize_excerpt(Some(&task.task)),
+            ..TaskContext::from(task)
+        },
     }
 }
 

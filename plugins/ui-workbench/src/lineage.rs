@@ -1,7 +1,9 @@
+mod details;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nacho_contracts::orchestration::{
-    DelegatedTask, ListTaskViewsReq, ListTaskViewsRes, TaskView, WorkState,
+    DelegatedTask, ListTaskViewsReq, ListTaskViewsRes, TaskContext, TaskView, WorkState,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{SessionKind, SessionMeta};
@@ -139,6 +141,7 @@ fn view_from_delegated(task: &DelegatedTask) -> TaskView {
         finished_at_ms: task.finished_at_ms,
         created_seq: task.created_seq,
         revision: task.updated_seq,
+        context: TaskContext::from(task),
     }
 }
 
@@ -596,6 +599,7 @@ fn agent_row(entry: &LineageEntry, icons: &AgentIcons, running: bool) -> UiNode 
     let mut style = nodes::row_style();
     style.padding_x = Some(8 + entry.indent.saturating_mul(10));
     style.bg = entry.selected.then_some(SurfaceBg::AccentSoft);
+    style.hover_card = Some(Box::new(details::hover_card(entry, icons, running)));
     UiNode::Clickable {
         id: format!("lineage-{}", entry.session.id),
         style,

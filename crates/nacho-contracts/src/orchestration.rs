@@ -184,6 +184,40 @@ pub struct TaskView {
     pub finished_at_ms: Option<u64>,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default, flatten)]
+    pub context: TaskContext,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<TaskRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<WorkspaceIsolation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+}
+
+impl From<&DelegatedTask> for TaskContext {
+    fn from(task: &DelegatedTask) -> Self {
+        Self {
+            role: Some(task.role),
+            task: Some(task.task.clone()),
+            permission_mode: task.permission_mode,
+            runtime_id: task.runtime_id.clone(),
+            isolation: Some(task.isolation),
+            worktree_path: task.worktree_path.clone(),
+            worktree_branch: task.worktree_branch.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
