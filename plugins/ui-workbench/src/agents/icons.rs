@@ -10,11 +10,18 @@ use super::{AgentsView, TASK_LIMIT};
 use crate::host::{Host, call_json};
 
 #[derive(Default)]
-pub(crate) struct AgentIcons(BTreeMap<String, String>);
+pub(crate) struct AgentIcons {
+    icons: BTreeMap<String, String>,
+    targets: BTreeMap<String, String>,
+}
 
 impl AgentIcons {
     pub(crate) fn for_session(&self, session_id: &str) -> &str {
-        self.0.get(session_id).map_or("bot", String::as_str)
+        self.icons.get(session_id).map_or("bot", String::as_str)
+    }
+
+    pub(crate) fn target_for(&self, session_id: &str) -> Option<&str> {
+        self.targets.get(session_id).map(String::as_str)
     }
 }
 
@@ -35,12 +42,19 @@ pub(super) async fn load<H: Host>(host: &H, view: &AgentsView, detailed: bool) -
             .await
             .ok();
     for session_id in ids {
-        let preset = match assignment(view, session_id) {
-            Some((id, model)) => find_preset(&state.providers, id, model),
-            None => checkpoint_preset(host, session_id, &state.providers).await,
+        let assigned = match assignment(view, session_id) {
+            Some((id, model)) => Some((id.to_owned(), model.map(str::to_owned))),
+            None => checkpoint_assignment(host, session_id).await,
         };
+        let Some((id, model)) = assigned else {
+            continue;
+        };
+        let preset = find_preset(&state.providers, &id, model.as_deref());
+        if let Some(target) = target_label(preset, Some(&id), model.as_deref()) {
+            icons.targets.insert(session_id.to_owned(), target);
+        }
         if let Some(icon) = preset.and_then(|preset| harness_icon(preset, engine.as_ref())) {
-            icons.0.insert(session_id.to_owned(), icon.to_owned());
+            icons.icons.insert(session_id.to_owned(), icon.to_owned());
         }
     }
     icons
@@ -109,11 +123,30 @@ fn assignment<'a>(view: &'a AgentsView, session_id: &str) -> Option<(&'a str, Op
     ))
 }
 
-async fn checkpoint_preset<'a, H: Host>(
+pub(crate) fn target_label(
+    preset: Option<&ProviderPreset>,
+    provider_id: Option<&str>,
+    model: Option<&str>,
+) -> Option<String> {
+    let model_label = model
+        .and_then(|model| preset?.model_labels.get(model))
+        .map(String::as_str);
+    let parts: Vec<_> = [
+        model_label.or(model),
+        preset.map(|preset| preset.label.as_str()).or(provider_id),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|part| !part.is_empty())
+    .collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+async fn checkpoint_assignment<H: Host>(
     host: &H,
     session_id: &str,
-    providers: &'a [ProviderPreset],
-) -> Option<&'a ProviderPreset> {
+) -> Option<(String, Option<String>)> {
     let req = CheckpointGetReq {
         session_id: session_id.to_owned(),
     };
@@ -122,11 +155,10 @@ async fn checkpoint_preset<'a, H: Host>(
         .ok()?;
     let checkpoint = response.checkpoint?;
     let config = &checkpoint["model_config"];
-    find_preset(
-        providers,
-        config["provider"].as_str()?,
-        config["model"].as_str(),
-    )
+    Some((
+        config["provider"].as_str()?.to_owned(),
+        config["model"].as_str().map(str::to_owned),
+    ))
 }
 
 fn find_preset<'a>(

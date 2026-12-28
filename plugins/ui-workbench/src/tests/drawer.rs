@@ -89,6 +89,92 @@ fn lineage_rows_shrink_the_title_without_wrapping_controls() {
 }
 
 #[test]
+fn lineage_rows_describe_agents_on_hover() {
+    let mut host = host();
+    host.seed_studio(json!({"drawer":"changes","selected_session_id":"sess-1"}));
+    let title = "Review the lineage sidebar hover card implementation";
+    host.responses.insert(
+        "service.orchestration.list_task_views".into(),
+        json!({"tasks":[{
+            "task_id":"live", "parent_session_id":"sess-1", "child_session_id":"sess-2",
+            "title":title, "work_state":"working", "summary":"Partial", "started_at_ms":1,
+            "provider_id":"harness", "model":"large", "reasoning_effort":"high",
+            "role":"review", "isolation":"worktree", "runtime_id":"local",
+            "worktree_branch":"task/live", "worktree_path":"/home/me/trees/live",
+            "permission_mode":"auto_accept_edits",
+            "task":format!("Check\n\n  this {}", "x".repeat(400))
+        }, {
+            "task_id":"old", "parent_session_id":"sess-1", "child_session_id":"sess-4",
+            "title":"Old", "work_state":"failed", "started_at_ms":1, "finished_at_ms":4_320_001,
+            "provider_id":"gone", "model":"raw-model", "summary":"Partial", "error":"Exit\n1"
+        }]}),
+    );
+    host.responses.insert(
+        "service.providers.get_state".into(),
+        json!({"ready":true,"active_provider_id":"harness","active_model":"large","providers":[{
+            "id":"harness","label":"Harness","protocol":"acp","default_base_url":"",
+            "env_var":null,"models":["large"],"model_labels":{"large":"Large 2"},"key_source":"missing"
+        }]}),
+    );
+    assert!(action(&host, "toggle_previous_agents", json!({})).ok);
+    let root = page(&host, "wide");
+    let card = |id| find(&root, id).unwrap()["style"]["hover_card"].clone();
+    let live = card("lineage-sess-2");
+    assert_eq!(live["title"], title);
+    assert_eq!(live["status"], json!({"label":"Running","tone":"accent","started_at_ms":1}));
+    let rows = |card: &Value| {
+        let rows = card["rows"].as_array().cloned().unwrap_or_default();
+        rows.iter()
+            .map(|row| [&row["label"], &row["value"]].map(|v| v.as_str().unwrap().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let expected = [
+        ["Model", "Large 2 · Harness"],
+        ["Reasoning", "high"],
+        ["Role", "review"],
+        ["Isolation", "worktree · local"],
+        ["Branch", "task/live"],
+        ["Worktree", "…/trees/live"],
+        ["Permissions", "auto accept edits"],
+    ];
+    assert_eq!(rows(&live), expected);
+    assert_eq!(live["sections"].as_array().unwrap().len(), 1);
+    let task = live["sections"][0]["text"].as_str().unwrap();
+    assert!(task.starts_with("Check this x") && task.ends_with('…'));
+    assert_eq!(task.chars().count(), 280);
+    assert_eq!(live["footer"], "live · sess-2");
+    let old = card("lineage-sess-4");
+    assert_eq!(old["status"], json!({"label":"Failed · 1h 12m","tone":"danger"}));
+    assert_eq!(rows(&old), [["Model", "raw-model · gone"]]);
+    assert_eq!(
+        old["sections"],
+        json!([{"label":"Error","text":"Exit 1","tone":"danger"}])
+    );
+}
+
+#[test]
+fn skewed_clocks_omit_durations() {
+    let mut host = host();
+    host.seed_studio(json!({"drawer":"changes","selected_session_id":"sess-1"}));
+    host.responses.insert(
+        "service.orchestration.list_task_views".into(),
+        json!({"tasks":[
+            {"task_id":"live", "parent_session_id":"sess-1", "child_session_id":"sess-2",
+             "title":"Live", "work_state":"working", "started_at_ms":u64::MAX},
+            {"task_id":"old", "parent_session_id":"sess-1", "child_session_id":"sess-4",
+             "title":"Old", "work_state":"result_available", "started_at_ms":9, "finished_at_ms":1}
+        ]}),
+    );
+    assert!(action(&host, "toggle_previous_agents", json!({})).ok);
+    let root = page(&host, "wide");
+    for (id, label) in [("lineage-sess-2", "Running"), ("lineage-sess-4", "Done")] {
+        let row = find(&root, id).unwrap();
+        assert_eq!(row["style"]["hover_card"]["status"]["label"], label);
+        assert!(!row["children"][1].to_string().contains("\"mono\":true"));
+    }
+}
+
+#[test]
 fn page_has_one_local_back_control_without_drawer_constraints() {
     let host = host();
     host.seed_studio(json!({"drawer":"closed","selected_session_id":"sess-1"}));

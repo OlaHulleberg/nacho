@@ -2,7 +2,7 @@ mod icons;
 
 use std::collections::BTreeSet;
 
-pub(crate) use icons::AgentIcons;
+pub(crate) use icons::{AgentIcons, target_label};
 use nacho_contracts::orchestration::{
     DelegatedTask, ListTasksReq, ListTasksRes, TaskRole, WorkState,
 };
@@ -514,6 +514,13 @@ fn member_state_badge(state: SwarmMemberState) -> (&'static str, UiTone) {
 fn role_name(role: TaskRole) -> &'static str {
     match role {
         TaskRole::Implementation => "impl",
+        role => role_label(role),
+    }
+}
+
+pub(crate) fn role_label(role: TaskRole) -> &'static str {
+    match role {
+        TaskRole::Implementation => "implementation",
         TaskRole::Research => "research",
         TaskRole::Review => "review",
         TaskRole::Design => "design",
