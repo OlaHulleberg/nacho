@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpsRequest } from "node:https";
@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { Readable } from "node:stream";
-import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { Miniflare } from "miniflare";
 
@@ -60,13 +59,6 @@ function runGit(args, options = {}) {
     stdio: ["ignore", "pipe", "pipe"],
     ...options,
   });
-}
-
-const execFileAsync = promisify(execFile);
-
-async function runGitAsync(args, options = {}) {
-  const result = await execFileAsync("git", args, { encoding: "utf8", ...options });
-  return result.stdout;
 }
 
 function makeBaseGitEnv(base) {
@@ -335,7 +327,7 @@ sys.exit(result.returncode)
         bootId: randomUUID(),
         root,
         repo: join(root, "workspace"),
-        hydrated: false,
+        epoch: 0,
         capability: null,
         helperInstalled: null,
       });
@@ -361,45 +353,6 @@ sys.exit(result.returncode)
     installHelper(helper, merged);
     if (merged.NACHO_GIT_CAPABILITY) seenCapabilities.add(merged.NACHO_GIT_CAPABILITY);
     return merged;
-  }
-
-  async function hydrate(body, session) {
-    mkdirSync(session.root, { recursive: true });
-    const env = childEnv(session, body.env, body.helper);
-    if (!existsSync(join(session.repo, ".git"))) {
-      const remote = body.remote_url || env.NACHO_GIT_REMOTE_URL;
-      if (!remote) throw new Error("hydrate missing remote");
-      rmSync(session.repo, { recursive: true, force: true });
-      const args = ["clone", "--depth=1"];
-      if (body.branch) args.push("--branch", body.branch);
-      args.push(remote, session.repo);
-      await runGitAsync(args, { env });
-    }
-    if (body.branch) {
-      try {
-        await runGitAsync(["-C", session.repo, "checkout", body.branch], { env });
-      } catch (error) {
-        throw new Error("checkout failed: " + String(error.message));
-      }
-    }
-    if (body.commit) {
-      const head = (await runGitAsync(["-C", session.repo, "rev-parse", "HEAD"], { env })).trim();
-      if (head !== body.commit) {
-        await runGitAsync(["-C", session.repo, "fetch", "--depth=1", "origin", body.commit], { env });
-        await runGitAsync(["-C", session.repo, "checkout", "--detach", body.commit], { env });
-      }
-    }
-    await runGitAsync(["-C", session.repo, "config", "user.name", "Nacho Smoke"], { env });
-    await runGitAsync(["-C", session.repo, "config", "user.email", "smoke@example.test"], { env });
-    if (body.files) {
-      for (const [path, text] of Object.entries(body.files)) {
-        const dest = join(session.repo, path);
-        mkdirSync(dirname(dest), { recursive: true });
-        writeFileSync(dest, text);
-      }
-    }
-    session.hydrated = true;
-    return { ok: true, hydrated: true };
   }
 
   function httpsJson(path, method, headers, body) {
@@ -662,28 +615,27 @@ sys.exit(result.returncode)
         state: "awake",
         boot_id: session.bootId,
         instance_size: "test / 1 GiB / 1 GB",
-        hydrated: session.hydrated,
         detail: "git smoke fixture",
       });
     }
     if (url.pathname === "/__sandbox/sleep") {
       return Response.json({ ok: true, state: "sleeping" });
     }
-    if (url.pathname === "/hydrate") {
-      const body = await request.json();
-      await hydrate(body, session);
-      return Response.json({ ok: true, hydrated: true });
+    const info = () => ({epoch:session.epoch, boot_id:session.bootId, head_seq:0, dirty_count:0});
+    if (url.pathname === "/ws/v2/info") return Response.json(info());
+    if (url.pathname === "/ws/v2/attach") {
+      session.epoch = (await request.json()).epoch;
+      mkdirSync(session.repo, { recursive: true });
+      return Response.json(info());
     }
-    if (url.pathname === "/sync") {
-      await request.text();
-      return Response.json({ ok: true });
+    if (url.pathname === "/ws/v2/commit") {
+      assert.equal((await request.json()).epoch, session.epoch);
+      return Response.json({head_seq:0, commit:null, inline_blobs:{}});
     }
     if (url.pathname === "/exec/stream") {
       const body = await request.json();
+      assert.equal(body.workspace_epoch, session.epoch);
       return executeStream(body, session);
-    }
-    if (url.pathname === "/changes") {
-      return Response.json({ source: "git-fixture", files: {}, deleted_files: [], diffs: {}, status: {} });
     }
     return new Response("not found", { status: 404 });
   }
@@ -1185,7 +1137,7 @@ export async function exerciseCloudGit(config) {
       };
       return call(`/sessions/${sessionId}/service/service.exec/exec`, token, request);
     };
-    const firstExec = await exec("git rev-parse HEAD", "call-pin");
+    const firstExec = await exec('git clone --quiet --depth=1 --branch main "$NACHO_GIT_REMOTE_URL" . && git rev-parse HEAD', "call-pin");
     assert.equal(firstExec.exit_code, 0, JSON.stringify(firstExec));
     assert.equal(firstExec.stdout.trim(), record.mainOid);
     const identity = await exec(`

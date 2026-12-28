@@ -217,6 +217,15 @@ function workspaceFixture(time) {
       return Response.json({ sandboxes: [work] });
     }
     if (path === "/sandboxes/work/commands") {
+      const { command } = await req.json();
+      if (command.includes("nacho-workspaced")) {
+        const result = command.includes("--version")
+          ? { version:"fixture", capabilities:["workspace_v2"] }
+          : command.includes(" rpc commit ")
+            ? { head_seq:0, commit:null, inline_blobs:{} }
+            : { epoch:1, boot_id:"work", head_seq:0, dirty_count:0 };
+        return Response.json({ exitCode:0, stdout:JSON.stringify(result) });
+      }
       const { promise, resolve } = Promise.withResolvers();
       commands.push(() => resolve(Response.json({ exitCode: 0 })));
       return promise;

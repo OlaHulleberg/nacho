@@ -111,32 +111,15 @@ async fn fixture(db: Option<&std::path::Path>) -> ResultBox<(Kernel, Server, Val
     Ok((kernel, server, saved["data"].clone()))
 }
 
-async fn workspace_vm(
-    kernel: &Kernel,
-    server: &Server,
-    session: &str,
-    dirty: bool,
-) -> ResultBox<workspace::Temp> {
-    let dir = workspace::Temp::new()?;
-    server.lock_telemetry().disk = Some(dir.0.clone());
+async fn release_workspace(kernel: &Kernel, session: &str) -> ResultBox<()> {
     let mut req = build_long_exec_req(session);
     req.exec.code = "true".into();
-    let _: SandboxExecRes = call_json(kernel, SANDBOX_BOAT_SERVICE, "exec", &req).await?;
-    if dirty {
-        std::fs::write(dir.0.join("workspace/hello.txt"), "uncollected")?;
-    }
-    let input = json!({"session_id":session});
-    let changes: Value = call_json(kernel, SANDBOX_BOAT_SERVICE, "changes", &input).await?;
-    assert_eq!(changes["diffs"]["hello.txt"].is_object(), dirty);
-    let release: ResultBox<Value> =
-        call_json(kernel, SANDBOX_BOAT_SERVICE, "release_workspace", &input).await;
-    if dirty {
-        assert!(release.is_err());
-    } else {
-        assert!(release?["released"].is_string());
-    }
-    server.lock_telemetry().disk = None;
-    Ok(dir)
+    let res: SandboxExecRes = call_json(kernel, SANDBOX_BOAT_SERVICE, "exec", &req).await?;
+    assert!(res.result.workspace_committed);
+    let release: Value = call_json(kernel, SANDBOX_BOAT_SERVICE, "release_workspace",
+        &json!({"session_id":session})).await?;
+    assert!(release["released"].is_string());
+    Ok(())
 }
 
 async fn scan(kernel: &Kernel, enabled: bool) -> ResultBox<Value> {
@@ -152,7 +135,7 @@ async fn scan(kernel: &Kernel, enabled: bool) -> ResultBox<Value> {
 #[tokio::test]
 async fn interrupted_scan_resets_grace_and_late_pin_blocks_deletion() -> ResultBox<()> {
     let (kernel, server, _) = fixture(None).await?;
-    let _clean = workspace_vm(&kernel, &server, "clean", false).await?;
+    release_workspace(&kernel, "clean").await?;
     let first = scan(&kernel, true).await?;
     server.lock_telemetry().fail_list_at = Some(1);
     assert!(scan(&kernel, true).await.is_err());

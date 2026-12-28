@@ -74,7 +74,6 @@ struct MockBoatTelemetry {
     deleted: Vec<String>,
     old_saves: usize,
     pin_on_recheck: Option<(usize, String)>,
-    disk: Option<std::path::PathBuf>,
     create_keys: Vec<String>,
     org_headers: Vec<String>,
     list_offsets: Vec<usize>,
@@ -406,7 +405,7 @@ async fn handle_stop(
 async fn handle_put_file(
     State(state): State<Arc<MockBoatState>>,
     Path(id): Path<String>,
-    Json(body): Json<Value>,
+    Json(_): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let mut map = state.lock_sandboxes();
     let Some(sb) = map.get_mut(&id) else {
@@ -422,11 +421,6 @@ async fn handle_put_file(
             StatusCode::CONFLICT,
             Json(json!({ "ok": false, "message": "sandbox not ready for file write" })),
         );
-    }
-    if let Some(disk) = &state.lock_telemetry().disk
-        && workspace::stage(disk, &body).is_err()
-    {
-        return (StatusCode::BAD_REQUEST, Json(Value::Null));
     }
     (StatusCode::OK, Json(json!({ "ok": true })))
 }
@@ -531,9 +525,6 @@ async fn handle_command(
     if let Some(err) = check_ready_for_command(&state, &id) {
         return err;
     }
-    if let Some(disk) = &state.lock_telemetry().disk {
-        return workspace::execute(disk, &cmd);
-    }
     let is_long = cmd.contains("NACHO_ACP_DEPLOY") || cmd.contains("LONG_WORK");
     if is_long && let Some(err) = run_long_command_with_archive_check(&state, &id).await {
         return err;
@@ -608,6 +599,9 @@ fn evaluate_command_stdout(state: &MockBoatState, id: &str, cmd: &str) -> String
     if cmd.contains("NACHO_ACP_DEPLOY") {
         sb.proxy_started = true;
         return proxy_identity().to_string();
+    }
+    if cmd.contains("nacho-workspaced") {
+        return workspace::owner_response(cmd).to_string();
     }
     "workspace-ok\n".to_owned()
 }
@@ -743,8 +737,6 @@ fn build_long_exec_req(session_id: &str) -> SandboxExecReq {
         },
         cwd: String::new(),
         env_vars: BTreeMap::new(),
-        pending_deletes: Vec::new(),
-        synced_hashes: BTreeMap::new(),
         now_ms: None,
         git_handle: None,
     }

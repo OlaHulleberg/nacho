@@ -138,19 +138,28 @@ if [ ! -x "$bin" ]; then
 fi
 "$bin" --version"#;
 
-pub(crate) async fn owner_version(host: &impl Host, cfg: &BoatConfig, vm: &str) -> Option<String> {
+pub(crate) async fn owner_version(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    vm: &str,
+) -> Result<String, HostError> {
     let out = client::run_command(
         host,
         cfg,
         vm,
         json!({"command":INSTALL_OWNER,"timeoutSeconds":20}),
     )
-    .await
-    .ok()?;
-    let v: serde_json::Value = serde_json::from_str(&checked_output(out).ok()?).ok()?;
-    v["capabilities"]
-        .as_array()?
-        .iter()
-        .find(|x| **x == "workspace_v2")?;
-    Some(v["version"].as_str()?.to_owned())
+    .await?;
+    let v: serde_json::Value = serde_json::from_str(&checked_output(out)?)
+        .map_err(|e| HostError::new("workspace_unavailable", e.to_string()))?;
+    v["version"]
+        .as_str()
+        .filter(|version| {
+            !version.is_empty()
+                && v["capabilities"]
+                    .as_array()
+                    .is_some_and(|caps| caps.iter().any(|cap| cap == "workspace_v2"))
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| HostError::new("workspace_unavailable", "Workspace v2 required"))
 }

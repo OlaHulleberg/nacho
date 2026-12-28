@@ -16,7 +16,6 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::changes::collect_delta;
 use crate::git_env::{self, HelperReq};
 use crate::state::{AppState, safe_rel_path};
 
@@ -140,20 +139,13 @@ async fn run_command(
             &format!("command timed out after {}ms", timeout.as_millis()),
         );
     }
-    let (file_changes, deleted_files) = if req.workspace_epoch.is_some() {
-        Default::default()
-    } else {
-        let delta = collect_delta(state).await;
-        state.refresh_baseline().await;
-        delta
-    };
     ExecRes {
         boot_id: state.boot_id.clone(),
         stdout,
         stderr,
         exit_code,
-        file_changes,
-        deleted_files,
+        file_changes: BTreeMap::new(),
+        deleted_files: Vec::new(),
         backend_used: BACKEND_NAME.to_owned(),
     }
 }

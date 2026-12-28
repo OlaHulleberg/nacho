@@ -1,6 +1,6 @@
 [package]
 name = "nacho-sandbox-boat"
-version = "0.1.31"
+version = "0.1.32"
 edition = "2024"
 license = "MIT"
 description = "Boat.dev Linux VM sandbox provider plugin for Nacho's budget-aware sandbox pool."
@@ -21,8 +21,6 @@ serde_json = "1.0"
 
 [dev-dependencies]
 tempfile = "3"
-sha2 = "0.11"
-base64 = "0.23"
 
 [features]
 default = []

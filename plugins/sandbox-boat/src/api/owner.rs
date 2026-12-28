@@ -1,7 +1,7 @@
 use super::*;
 use nacho_contracts::workspace::{EntryKind, WorkspaceCommitRes, WorkspaceInfo};
 
-async fn workspace_rpc_v2(
+pub(super) async fn workspace_rpc_v2(
     host: &impl Host,
     cfg: &BoatConfig,
     vm: &str,
@@ -113,19 +113,15 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
         .transpose()?;
     let mut cfg = require_config(host).await?;
     let (mut session, hot) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
-    let legacy_hydrated = session.hydrated && !session.workspace_v2_ready;
     if !session.workspace_v2_ready && session.workspaced_version.is_empty() {
         let version = match crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await {
-            Some(v) => v,
-            None if hot => {
+            Ok(v) => v,
+            Err(err) if hot && is_hot_retry_error(&err) => {
                 let _ = session::invalidate(host, id, &session).await;
                 (session, _) = ensure_live_session(host, &mut cfg, id, tier, true).await?;
-                match crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await {
-                    Some(v) => v,
-                    None => return Ok(Value::Null),
-                }
+                crate::bootstrap::owner_version(host, &cfg, &session.sandbox_id).await?
             }
-            None => return Ok(Value::Null),
+            Err(err) => return Err(err),
         };
         session = session::update(host, id, &session, |cur| {
             cur.workspaced_version.clone_from(&version);
@@ -133,7 +129,8 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
         })
         .await?;
     }
-    let info_val = match workspace_rpc_v2(host, &cfg, &session.sandbox_id, "info", json!({})).await {
+    let info_val = match workspace_rpc_v2(host, &cfg, &session.sandbox_id, "info", json!({})).await
+    {
         Ok(val) => val,
         Err(err) if hot && is_hot_retry_error(&err) => {
             let _ = session::invalidate(host, id, &session).await;
@@ -149,8 +146,28 @@ async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError
         "boot_id": info.boot_id,
         "head_seq": info.head_seq,
         "dirty_count": info.dirty_count,
-        "legacy_hydrated": legacy_hydrated,
+        "legacy_hydrated": session.hydrated && !session.workspace_v2_ready,
     }))
+}
+
+async fn owner_status(host: &impl Host, id: &str, restore: bool) -> Result<Value, HostError> {
+    let mut cfg = require_config(host).await?;
+    let state = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, id)
+        .await?
+        .filter(|s| s.workspace_v2_ready && s.generation == cfg.generation)
+        .ok_or_else(|| HostError::new("workspace_unavailable", "Owner not attached"))?;
+    let epoch = state.owner_epoch;
+    if restore {
+        let (session, recovered) =
+            run_live_rpc(host, &mut cfg, id, "recover", json!({"epoch":epoch})).await?;
+        let commit: WorkspaceCommitRes = decode(recovered)?;
+        advance_owner(host, id, &session, commit.head_seq).await?;
+    }
+    let (session, mut info) =
+        run_live_rpc(host, &mut cfg, id, "info", json!({"epoch":epoch})).await?;
+    info["instance_id"] = json!(session.sandbox_id);
+    info["available"] = json!(true);
+    Ok(info)
 }
 
 pub(super) async fn dispatch(
@@ -158,37 +175,31 @@ pub(super) async fn dispatch(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    if matches!(method, "workspace_status" | "workspace_restore") {
+        let id = input["session_id"].as_str().unwrap_or_default();
+        return Ok(owner_status(host, id, method == "workspace_restore")
+            .await
+            .unwrap_or_else(|_| json!({"session_id":id,"available":false})));
+    }
     if method == "workspace_binding" {
         let id = input["session_id"].as_str().unwrap_or_default();
         let state = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, id).await?;
-        return Ok(state.filter(|s| s.workspace_v2_ready).map_or(Value::Null, |s| {
-            json!({
-                "instance_id": s.sandbox_id,
-                "epoch": s.owner_epoch,
-                "boot_id": s.owner_boot,
-                "head_seq": s.owner_seq,
-                "dirty_count": 0
-            })
-        }));
+        return Ok(state
+            .filter(|s| s.workspace_v2_ready)
+            .map_or(Value::Null, |s| {
+                json!({
+                    "instance_id": s.sandbox_id,
+                    "epoch": s.owner_epoch,
+                    "boot_id": s.owner_boot,
+                    "head_seq": s.owner_seq,
+                    "dirty_count": 0
+                })
+            }));
     }
     if method == "workspace_ensure" {
         return ensure_owner(host, input).await;
     }
-    let rpc = match method {
-        "workspace_info" => "info",
-        "workspace_attach" => "attach",
-        "workspace_changes" => "changes",
-        "workspace_fs_apply_batch" => "fs/apply_batch",
-        "workspace_fs_read" => "fs/read",
-        "workspace_fs_write" => "fs/write",
-        "workspace_fs_edit" => "fs/edit",
-        "workspace_fs_delete" => "fs/delete",
-        "workspace_fs_stat" => "fs/stat",
-        "workspace_fs_list" => "fs/list",
-        "workspace_blob_get" => "blob/get",
-        "workspace_blob_put" => "blob/put",
-        _ => return Err(unknown(SERVICE, method)),
-    };
+    let rpc = rpc_method(method)?;
     let id = input["session_id"].as_str().unwrap_or_default().to_owned();
     let mut cfg = require_config(host).await?;
     store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &id)
@@ -210,6 +221,24 @@ pub(super) async fn dispatch(
     }
     Ok(result)
 }
+fn rpc_method(method: &str) -> Result<&str, HostError> {
+    Ok(match method {
+        "workspace_info" => "info",
+        "workspace_attach" => "attach",
+        "workspace_changes" => "changes",
+        "workspace_fs_apply_batch" => "fs/apply_batch",
+        "workspace_fs_read" => "fs/read",
+        "workspace_fs_write" => "fs/write",
+        "workspace_fs_edit" => "fs/edit",
+        "workspace_fs_delete" => "fs/delete",
+        "workspace_fs_stat" => "fs/stat",
+        "workspace_fs_list" => "fs/list",
+        "workspace_blob_get" => "blob/get",
+        "workspace_blob_put" => "blob/put",
+        _ => return Err(unknown(SERVICE, method)),
+    })
+}
+
 async fn save(
     host: &impl Host,
     id: &str,
@@ -221,6 +250,7 @@ async fn save(
             return Err(HostError::new("stale_epoch", "Owner replaced"));
         }
         cur.workspace_v2_ready = true;
+        cur.hydrated = false;
         cur.workspaced_version.clone_from(&s.workspaced_version);
         cur.owner_epoch = info.epoch;
         cur.owner_seq = info.head_seq;
@@ -240,29 +270,16 @@ pub(super) async fn prepare(
     inputs: &crate::bootstrap::BootstrapInputs<'_>,
 ) -> Result<(), HostError> {
     let id = &req.exec.session_id;
-    if req.exec.workspace_head_seq.is_some() && req.exec.workspace_epoch.is_none() {
-        if s.workspace_v2_ready {
-            return Err(HostError::new(
-                "stale_epoch",
-                "Owner changed after legacy negotiation",
-            ));
-        }
-        return sync::prepare(host, cfg, s, req, inputs).await;
+    if req.exec.workspace_head_seq.is_some()
+        && (!s.workspace_v2_ready || req.exec.workspace_epoch != Some(s.owner_epoch))
+    {
+        return Err(HostError::new(
+            "stale_epoch",
+            "Owner unavailable after attach",
+        ));
     }
-    if !s.workspace_v2_ready {
-        if req.exec.workspace_head_seq.is_some() {
-            return Err(HostError::new(
-                "stale_epoch",
-                "Owner unavailable after attach",
-            ));
-        }
-        let Some(version) = crate::bootstrap::owner_version(host, cfg, &s.sandbox_id).await else {
-            return sync::prepare(host, cfg, s, req, inputs).await;
-        };
-        if !s.hydrated {
-            sync::prepare(host, cfg, s, req, inputs).await?;
-        }
-        s.workspaced_version = version;
+    if s.workspaced_version.is_empty() {
+        s.workspaced_version = crate::bootstrap::owner_version(host, cfg, &s.sandbox_id).await?;
     }
     crate::bootstrap::install_if_needed(host, cfg, inputs, s).await?;
     let mut info: WorkspaceInfo =
@@ -282,12 +299,18 @@ pub(super) async fn prepare(
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct Delta {
+    pub file_changes: BTreeMap<String, String>,
+    pub deleted_files: Vec<String>,
+}
+
 pub(super) async fn commit(
     host: &impl Host,
     cfg: &BoatConfig,
     s: &mut BoatSessionState,
     id: &str,
-) -> Result<post_exec::PostExecDelta, HostError> {
+) -> Result<Delta, HostError> {
     let res: WorkspaceCommitRes = decode(
         workspace_rpc_v2(
             host,
@@ -298,7 +321,7 @@ pub(super) async fn commit(
         )
         .await?,
     )?;
-    let mut delta = post_exec::PostExecDelta::default();
+    let mut delta = Delta::default();
     if let Some(c) = res.commit {
         for change in c.changes {
             match change.entry {

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use js_sys::{Array, Object, Promise, Reflect};
@@ -102,20 +102,10 @@ async fn workspace_call<Req: Serialize, Res: DeserializeOwned>(
     output.parse_json()
 }
 
-#[derive(Default)]
-struct ContainerState {
-    cwd: String,
-    env_vars: BTreeMap<String, String>,
-    pending_deletes: Vec<String>,
-    synced_hashes: BTreeMap<String, u64>,
-}
-
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct SessionShellCtx {
     cwd: String,
     env: BTreeMap<String, String>,
-    pending_deletes: BTreeSet<String>,
-    synced_hashes: BTreeMap<String, u64>,
 }
 
 pub struct CfExecRouterPlugin {
@@ -288,30 +278,9 @@ impl CfExecRouterPlugin {
             .clone()
     }
 
-    fn session_ctx(
-        &self,
-        session_id: &str,
-    ) -> (
-        String,
-        BTreeMap<String, String>,
-        Vec<String>,
-        BTreeMap<String, u64>,
-    ) {
-        let guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard
-            .get(session_id)
-            .map(|ctx| {
-                (
-                    ctx.cwd.clone(),
-                    ctx.env.clone(),
-                    ctx.pending_deletes.iter().cloned().collect(),
-                    ctx.synced_hashes.clone(),
-                )
-            })
-            .unwrap_or_default()
+    fn session_ctx(&self, session_id: &str) -> SessionShellCtx {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
+            .get(session_id).cloned().unwrap_or_default()
     }
 
     fn save_session_ctx(&self, session_id: &str, outcome: &ShellOutcome) {
@@ -322,44 +291,6 @@ impl CfExecRouterPlugin {
         let entry = guard.entry(session_id.to_owned()).or_default();
         entry.cwd = outcome.cwd.clone();
         entry.env = outcome.env.clone();
-        for path in outcome.result.file_changes.keys() {
-            entry.pending_deletes.remove(path);
-        }
-        for path in &outcome.result.deleted_files {
-            entry.pending_deletes.insert(path.clone());
-        }
-    }
-
-    fn record_container_sync(
-        &self,
-        session_id: &str,
-        workspace_files: &BTreeMap<String, String>,
-        res: &ExecResult,
-        deferred: bool,
-    ) {
-        if res.workspace_epoch.is_some() {
-            return;
-        }
-        let mut guard = self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(session_id.to_owned()).or_default();
-        entry.pending_deletes.clear();
-        if !deferred {
-            entry.synced_hashes = workspace_files
-                .iter()
-                .map(|(k, v)| (k.clone(), container_cf::content_hash(v)))
-                .collect();
-        }
-        for (path, content) in &res.file_changes {
-            entry
-                .synced_hashes
-                .insert(path.clone(), container_cf::content_hash(content));
-        }
-        for path in &res.deleted_files {
-            entry.synced_hashes.remove(path);
-        }
     }
 
     async fn workspace_files(
@@ -489,13 +420,7 @@ impl CfExecRouterPlugin {
         req: ExecRequest,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
-        let (cwd, env_vars, pending_deletes, synced_hashes) = self.session_ctx(&req.session_id);
-        let state = ContainerState {
-            cwd,
-            env_vars,
-            pending_deletes,
-            synced_hashes,
-        };
+        let state = self.session_ctx(&req.session_id);
         let mounted = self.mounted_ctx();
         if let Some(ctx) = mounted.as_ref() {
             match self.try_pool(ctx, &req, &state).await {
@@ -521,9 +446,7 @@ impl CfExecRouterPlugin {
         let exec_ctx = ExecContext {
             broker: &self.broker,
             cwd: &state.cwd,
-            env_vars: &state.env_vars,
-            pending_deletes: &state.pending_deletes,
-            synced_hashes: &state.synced_hashes,
+            env_vars: &state.env,
             git,
         };
         match container_cf::exec_streaming(
@@ -535,15 +458,7 @@ impl CfExecRouterPlugin {
         )
         .await
         {
-            Ok(res) => {
-                self.record_container_sync(
-                    &req.session_id,
-                    &req.workspace_files,
-                    &res,
-                    req.workspace_deferred,
-                );
-                Ok(res)
-            }
+            Ok(res) => Ok(res),
             Err(err) => Ok(error_exec_result(err, CONTAINER_BACKEND)),
         }
     }
@@ -552,27 +467,17 @@ impl CfExecRouterPlugin {
         &self,
         ctx: &Context,
         req: &ExecRequest,
-        state: &ContainerState,
+        state: &SessionShellCtx,
     ) -> Result<Option<ExecResult>, String> {
         let sandbox_req = SandboxExecReq {
             exec: req.clone(),
             cwd: state.cwd.clone(),
-            env_vars: state.env_vars.clone(),
-            pending_deletes: state.pending_deletes.clone(),
-            synced_hashes: state.synced_hashes.clone(),
+            env_vars: state.env.clone(),
             now_ms: Some(js_sys::Date::now() as u64),
             git_handle: req.git_handle.clone(),
         };
         match sandbox_cf::exec_via_pool(ctx, &self.env, &sandbox_req, self).await {
-            Ok(res) => {
-                self.record_container_sync(
-                    &req.session_id,
-                    &req.workspace_files,
-                    &res.result,
-                    req.workspace_deferred,
-                );
-                Ok(Some(res.result))
-            }
+            Ok(res) => Ok(Some(res.result)),
             Err(KernelError::ServiceNotFound(_)) => Ok(None),
             Err(KernelError::Plugin { code, message })
                 if code != "no_sandboxes" && code != "service_not_found" =>
@@ -689,7 +594,7 @@ impl CfExecRouterPlugin {
         {
             return self.run_container(req, event_session_id).await;
         }
-        let (cwd, env_vars, _, _) = self.session_ctx(&req.session_id);
+        let SessionShellCtx { cwd, env: env_vars } = self.session_ctx(&req.session_id);
         let auto = req.backend == ExecBackendHint::Auto;
         let flags = ShellRunFlags {
             abort_on_missing: auto,

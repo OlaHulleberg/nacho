@@ -15,9 +15,8 @@ use serde_json::{Value, json};
 
 mod cloud;
 mod owner;
-mod post_exec;
-#[cfg(test)]
-mod sync_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod owner_tests;
 
 use crate::cli;
 use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
@@ -31,7 +30,7 @@ use crate::manifest::{
     SESSIONS_NAMESPACE, WORKSPACE_ROOT,
 };
 use crate::sizing::{self, SessionReadyReq};
-use crate::{recovery, session, store, sync};
+use crate::{session, store};
 use nacho_boat_client::lifecycle::{self, Operation, Outcome};
 
 const INCLUDED_VM_SECONDS_20_PLAN: u64 = 2_000_000;
@@ -109,11 +108,10 @@ async fn dispatch_workspace<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
-        "changes" | "release_workspace" => {
-            changes(host, decode(input)?, method == "release_workspace").await
-        }
-        "inspect_workspace" => inspect_workspace(host, decode(input)?).await,
-        "reconcile_workspace" => reconcile_workspace(host, input).await,
+        "changes" => Ok(Value::Null),
+        "release_workspace" => release_workspace(host, decode(input)?).await,
+        "inspect_workspace" => owner::dispatch(host, "workspace_status", input).await,
+        "reconcile_workspace" => owner::dispatch(host, "workspace_restore", input).await,
         _ => Err(unknown(SERVICE, method)),
     }
 }
@@ -369,7 +367,7 @@ fn is_hot_retry_error(err: &HostError) -> bool {
 
 struct CommandOutput {
     command: BoatCommandRes,
-    delta: post_exec::PostExecDelta,
+    delta: owner::Delta,
 }
 
 async fn execute_in_lease<H: Host>(
@@ -418,17 +416,7 @@ async fn run_workspace_command<H: Host>(
         "timeoutSeconds": timeout_secs,
     });
     let command = client::run_command(host, cfg, &sandbox_id, cmd_body).await?;
-    if session.workspace_v2_ready {
-        let delta = owner::commit(host, cfg, session, &req.exec.session_id).await?;
-        return Ok(CommandOutput { command, delta });
-    }
-    let delta = match post_exec::post_exec_sync(host, cfg, session, req).await {
-        Ok(delta) => delta.unwrap_or_default(),
-        Err(error) => {
-            post_exec::warn(host, &req.exec.session_id, "post_exec_sync", &error).await;
-            post_exec::PostExecDelta::default()
-        }
-    };
+    let delta = owner::commit(host, cfg, session, &req.exec.session_id).await?;
     Ok(CommandOutput { command, delta })
 }
 
@@ -479,9 +467,9 @@ fn build_exec_response(
             .unwrap_or(if cmd_res.timed_out { 124 } else { 0 }),
         file_changes: delta.file_changes,
         deleted_files: delta.deleted_files,
-        workspace_committed: delta.workspace_committed,
-        workspace_epoch: session.workspace_v2_ready.then_some(session.owner_epoch),
-        workspace_head_seq: session.workspace_v2_ready.then_some(session.owner_seq),
+        workspace_committed: true,
+        workspace_epoch: Some(session.owner_epoch),
+        workspace_head_seq: Some(session.owner_seq),
         backend_used: format!("boat-{machine}"),
         pending,
     };
@@ -590,153 +578,23 @@ async fn transfer(
     if method != "read_bytes" {
         env.insert("NACHO_UPLOAD".to_owned(), input.to_string());
     }
-    let raw = hydrate::workspace_command(host, &cfg, &session.sandbox_id, method, &env).await?;
+    let script = include_str!("transfer.py").replace('\'', "'\\''");
+    let command = format!("python3 -I -c '{script}' {WORKSPACE_ROOT} {method}");
+    let output = client::run_command(
+        host,
+        &cfg,
+        &session.sandbox_id,
+        json!({"command":command,"timeoutSeconds":540,"env":env}),
+    )
+    .await?;
+    let raw = hydrate::checked_output(output)?;
     serde_json::from_str(&raw)
         .map_err(|_| HostError::new("boat_workspace", "Incomplete workspace file response"))
 }
 
-enum RecoveryAction {
-    Inspect(recovery::InspectWorkspaceReq),
-    Reconcile {
-        req: recovery::ReconcileWorkspaceReq,
-        has_expected: bool,
-    },
-}
-
-impl RecoveryAction {
-    fn session_id(&self) -> &str {
-        match self {
-            Self::Inspect(req) => &req.session_id,
-            Self::Reconcile { req, .. } => &req.session_id,
-        }
-    }
-
-    async fn run<H: Host>(
-        &self,
-        host: &H,
-        cfg: &BoatConfig,
-        session: &mut BoatSessionState,
-    ) -> Result<Value, HostError> {
-        match self {
-            Self::Inspect(req) => recovery::inspect(host, cfg, session, req).await,
-            Self::Reconcile { req, has_expected } => {
-                recovery::reconcile(host, cfg, session, req, *has_expected).await
-            }
-        }
-    }
-}
-
-async fn inspect_workspace<H: Host>(
-    host: &H,
-    req: recovery::InspectWorkspaceReq,
-) -> Result<Value, HostError> {
-    let cfg = require_config(host).await?;
-    let mut vm = String::new();
-    run_recovery_with_cfg(host, RecoveryAction::Inspect(req), cfg, &mut vm).await
-}
-
-async fn reconcile_workspace<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
-    let has_expected = input.get("expected_vm_revision").is_some();
-    let req: recovery::ReconcileWorkspaceReq = decode(input)?;
-    let cfg = require_config(host).await?;
-    let op = Operation::start(host, &cfg, &req.session_id, false).await?;
-    let mut vm = String::new();
-    let action = RecoveryAction::Reconcile { req, has_expected };
-    let result = run_recovery_with_cfg(host, action, cfg, &mut vm).await;
-    let finish = op.finish(host, &vm, Outcome::Dirty).await;
-    result.and_then(|value| finish.map(|()| value))
-}
-
-async fn run_recovery_with_cfg<H: Host>(
-    host: &H,
-    action: RecoveryAction,
-    mut cfg: BoatConfig,
-    vm: &mut String,
-) -> Result<Value, HostError> {
-    let session_id = action.session_id();
-    let existing = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, session_id)
-        .await?
-        .ok_or_else(|| HostError::new("boat_missing", "Workspace session unavailable"))?;
-    if existing.generation != cfg.generation {
-        return Err(HostError::new(
-            "boat_ownership",
-            "Workspace generation mismatch",
-        ));
-    }
-    let policy = LeasePolicy::from_config(&cfg);
-    let idle_secs = cfg.ttl_seconds.max(lease::DEFAULT_IDLE_TTL_SECS);
-    let op_ttl_secs = policy.active_ttl_secs(idle_secs);
-    let ready_req = SessionReadyReq {
-        session_id,
-        compute_tier: None,
-        policy: &policy,
-        op_ttl_secs,
-    };
-    if let Some(mut hot_session) = sizing::try_hot_session(host, &cfg, &ready_req).await? {
-        let mut grant = hot_lease_grant(&hot_session);
-        match run_recovery_in_lease(host, &cfg, &mut hot_session, (&action, &mut grant, &policy, op_ttl_secs), vm).await {
-            Ok(value) => return Ok(value),
-            Err(err) if is_hot_retry_error(&err) => {
-                let _ = session::invalidate(host, session_id, &hot_session).await;
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    let ready = sizing::ensure_existing_session_ready(host, &mut cfg, &ready_req).await?;
-    let mut session = ready.state;
-    let mut lease_grant = lease::ensure_active_lease(
-        host,
-        &cfg,
-        &EnsureLeaseReq {
-            sandbox_id: &session.sandbox_id,
-            record: &ready.record,
-            op_ttl_secs,
-            force_extend: false,
-        },
-    )
-    .await?;
-    run_recovery_in_lease(host, &cfg, &mut session, (&action, &mut lease_grant, &policy, op_ttl_secs), vm).await
-}
-
-fn hot_lease_grant(session: &BoatSessionState) -> LeaseGrant {
-    let deadline_ms = session.archive_after_ms.unwrap_or_default();
-    let now_ms = lease::now_epoch_ms();
-    LeaseGrant {
-        archive_after: None,
-        archive_after_ms: Some(deadline_ms),
-        granted_window_ms: deadline_ms.saturating_sub(now_ms),
-        effective_deadline_ms: deadline_ms,
-    }
-}
-
-async fn run_recovery_in_lease<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    session: &mut BoatSessionState,
-    ctx: (&RecoveryAction, &mut LeaseGrant, &LeasePolicy, u64),
-    vm: &mut String,
-) -> Result<Value, HostError> {
-    let (action, lease_grant, policy, op_ttl_secs) = ctx;
-    let sandbox_id = session.sandbox_id.clone();
-    vm.clone_from(&sandbox_id);
-    let mut lease_ctx = LeaseRunCtx {
-        sandbox_id: &sandbox_id,
-        lease: lease_grant,
-        policy,
-        op_ttl_secs,
-    };
-    let value = lease::run_with_lease_renewal(host, cfg, &mut lease_ctx, async {
-        action.run(host, cfg, session).await
-    })
-    .await?;
-    session::verify(host, action.session_id(), session, lease_grant).await?;
-    Ok(value)
-}
-
-async fn changes<H: Host>(
+async fn release_workspace<H: Host>(
     host: &H,
     req: SandboxSessionReq,
-    release: bool,
 ) -> Result<Value, HostError> {
     let Some(session) =
         store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &req.session_id).await?
@@ -752,45 +610,42 @@ async fn changes<H: Host>(
     {
         return Err(HostError::new(
             "boat_sleeping",
-            "Resume the workspace before collecting changes",
+            "Resume the workspace before release",
         ));
     }
-    let op = Operation::start(host, &cfg, &req.session_id, release).await?;
+    let op = Operation::start(host, &cfg, &req.session_id, true).await?;
     let vm = &session.sandbox_id;
-    let result = collect(host, &cfg, &req.session_id, &session, release).await;
-    let (response, outcome) = match result {
-        Ok((changes, state)) => (Ok(changes), state),
-        Err(err) => (Err(err), Outcome::Dirty),
+    let result = stop_clean_owner(host, &cfg, &req.session_id, &session).await;
+    let outcome = match result.as_ref() {
+        Ok(version) => Outcome::Released(version.clone()),
+        Err(_) => Outcome::Dirty,
     };
     op.finish(host, vm, outcome).await?;
-    response
+    result.map(|_| json!({"released":vm}))
 }
 
-async fn collect<H: Host>(
-    host: &H,
+async fn stop_clean_owner(
+    host: &impl Host,
     cfg: &BoatConfig,
     session: &str,
     state: &BoatSessionState,
-    release: bool,
-) -> Result<(Value, Outcome), HostError> {
+) -> Result<String, HostError> {
     let vm = &state.sandbox_id;
-    let value = hydrate::collect_changes(host, cfg, vm).await?;
-    if !lifecycle::clean(&value) {
-        if release {
-            return Err(HostError::new(
-                "boat_dirty",
-                "Workspace contains uncollected changes",
-            ));
-        }
-        return Ok((value, Outcome::Dirty));
-    }
-    if !release {
-        return Ok((value, Outcome::Clean));
+    let info: nacho_contracts::workspace::WorkspaceInfo =
+        decode(owner::workspace_rpc_v2(host, cfg, vm, "info", json!({})).await?)?;
+    if !state.workspace_v2_ready
+        || info.epoch != state.owner_epoch
+        || info.head_seq != state.owner_seq
+        || info.dirty_count != 0
+    {
+        return Err(HostError::new(
+            "boat_dirty",
+            "Workspace contains uncollected changes",
+        ));
     }
     let _ = client::stop_sandbox(host, cfg, vm).await?;
     let _ = session::invalidate(host, session, state).await;
-    let version = lifecycle::stopped_version(host, cfg, session, vm).await?;
-    Ok((json!({"released":vm}), Outcome::Released(version)))
+    lifecycle::stopped_version(host, cfg, session, vm).await
 }
 
 async fn probe_usage<H: Host>(host: &H) -> Result<Value, HostError> {

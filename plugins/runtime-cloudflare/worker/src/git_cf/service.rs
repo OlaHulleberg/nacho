@@ -722,8 +722,6 @@ impl WorkspaceGitPlugin {
             exec,
             cwd: String::new(),
             env_vars: BTreeMap::new(),
-            pending_deletes: Vec::new(),
-            synced_hashes: BTreeMap::new(),
             now_ms: Some(js_sys::Date::now().max(0.0) as u64),
             git_handle: Some(spec.handle.to_owned()),
         }

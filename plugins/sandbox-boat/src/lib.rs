@@ -8,10 +8,8 @@ use nacho_boat_client::{host, lease, store};
 mod hydrate;
 
 mod manifest;
-mod recovery;
 mod session;
 mod sizing;
-mod sync;
 
 #[cfg(not(feature = "native"))]
 mod guest;
@@ -22,5 +20,5 @@ mod native;
 #[cfg(feature = "native")]
 pub use native::SandboxBoatNativePlugin;
 
-#[cfg(test)]
-mod workspace_tests;
+#[cfg(all(test, unix))]
+mod helper_tests;

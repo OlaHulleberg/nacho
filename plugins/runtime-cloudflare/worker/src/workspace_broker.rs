@@ -116,28 +116,6 @@ impl<D: Database> Broker<'_, D> {
         }
         Ok(())
     }
-    fn can_reclaim_isolate(&self) -> Result<()> {
-        let state = self.ensure_state()?;
-        if state.owner_kind != "isolate" && state.head_seq != state.mirror_seq {
-            return Err("owner journal catch-up required before replacement".into());
-        }
-        Ok(())
-    }
-    fn reclaim_isolate_in_tx(&self) -> Result<()> {
-        let state = self.ensure_state()?;
-        if state.owner_kind == "isolate" {
-            return Ok(());
-        }
-        if state.head_seq != state.mirror_seq {
-            return Err("owner journal catch-up required before replacement".into());
-        }
-        let sql = "UPDATE workspace_state SET owner_kind='isolate',owner_instance_id=NULL,boot_id=NULL,epoch=epoch+1,head_seq=0,mirror_seq=0,snapshot_seq=0,updated_at_ms=? WHERE session_id=?";
-        self.db.query(sql, &[&self.db.now().to_string(), self.id])?;
-        Ok(())
-    }
-    fn reclaim_isolate(&self) -> Result<()> {
-        self.db.atomic(|| self.reclaim_isolate_in_tx())
-    }
     fn freeze(&self) -> Result<()> {
         self.db.query(
             "DELETE FROM workspace_entries WHERE session_id=?",

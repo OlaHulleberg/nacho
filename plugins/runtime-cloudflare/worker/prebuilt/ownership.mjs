@@ -119,8 +119,7 @@ export async function exerciseOwnership(config) {
         return Response.json(workspace);
       case "POST /workspace/commands":
         return Response.json({exitCode:0,stdout:JSON.stringify({
-          source:"boat_vm", files:{}, bases:{}, diffs:{}, deleted_files:[],
-          status:{files:[],total_additions:0,total_deletions:0},
+          epoch:1, boot_id:"workspace", head_seq:0, dirty_count:0,
         })});
       case "POST /workspace/stop":
         workspace.state = "stopped";
@@ -246,7 +245,7 @@ export async function exerciseOwnership(config) {
     const saved = await manage("service.acp_host.boat","save_saved_snapshot");
     assert.equal(backups.length,1);
     const binding = await post("/sessions/one/service/service.storage/kv_put",{
-      namespace:"sandbox_boat_sessions",key:"one",value:{sandbox_id:workspace.id,hydrated:true},
+      namespace:"sandbox_boat_sessions",key:"one",value:{sandbox_id:workspace.id,workspace_v2_ready:true,owner_epoch:1},
     });
     assert.equal(binding.status,200);
     const release = await post("/sessions/one/service/service.sandbox.boat/release_workspace",{session_id:"one"});

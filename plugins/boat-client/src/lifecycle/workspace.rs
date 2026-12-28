@@ -5,7 +5,6 @@ use crate::{
     ownership::{Scope, digest},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) struct Proof {
@@ -28,12 +27,10 @@ pub(super) enum State {
 
 pub struct Operation {
     key: String,
-    revision: u64,
 }
 
 pub enum Outcome {
     Dirty,
-    Clean,
     Released(String),
 }
 
@@ -81,10 +78,7 @@ impl Operation {
                 next.state
             };
             if store::swap(host, &key, old.as_ref(), &next).await? {
-                return Ok(Self {
-                    key,
-                    revision: next.revision,
-                });
+                return Ok(Self { key });
             }
         }
     }
@@ -110,13 +104,6 @@ impl Operation {
                 Outcome::Released(stamp) if old.state == State::Releasing && next.holders == 0 => {
                     State::Released(stamp.clone())
                 }
-                Outcome::Clean
-                    if old.state == State::InUse
-                        && next.holders == 0
-                        && old.revision == self.revision =>
-                {
-                    State::Clean
-                }
                 _ => State::Dirty,
             };
             if store::swap(host, &self.key, Some(&old), &next).await? {
@@ -124,18 +111,4 @@ impl Operation {
             }
         }
     }
-}
-
-pub fn clean(changes: &Value) -> bool {
-    ["files", "diffs", "bases"]
-        .iter()
-        .all(|k| changes[k].as_object().is_some_and(|m| m.is_empty()))
-        && changes["deleted_files"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-        && changes["status"]["files"]
-            .as_array()
-            .is_some_and(Vec::is_empty)
-        && changes["status"]["total_additions"] == 0
-        && changes["status"]["total_deletions"] == 0
 }

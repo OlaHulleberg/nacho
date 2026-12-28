@@ -63,7 +63,7 @@ test("sleep flushes only new blobs; wake restores the journal before exec; legac
   legacy = true;
   container.destroy();
   events.length = 0;
-  await send("/hydrate");
+  await send("/health");
   await owner.alarm();
   assert.ok(!events.some(path=>path.startsWith("/ws/v2/")));
 });

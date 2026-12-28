@@ -199,24 +199,15 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
 #[tokio::test]
 async fn pull_conflict_preserves_both_edits_and_defers_deletions() -> Result<(), Box<dyn Error>> {
     let local = Temp::new()?;
-    let vm = Temp::new()?;
-    let (kernel, _server) = fixture(&vm.0).await?;
+    let (kernel, _) = boot_full_kernel(None).await?;
     let server = Server::default();
     configure(&kernel, server.clone(), &local.0).await?;
     fs::write(local.0.join("hello.txt"), "world")?;
     fs::write(local.0.join("gone"), "remove")?;
     turn(&kernel).await?;
-    let mut req = build_long_exec_req("ws");
-    req.exec.code = "true".into();
-    req.exec
-        .workspace_files
-        .insert("gone".into(), "remove".into());
-    run(&kernel, &req).await?;
-    fs::write(vm.0.join("workspace/hello.txt"), "remote")?;
-    fs::remove_file(vm.0.join("workspace/gone"))?;
     fs::write(local.0.join("hello.txt"), "local")?;
-    let delta = changes(&kernel).await?;
-    server.lock().unwrap_or_else(|e| e.into_inner()).changes = delta;
+    server.lock().unwrap_or_else(|e| e.into_inner()).changes =
+        json!({"files":{"hello.txt":"remote"},"deleted_files":["gone"],"cursor":[2,1]});
     let pull = || async {
         call_json::<_, Value>(
             &kernel,
@@ -229,7 +220,6 @@ async fn pull_conflict_preserves_both_edits_and_defers_deletions() -> Result<(),
     assert!(pull().await.unwrap_err().to_string().contains("hello.txt"));
     assert_eq!(fs::read_to_string(local.0.join("hello.txt"))?, "local");
     assert_eq!(fs::read_to_string(local.0.join("gone"))?, "remove");
-    assert_eq!(changes(&kernel).await?["files"]["hello.txt"], "remote");
     fs::write(local.0.join("hello.txt"), "world")?;
     pull().await?;
     assert_eq!(fs::read_to_string(local.0.join("hello.txt"))?, "remote");

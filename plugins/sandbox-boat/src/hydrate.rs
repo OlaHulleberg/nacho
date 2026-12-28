@@ -1,18 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use nacho_boat_client::ownership::digest;
-use nacho_contracts::exec::ExecRequest;
-use nacho_contracts::services;
-use nacho_contracts::workspace::{FileFingerprint, FileFingerprintsRes, ReadFilesReq, ReadFilesRes, SnapshotReq};
 use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::bootstrap::BootstrapFile;
-use crate::client::{self, BoatCommandRes, BoatConfig};
-use crate::host::{Host, HostError, call_json};
-use crate::manifest::WORKSPACE_ROOT;
+use crate::client::BoatCommandRes;
+use crate::host::HostError;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BoatSessionState {
@@ -21,7 +17,7 @@ pub(crate) struct BoatSessionState {
     pub generation: u64,
     #[serde(default)]
     pub machine_type: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hydrated: bool,
     #[serde(default)]
     pub workspace_v2_ready: bool,
@@ -34,50 +30,16 @@ pub(crate) struct BoatSessionState {
     #[serde(default)]
     pub owner_boot: String,
     #[serde(default)]
-    pub inputs: BTreeMap<String, String>,
-    #[serde(default)]
-    pub revision: Option<String>,
-    #[serde(default)]
     pub helper_version: String,
     #[serde(default)]
     pub helper_signature: String,
     #[serde(default)]
     pub gh_bridge_revision: String,
     #[serde(default)]
-    pub hydration_signature: Option<String>,
-    #[serde(default)]
     pub verified_at_ms: u64,
     #[serde(default)]
     pub archive_after_ms: Option<u64>,
-    #[serde(default)]
-    pub sync_epoch: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sync: Option<crate::sync::Phase>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub diverged_baseline: Option<crate::sync::DivergedBaseline>,
 }
-
-impl BoatSessionState {
-    pub(crate) fn staging_key(&self, revision: &str) -> String {
-        format!("{}x{revision}", self.sync_epoch)
-    }
-}
-
-pub(crate) fn hydration_digest(hydration: &nacho_contracts::exec::RepoHydration) -> String {
-    let metadata = json!({
-        "remote_url": hydration.remote_url,
-        "branch": hydration.branch,
-        "commit": hydration.commit,
-        "bundle": hydration.bundle_base64,
-        "patch": hydration.patch,
-    });
-    digest(metadata.to_string().as_bytes())
-}
-
-const INLINE_SYNC_BYTES: usize = 256 * 1024;
-const INLINE_SYNC_FILES: usize = 32;
-const SYNC_CHUNK_BYTES: usize = 1024 * 1024;
-const SYNC_CHUNK_FILES: usize = 128;
 
 pub(crate) const GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "${1:-}" = "remote" ] && [ -n "${NACHO_GIT_PROXY_BASE:-}" ]; then
@@ -173,342 +135,6 @@ if result.stdout:
     sys.stdout.write(result.stdout.replace(base + "/", "https://github.com/"))
 sys.exit(result.returncode)
 "#;
-struct DeferredPlan {
-    current: BTreeMap<String, FileFingerprint>,
-    changed: Vec<String>,
-    deleted: Vec<String>,
-    hydration_signature: Option<String>,
-    rehydrate: bool,
-}
-
-struct DeferredSyncIo<'a, H: Host> {
-    host: &'a H,
-    cfg: &'a BoatConfig,
-    session_id: &'a str,
-    sandbox_id: &'a str,
-    prefix: &'a str,
-}
-
-pub(crate) async fn stage_workspace<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    session: &mut BoatSessionState,
-    req: &ExecRequest,
-    pending_deletes: &[String],
-) -> Result<(), HostError> {
-    if req.workspace_deferred {
-        return stage_deferred(host, cfg, session, req, pending_deletes).await;
-    }
-    let mut deleted: BTreeSet<_> = pending_deletes.iter().collect();
-    deleted.extend(
-        session
-            .inputs
-            .keys()
-            .filter(|p| !req.workspace_files.contains_key(*p)),
-    );
-    let mut inputs = BTreeMap::new();
-    let mut files = BTreeMap::new();
-    for (path, content) in &req.workspace_files {
-        if deleted.contains(path) {
-            continue;
-        }
-        let hash = digest(content.as_bytes());
-        if session.inputs.get(path) != Some(&hash) {
-            files.insert(path, content);
-        }
-        inputs.insert(path.clone(), hash);
-    }
-    let hydration_signature = req.hydration.as_ref().map(hydration_digest);
-    let rehydrate = session.hydrated
-        && req.hydration.is_some()
-        && session.hydration_signature != hydration_signature;
-    if session.hydrated && files.is_empty() && deleted.is_empty() && !rehydrate {
-        return Ok(());
-    }
-    let update = json!({
-        "initial": !session.hydrated,
-        "previous": session.revision,
-        "hydration": req.hydration.as_ref().filter(|_| !session.hydrated || rehydrate),
-        "rehydrate": rehydrate,
-        "files": files,
-        "deleted": deleted,
-    })
-    .to_string();
-    let revision = digest(update.as_bytes());
-    let staged = format!("/tmp/nacho-{}.json", session.staging_key(&revision));
-    client::write_file(host, cfg, &session.sandbox_id, &staged, &update).await?;
-    session.hydrated = true;
-    session.revision = Some(revision);
-    session.inputs = inputs;
-    session.hydration_signature = hydration_signature;
-    Ok(())
-}
-
-async fn deferred_plan<H: Host>(
-    host: &H,
-    req: &ExecRequest,
-    session: &BoatSessionState,
-    pending_deletes: &[String],
-) -> Result<Option<DeferredPlan>, HostError> {
-    let request = SnapshotReq {
-        session_id: req.session_id.clone(),
-    };
-    let fingerprints: FileFingerprintsRes =
-        call_json(host, services::WORKSPACE, "fingerprints", &request).await?;
-    let current = fingerprints.files;
-    let mut deleted: BTreeSet<String> = pending_deletes
-        .iter()
-        .filter(|path| !current.contains_key(*path))
-        .cloned()
-        .collect();
-    for path in session.inputs.keys() {
-        if !current.contains_key(path) {
-            deleted.insert(path.clone());
-        }
-    }
-    let hydration_signature = req.hydration.as_ref().map(hydration_digest);
-    let rehydrate = session.hydrated
-        && req.hydration.is_some()
-        && session.hydration_signature != hydration_signature;
-    let changed: Vec<String> = current
-        .iter()
-        .filter(|(path, fingerprint)| {
-            session.inputs.get(*path) != Some(&fingerprint.sha256)
-        })
-        .map(|(path, _)| path.clone())
-        .collect();
-    if session.hydrated && changed.is_empty() && deleted.is_empty() && !rehydrate {
-        return Ok(None);
-    }
-    Ok(Some(DeferredPlan {
-        current,
-        changed,
-        deleted: deleted.into_iter().collect(),
-        hydration_signature,
-        rehydrate,
-    }))
-}
-
-fn deferred_sync_prefix(session_id: &str, session: &BoatSessionState, plan: &DeferredPlan) -> String {
-    let files: BTreeMap<&str, (&str, usize)> = plan
-        .current
-        .iter()
-        .map(|(path, fingerprint)| {
-            (
-                path.as_str(),
-                (fingerprint.sha256.as_str(), fingerprint.size),
-            )
-        })
-        .collect();
-    digest(
-        json!({
-            "session": session_id,
-            "epoch": session.sync_epoch,
-            "previous": session.revision,
-            "hydrated": session.hydrated,
-            "hydration": &plan.hydration_signature,
-            "rehydrate": plan.rehydrate,
-            "files": files,
-            "deleted": &plan.deleted,
-        })
-        .to_string(),
-    )
-}
-
-fn next_chunk_batch(
-    changed: &[String],
-    fingerprints: &BTreeMap<String, FileFingerprint>,
-    start: usize,
-) -> (Vec<String>, usize) {
-    let mut paths = Vec::new();
-    let mut bytes = 0usize;
-    let mut index = start;
-    while index < changed.len() {
-        let path = &changed[index];
-        let size = fingerprints.get(path).map_or(0, |item| item.size);
-        if !paths.is_empty()
-            && (paths.len() >= SYNC_CHUNK_FILES
-                || bytes.saturating_add(size) > SYNC_CHUNK_BYTES)
-        {
-            break;
-        }
-        paths.push(path.clone());
-        bytes = bytes.saturating_add(size);
-        index += 1;
-    }
-    (paths, index)
-}
-
-async fn read_batch<H: Host>(
-    io: &DeferredSyncIo<'_, H>,
-    plan: &DeferredPlan,
-    paths: Vec<String>,
-) -> Result<BTreeMap<String, String>, HostError> {
-    let request = ReadFilesReq {
-        session_id: io.session_id.to_owned(),
-        paths,
-    };
-    let response: ReadFilesRes =
-        call_json(io.host, services::WORKSPACE, "read_files", &request).await?;
-    if response.files.len() != request.paths.len()
-        || request.paths.iter().any(|path| {
-            response.files.get(path)
-                .is_none_or(|text| digest(text) != plan.current[path].sha256)
-        })
-    {
-        return Err(HostError::new(
-            "boat_busy",
-            "Workspace changed during staging; retry the command",
-        ));
-    }
-    Ok(response.files)
-}
-
-async fn upload_deferred_chunks<H: Host>(
-    io: &DeferredSyncIo<'_, H>,
-    plan: &DeferredPlan,
-) -> Result<Vec<String>, HostError> {
-    let mut chunks = Vec::new();
-    let mut cursor = 0usize;
-    while cursor < plan.changed.len() {
-        let (batch, next) = next_chunk_batch(&plan.changed, &plan.current, cursor);
-        cursor = next;
-        let files = read_batch(io, plan, batch).await?;
-        let text = serde_json::to_string(&files)
-            .map_err(|error| HostError::new("serialize", error.to_string()))?;
-        let path = format!("/tmp/nacho-{}-{}.json", io.prefix, chunks.len());
-        client::write_file(io.host, io.cfg, io.sandbox_id, &path, &text).await?;
-        chunks.push(path);
-    }
-    Ok(chunks)
-}
-
-fn fits_inline_deferred(plan: &DeferredPlan) -> bool {
-    if plan.changed.len() > INLINE_SYNC_FILES {
-        return false;
-    }
-    let total_bytes: usize = plan
-        .changed
-        .iter()
-        .map(|path| plan.current.get(path).map_or(0, |item| item.size))
-        .fold(0usize, usize::saturating_add);
-    total_bytes <= INLINE_SYNC_BYTES
-}
-
-pub(crate) struct StagedVfsIo<'a, H: Host> {
-    pub host: &'a H,
-    pub cfg: &'a BoatConfig,
-    pub session_id: &'a str,
-    pub sandbox_id: &'a str,
-    pub prefix: &'a str,
-}
-
-pub(crate) async fn load_staged_vfs_files<H: Host>(
-    io: &StagedVfsIo<'_, H>,
-    current: &BTreeMap<String, FileFingerprint>,
-    paths: &[String],
-) -> Result<(BTreeMap<String, String>, Vec<String>), HostError> {
-    let plan = DeferredPlan {
-        current: current.clone(),
-        changed: paths.to_vec(),
-        deleted: Vec::new(),
-        hydration_signature: None,
-        rehydrate: false,
-    };
-    let inner = DeferredSyncIo {
-        host: io.host,
-        cfg: io.cfg,
-        session_id: io.session_id,
-        sandbox_id: io.sandbox_id,
-        prefix: io.prefix,
-    };
-    load_deferred_payload(&inner, &plan).await
-}
-
-async fn load_deferred_payload<H: Host>(
-    io: &DeferredSyncIo<'_, H>,
-    plan: &DeferredPlan,
-) -> Result<(BTreeMap<String, String>, Vec<String>), HostError> {
-    if plan.changed.is_empty() {
-        return Ok((BTreeMap::new(), Vec::new()));
-    }
-    if fits_inline_deferred(plan) {
-        let files = read_batch(io, plan, plan.changed.clone()).await?;
-        return Ok((files, Vec::new()));
-    }
-    let chunks = upload_deferred_chunks(io, plan).await?;
-    Ok((BTreeMap::new(), chunks))
-}
-
-async fn stage_deferred<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    session: &mut BoatSessionState,
-    req: &ExecRequest,
-    pending_deletes: &[String],
-) -> Result<(), HostError> {
-    let Some(plan) = deferred_plan(host, req, session, pending_deletes).await? else {
-        return Ok(());
-    };
-    let sandbox_id = session.sandbox_id.clone();
-    let prefix = deferred_sync_prefix(&req.session_id, session, &plan);
-    let io = DeferredSyncIo {
-        host,
-        cfg,
-        session_id: &req.session_id,
-        sandbox_id: &sandbox_id,
-        prefix: &prefix,
-    };
-    let (files, chunks) = load_deferred_payload(&io, &plan).await?;
-    let request = json!({
-        "initial": !session.hydrated,
-        "previous": &session.revision,
-        "hydration": &req.hydration,
-        "rehydrate": plan.rehydrate,
-        "files": files,
-        "chunks": chunks,
-        "deleted": &plan.deleted,
-    });
-    let text = serde_json::to_string(&request)
-        .map_err(|error| HostError::new("serialize", error.to_string()))?;
-    let operation = digest(text.as_bytes());
-    let staged = format!("/tmp/nacho-{}.json", session.staging_key(&operation));
-    client::write_file(host, cfg, &sandbox_id, &staged, &text).await?;
-    session.hydrated = true;
-    session.revision = Some(operation);
-    session.inputs = plan
-        .current
-        .into_iter()
-        .map(|(path, fingerprint)| (path, fingerprint.sha256))
-        .collect();
-    session.hydration_signature = plan.hydration_signature;
-    Ok(())
-}
-
-pub(crate) async fn workspace_command<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    sandbox_id: &str,
-    operation: &str,
-    env: &BTreeMap<String, String>,
-) -> Result<String, HostError> {
-    let script = include_str!("workspace.py");
-    let (python, timeout) = if matches!(operation, "upload_output" | "import_file") {
-        ("python3 -I", 540)
-    } else {
-        ("python3", 180)
-    };
-    let command =
-        format!("{python} - {WORKSPACE_ROOT} {operation} <<'NACHO_PY'\n{script}\nNACHO_PY");
-    let output = client::run_command(
-        host,
-        cfg,
-        sandbox_id,
-        json!({ "command": command, "timeoutSeconds": timeout, "env": env }),
-    )
-    .await?;
-    checked_output(output)
-}
 
 fn conflicting_git_var(key: &str) -> bool {
     matches!(
@@ -546,7 +172,8 @@ pub(crate) fn merged_env(
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     env.extend(access.env.clone());
-    if mediated && let Some(system) = env.get("GIT_CONFIG_SYSTEM").cloned()
+    if mediated
+        && let Some(system) = env.get("GIT_CONFIG_SYSTEM").cloned()
         && let Some(parent) = Path::new(&system).parent()
     {
         let global = parent.join("globalconfig");
@@ -616,9 +243,8 @@ fn helper_configs(env: &BTreeMap<String, String>) -> (String, String) {
         config_quote(&name),
         config_quote(&email)
     );
-    let system = format!(
-        "{user}[init]\n\tdefaultBranch = main\n[push]\n\tautoSetupRemote = true\n"
-    );
+    let system =
+        format!("{user}[init]\n\tdefaultBranch = main\n[push]\n\tautoSetupRemote = true\n");
     (system, user)
 }
 
@@ -659,7 +285,12 @@ pub(crate) fn pending_helper_install(
         return Ok(None);
     }
     let (system_config, global_config) = helper_configs(&access.env);
-    let signature = helper_signature(version, &access.helper_source, &system_config, &global_config);
+    let signature = helper_signature(
+        version,
+        &access.helper_source,
+        &system_config,
+        &global_config,
+    );
     if session.helper_signature == signature {
         return Ok(None);
     }
@@ -668,7 +299,10 @@ pub(crate) fn pending_helper_install(
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || matches!(version, "." | "..")
     {
-        return Err(HostError::new("boat_workspace", "Invalid Git helper version"));
+        return Err(HostError::new(
+            "boat_workspace",
+            "Invalid Git helper version",
+        ));
     }
     let base = format!("/tmp/nacho-git/{version}");
     Ok(Some(PendingHelperInstall {
@@ -679,38 +313,21 @@ pub(crate) fn pending_helper_install(
             (format!("{base}/bin"), 0o700),
             (format!("{base}/hooks"), 0o700),
         ],
-        files: vec![
-            BootstrapFile {
-                path: format!("{base}/git_access.py"),
-                mode: 0o700,
-                content: access.helper_source.clone(),
-            },
-            BootstrapFile {
-                path: format!("{base}/hooks/pre-push"),
-                mode: 0o700,
-                content: PRE_PUSH_HOOK.to_owned(),
-            },
-            BootstrapFile {
-                path: format!("{base}/gitconfig"),
-                mode: 0o700,
-                content: system_config,
-            },
-            BootstrapFile {
-                path: format!("{base}/globalconfig"),
-                mode: 0o700,
-                content: global_config,
-            },
-            BootstrapFile {
-                path: format!("{base}/bin/git"),
-                mode: 0o700,
-                content: GIT_WRAPPER.to_owned(),
-            },
-            BootstrapFile {
-                path: format!("{base}/bin/git-remote"),
-                mode: 0o700,
-                content: GIT_REMOTE_WRAPPER.to_owned(),
-            },
-        ],
+        files: [
+            ("git_access.py", access.helper_source.clone()),
+            ("hooks/pre-push", PRE_PUSH_HOOK.to_owned()),
+            ("gitconfig", system_config),
+            ("globalconfig", global_config),
+            ("bin/git", GIT_WRAPPER.to_owned()),
+            ("bin/git-remote", GIT_REMOTE_WRAPPER.to_owned()),
+        ]
+        .into_iter()
+        .map(|(name, content)| BootstrapFile {
+            path: format!("{base}/{name}"),
+            mode: 0o700,
+            content,
+        })
+        .collect(),
     }))
 }
 
@@ -725,43 +342,4 @@ pub(crate) fn checked_output(output: BoatCommandRes) -> Result<String, HostError
         ));
     }
     Ok(output.stdout)
-}
-
-pub(crate) async fn collect_changes<H: Host>(
-    host: &H,
-    cfg: &BoatConfig,
-    sandbox_id: &str,
-) -> Result<Value, HostError> {
-    let env = BTreeMap::new();
-    let raw = workspace_command(host, cfg, sandbox_id, "changes", &env).await?;
-    let changes: Value = serde_json::from_str(&raw)
-        .map_err(|err| HostError::new("boat_changes", err.to_string()))?;
-    if changes["source"] != "boat_vm"
-        || !changes["files"].is_object()
-        || !changes["deleted_files"].is_array()
-        || !changes["diffs"].is_object()
-        || !changes["status"].is_object()
-    {
-        return Err(HostError::new(
-            "boat_changes",
-            "Incomplete workspace changes",
-        ));
-    }
-    Ok(changes)
-}
-
-#[derive(Deserialize)]
-pub(crate) struct SyncChanges {
-    pub revision: Option<String>,
-    pub files: BTreeMap<String, String>,
-    pub deleted_files: Vec<String>,
-}
-
-pub(crate) async fn collect_sync_changes(
-    host: &impl Host,
-    cfg: &BoatConfig,
-    sandbox_id: &str,
-) -> Result<SyncChanges, HostError> {
-    let raw = workspace_command(host, cfg, sandbox_id, "sync_changes", &BTreeMap::new()).await?;
-    serde_json::from_str(&raw).map_err(|err| HostError::new("boat_changes", err.to_string()))
 }

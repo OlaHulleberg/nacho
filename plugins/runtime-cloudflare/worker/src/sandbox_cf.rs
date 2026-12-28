@@ -68,8 +68,6 @@ impl CfContainerBackendPlugin {
             broker: &self.broker,
             cwd: &req.cwd,
             env_vars: &req.env_vars,
-            pending_deletes: &req.pending_deletes,
-            synced_hashes: &req.synced_hashes,
             git,
         };
         let result = container_cf::exec_streaming(
@@ -137,13 +135,7 @@ async fn dispatch(
                 .map_err(|err| KernelError::plugin("cf_container", err))?;
             Payload::json(&data)
         }
-        "changes" => {
-            let req: SandboxSessionReq = input.parse_json()?;
-            let val = container_cf::fetch_changes(&plugin.env, &req.session_id)
-                .await
-                .map_err(|err| KernelError::plugin("cf_container", err))?;
-            Payload::json(&val.unwrap_or(Value::Null))
-        }
+        "changes" => Payload::json(&Value::Null),
         other => Err(KernelError::plugin("unknown_method", other)),
     }
 }
@@ -256,20 +248,11 @@ async fn run_pick(
     req: &SandboxExecReq,
     provider: &nacho_contracts::sandbox::SandboxProvider,
 ) -> Result<SandboxExecRes, KernelError> {
-    let owner = router.lock_owner().await;
+    let _owner = router.lock_owner().await;
     let payload = if provider.id == "boat" {
         let mut boat = req.clone();
         boat.exec.workspace_epoch = None;
         crate::workspace_broker::prepare_boat(&router.broker, ctx, &mut boat.exec).await?;
-        if boat.exec.workspace_epoch.is_none() {
-            crate::workspace_broker::reclaim_isolate(&router.broker, &boat.exec.session_id)
-                .map_err(pool_error)?;
-            drop(owner);
-            let output = ctx
-                .call_service(&provider.service, "exec", Payload::json(&boat)?)
-                .await?;
-            return output.parse_json();
-        }
         Payload::json(&boat)?
     } else {
         Payload::json(req)?
@@ -277,7 +260,6 @@ async fn run_pick(
     let output = ctx.call_service(&provider.service, "exec", payload).await?;
     let mut res: SandboxExecRes = output.parse_json()?;
     if provider.id == "boat"
-        && res.result.workspace_epoch.is_some()
         && let Err(e) = crate::workspace_broker::record_boat(
             &router.broker,
             env,

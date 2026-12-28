@@ -197,7 +197,7 @@ fn summarize(out: &mut ExecResult, c: &WorkspaceChange, blobs: &Blobs) {
     }
 }
 
-pub(crate) async fn attach_container(db: &Store, env: &Env, id: &str, adopt: bool) -> Result<u64> {
+pub(crate) async fn attach_container(db: &Store, env: &Env, id: &str) -> Result<u64> {
     let b = Broker { db, id };
     let info: WorkspaceInfo = workspace_call(env, id, "info", json!({})).await?;
     let owner = Owner {
@@ -209,7 +209,7 @@ pub(crate) async fn attach_container(db: &Store, env: &Env, id: &str, adopt: boo
         return Ok(info.epoch);
     };
     let epoch = m.epoch;
-    let migration = adopt && info.epoch == 0 && m.seq == 0;
+    let migration = info.epoch == 0 && info.head_seq > 0 && m.seq == 0;
     let seed = if migration {
         None
     } else {
@@ -326,9 +326,9 @@ pub(crate) async fn prepare_boat(
     }
     let ensured: Value =
         boat_call(ctx, id, "ensure", json!({"compute_tier": req.compute_tier})).await?;
-    let Some(instance) = ensured["instance_id"].as_str() else {
-        return Ok(());
-    };
+    let instance = ensured["instance_id"]
+        .as_str()
+        .ok_or_else(|| broker_err("Boat owner unavailable"))?;
     let info: WorkspaceInfo =
         serde_json::from_value(ensured.clone()).map_err(|e| broker_err(e.to_string()))?;
     let legacy_hydrated = ensured["legacy_hydrated"] == true;
@@ -402,6 +402,7 @@ pub(crate) async fn record_boat(
     out: &mut ExecResult,
 ) -> Result<()> {
     let b = Broker { db, id };
+    out.workspace_committed = false;
     let remote = Remote::Boat(ctx);
     let v: Value = remote.call(id, "binding", json!({})).await?;
     let instance = v["instance_id"].as_str().ok_or("missing instance")?;
@@ -445,26 +446,6 @@ pub(crate) async fn record_boat(
     }
     Ok(())
 }
-pub(crate) fn legacy_files(db: &Store, id: &str) -> Result<BTreeMap<String, String>> {
-    let mut files = BTreeMap::new();
-    for row in db.query(
-        "SELECT json_array(key,value) AS data FROM kv WHERE namespace=?",
-        &[&format!("vfs:{id}")],
-    )? {
-        let (key, value): (String, String) = parse(&row)?;
-        files.insert(key, parse(&value)?);
-    }
-    Ok(files)
-}
-
-pub(crate) fn can_reclaim_isolate(db: &Store, id: &str) -> Result<()> {
-    Broker { db, id }.can_reclaim_isolate()
-}
-
-pub(crate) fn reclaim_isolate(db: &Store, id: &str) -> Result<()> {
-    Broker { db, id }.reclaim_isolate()
-}
-
 pub(crate) async fn owner_file(
     db: &Store,
     target: (&Env, &Context),
