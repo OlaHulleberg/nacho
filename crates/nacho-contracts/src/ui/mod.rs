@@ -1,6 +1,7 @@
 mod canvas;
 mod client;
 mod form;
+mod hover_card;
 mod nodes;
 mod patch;
 mod preview;
@@ -10,6 +11,7 @@ mod suggest;
 pub use canvas::*;
 pub use client::*;
 pub use form::*;
+pub use hover_card::*;
 pub use nodes::*;
 pub use patch::*;
 pub use preview::*;

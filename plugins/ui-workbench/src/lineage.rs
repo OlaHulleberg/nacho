@@ -1,7 +1,9 @@
+mod details;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use nacho_contracts::orchestration::{
-    DelegatedTask, ListTaskViewsReq, ListTaskViewsRes, TaskView, WorkState,
+    DelegatedTask, ListTaskViewsReq, ListTaskViewsRes, TaskContext, TaskView, WorkState,
 };
 use nacho_contracts::services;
 use nacho_contracts::session::{SessionKind, SessionMeta};
@@ -139,6 +141,7 @@ fn view_from_delegated(task: &DelegatedTask) -> TaskView {
         finished_at_ms: task.finished_at_ms,
         created_seq: task.created_seq,
         revision: task.updated_seq,
+        context: TaskContext::from(task),
     }
 }
 
@@ -245,30 +248,26 @@ fn is_task_active(state: WorkState) -> bool {
     )
 }
 
+fn started_at(session: &SessionMeta, task: Option<&TaskView>) -> Option<u64> {
+    match task {
+        Some(task) => task.started_at_ms,
+        None => (session.created_at_ms > 0).then_some(session.created_at_ms),
+    }
+}
+
 fn duration_for(
     session: &SessionMeta,
     task: Option<&TaskView>,
     running: bool,
     now_ms: u64,
 ) -> Option<u64> {
-    if let Some(task) = task {
-        let start = task.started_at_ms?;
-        return if running {
-            Some(now_ms.saturating_sub(start))
-        } else {
-            task.finished_at_ms
-                .map(|finished| finished.saturating_sub(start))
-        };
-    }
-    if session.created_at_ms == 0 {
-        return None;
-    }
-    if running {
-        Some(now_ms.saturating_sub(session.created_at_ms))
-    } else {
-        (session.updated_at_ms > session.created_at_ms)
-            .then(|| session.updated_at_ms.saturating_sub(session.created_at_ms))
-    }
+    let start = started_at(session, task)?;
+    let end = match task {
+        _ if running => now_ms,
+        Some(task) => task.finished_at_ms?,
+        None => Some(session.updated_at_ms).filter(|updated| *updated > start)?,
+    };
+    end.checked_sub(start)
 }
 
 fn depth_of(id: &str, root_id: &str, parents: &BTreeMap<String, String>) -> u16 {
@@ -596,6 +595,7 @@ fn agent_row(entry: &LineageEntry, icons: &AgentIcons, running: bool) -> UiNode 
     let mut style = nodes::row_style();
     style.padding_x = Some(8 + entry.indent.saturating_mul(10));
     style.bg = entry.selected.then_some(SurfaceBg::AccentSoft);
+    style.hover_card = Some(Box::new(details::hover_card(entry, icons, running)));
     UiNode::Clickable {
         id: format!("lineage-{}", entry.session.id),
         style,
