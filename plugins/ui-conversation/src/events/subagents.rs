@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(target_os = "wasi"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use nacho_contracts::orchestration::{TaskView, WorkState};
+use nacho_contracts::orchestration::{TaskContext, TaskView, WorkState};
 use nacho_contracts::services;
 use nacho_contracts::session::SessionEvent;
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
@@ -272,6 +272,7 @@ fn decode_fallback_task(output: &str) -> Option<TaskView> {
         finished_at_ms: raw.get("finished_at_ms").and_then(Value::as_u64),
         created_seq: raw.get("created_seq").and_then(Value::as_u64).unwrap_or(0),
         revision: raw.get("updated_seq").and_then(Value::as_u64).unwrap_or(0),
+        context: TaskContext::default(),
     })
 }
 

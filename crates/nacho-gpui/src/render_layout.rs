@@ -184,7 +184,7 @@ fn render_box(
     let out = if style.window_region == WindowRegion::Drag {
         let drag_el = wrap_drag_region(rctx, el, path, rendered);
         maybe_animate_box(drag_el, style, path, rctx.virtual_row.is_some())
-    } else if has_scroll || has_dnd || tooltip_ms.is_some() {
+    } else if has_scroll || has_dnd || tooltip_ms.is_some() || style.hover_card.is_some() {
         let mut stateful = el.id(SharedString::from(format!("box-state-{path}")));
         if style.overflow == Some(OverflowMode::ScrollX) {
             stateful = stateful.overflow_x_scroll().on_scroll(rctx.cx.listener(NachoApp::reserve_horizontal));
@@ -194,9 +194,7 @@ fn render_box(
         if has_dnd {
             stateful = crate::render_dnd::attach_drag_and_drop(rctx, stateful, style, path);
         }
-        stateful = crate::render_timestamp::with_tooltip(
-            stateful, tooltip_ms, None, rctx.palette.muted,
-        );
+        stateful = crate::render_hover_card::with_hover(stateful, style, tooltip_ms, rctx.palette);
         maybe_animate_box(
             stateful.children(rendered),
             style,
@@ -511,7 +509,7 @@ fn render_clickable(
             this.dispatch_ui_action(req.clone(), cx);
         },
     ));
-    let el = crate::render_timestamp::with_tooltip(el, style.hover_timestamp_ms, None, palette.muted);
+    let el = crate::render_hover_card::with_hover(el, style, style.hover_timestamp_ms, palette);
     let el = bind_context_menu(rctx, el, id, context_menu);
     let el = crate::render_dnd::attach_drag_and_drop(rctx, el, style, id).children(rendered);
     let anim = style.animation.as_ref().filter(|a| rctx.virtual_row.is_none() || a.repeat);

@@ -26,6 +26,7 @@ struct TestBackend {
     frames: AtomicUsize,
     since: Mutex<Option<u64>>,
     seed: Option<UiSnapshot>,
+    root: Option<serde_json::Value>,
     fail_first: usize,
     updates: AtomicUsize,
     fail_updates: usize,
@@ -66,6 +67,9 @@ impl UiBackend for TestBackend {
         Box::pin(async {
             if self.snapshots.fetch_add(1, SeqCst) < self.fail_first {
                 return Err("temporary failure".into());
+            }
+            if let Some(root) = &self.root {
+                return serde_json::from_value(json!({"version":1,"root":root})).map_err(|e| e.to_string());
             }
             if self.accepted.is_some() {
                 return serde_json::from_value(json!({"version":1,"root":hold::root()})).map_err(|e|e.to_string());
@@ -191,6 +195,7 @@ fn start(
     (app, backend, cx)
 }
 
+mod hover_card;
 mod recovery;
 
 #[gpui::test]
