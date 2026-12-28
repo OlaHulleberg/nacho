@@ -577,6 +577,42 @@ fn task_lists_follow_creation_even_when_start_and_status_change() {
     }
 }
 
+#[test]
+fn task_views_carry_context_and_accept_older_payloads() {
+    let task: nacho_contracts::orchestration::DelegatedTask = serde_json::from_value(json!({
+        "task_id":"z","child_session_id":"one","parent_session_id":"root","role":"review",
+        "task":format!("Check\n\n{}", "x".repeat(500)),"title":"Review","depth":1,
+        "work_state":"working","created_seq":1,"updated_seq":1,"isolation":"worktree",
+        "runtime_id":"local","permission_mode":"auto","worktree_branch":"task/z",
+        "worktree_path":"/trees/z"
+    }))
+    .unwrap();
+    let view = tasks::task_view(&task);
+    let wire = serde_json::to_value(&view).unwrap();
+    for (key, value) in [
+        ("role", "review"),
+        ("isolation", "worktree"),
+        ("runtime_id", "local"),
+        ("permission_mode", "auto"),
+        ("worktree_branch", "task/z"),
+        ("worktree_path", "/trees/z"),
+    ] {
+        assert_eq!(wire[key], value);
+    }
+    let excerpt = wire["task"].as_str().unwrap();
+    assert!(excerpt.starts_with("Check x") && excerpt.ends_with('…'));
+    assert_eq!(
+        serde_json::from_value::<nacho_contracts::orchestration::TaskView>(wire).unwrap(),
+        view
+    );
+    let older: nacho_contracts::orchestration::TaskView = serde_json::from_value(json!({
+        "task_id":"z","child_session_id":"one","parent_session_id":"root","title":"Review",
+        "work_state":"working"
+    }))
+    .unwrap();
+    assert_eq!(older.context, Default::default());
+}
+
 fn checkpoint(host: &FakeHost, child: &str, phase: Value) {
     host.checkpoints.lock().unwrap().insert(
         child.into(),
