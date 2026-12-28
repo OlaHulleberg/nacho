@@ -769,7 +769,7 @@ async function fetchUpstreamWithRetry(url, makeInit, replayable, signal) {
 async function forwardUpstream(request, endpoint, service, owner, repo, authorization, gitProtocol, body, signal) {
   const raw = request.headers.get("content-length");
   const length = raw && /^\d+$/.test(raw) ? Number(raw) : null;
-  if (body && endpoint === "git-upload-pack" && (length === null || length <= 1048576)) {
+  if (body && endpoint === "git-upload-pack" && length !== null && length <= 1048576) {
     body = await uploadBody(body, signal);
   }
   const replayable = endpoint === "info/refs" || typeof body === "function";

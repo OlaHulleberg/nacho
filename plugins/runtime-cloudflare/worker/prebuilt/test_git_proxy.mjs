@@ -303,7 +303,7 @@ await withFetch(async (_, init) => {
   return new Response("0000", {headers:{"content-type":"application/x-git-upload-pack-result"}});
 }, async () => {
   const response = await handleGitProxy(gitRequest(`/git/v1/${SESSION_ID}/octocat/demo.git/git-upload-pack`, {
-    method:"POST", headers:{"content-type":"application/x-git-upload-pack-request"}, body:"0000",
+    method:"POST", headers:{"content-type":"application/x-git-upload-pack-request","content-length":"4"}, body:"0000",
   }), env);
   assert.equal(response.status,200);
   assert.equal(attempts.length,3);
