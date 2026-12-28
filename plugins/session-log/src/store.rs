@@ -156,8 +156,8 @@ pub trait Store {
         Self: Sync,
     {
         async move {
-            if let Some(limit) = limit {
-                return self.log_read(stream, after_seq, Some(limit)).await;
+            if limit.is_some() || cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+                return self.log_read(stream, after_seq, limit).await;
             }
             let mut entries = Vec::new();
             let mut cursor = after_seq;

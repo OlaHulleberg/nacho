@@ -116,6 +116,16 @@ impl Fixture {
     }
 }
 
+#[tokio::test]
+async fn mailbox_wake_keeps_seed_title() {
+    let host = Mock::default();
+    host.lock().unwrap().events["events"][1]["payload"]["content"] =
+        json!("You have 1 unread message in your mailbox. Use read_mailbox when ready.");
+    let trigger = crate::api::trigger(&serde_json::to_vec(&event(2)).unwrap()).unwrap();
+    crate::api::automatic(&host, trigger).await.unwrap();
+    assert!(host.lock().unwrap().calls.is_empty());
+}
+
 type Mock = Mutex<Fixture>;
 
 impl Host for Mock {

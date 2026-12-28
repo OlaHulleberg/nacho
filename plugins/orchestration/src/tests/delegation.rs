@@ -244,14 +244,19 @@ fn live_reminder_batches_siblings_and_only_parent_reads_cancel_the_fallback() {
     assert_eq!(model_notices(&host, "other"), json!(["existing"]));
     check_sibling_notice(&host, parent, &first, &second);
     let args = json!({"task_id":first["task"]["task_id"]});
-    invoke(&host, "other", "task_status", args.clone());
+    invoke(&host, "other", "task_status", args);
     assert_eq!(
         run(store::load_pending_wakeups(&host, parent))
             .unwrap()
             .len(),
         2
     );
-    let read = invoke(&host, parent, "task_status", args);
+    let read = invoke(
+        &host,
+        parent,
+        "task_status",
+        json!({"task_id":first["task"]["child_session_id"]}),
+    );
     assert_eq!(read["task"]["summary"], "Handled: private result");
     run(tasks::on_session_done(&host, parent));
     flush(&host);

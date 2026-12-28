@@ -96,10 +96,11 @@ impl Listener {
             view["revision"] = json!(self.revision);
             view["enabled"] = json!(self.enabled);
             view["trigger"] = json!({"type":"github","config":{
-                "repository":self.config.repository,"events":self.config.events
+                "repository":self.config.repository,"events":self.config.events,
+                "include_self":self.config.include_self
             }});
             if let Some(fields) = view.as_object_mut() {
-                for key in ["prompt", "repository", "events"] {
+                for key in ["prompt", "repository", "events", "include_self"] {
                     fields.remove(key);
                 }
             }

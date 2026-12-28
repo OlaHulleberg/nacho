@@ -38,6 +38,15 @@ struct FakeHost {
 }
 
 impl FakeHost {
+    fn sync_hook(&self, input: Value) -> Result<Value, HostError> {
+        self.syncs.lock().unwrap().push(input.clone());
+        if self.fail_sync.load(std::sync::atomic::Ordering::Relaxed) {
+            Err(HostError::new("github_webhook", "Webhooks: write required"))
+        } else {
+            Ok(json!({"hook_id":42,"deleted":input["delete"]}))
+        }
+    }
+
     fn handle_storage(&self, method: &str, input: Value) -> Result<Value, HostError> {
         match method {
             "kv_get" => {
@@ -142,6 +151,9 @@ impl Host for FakeHost {
                 let mode = self.mode.lock().unwrap();
                 Ok(json!({"checkpoint":{"model_config":{"permission_mode":mode.as_deref().unwrap_or("full_access")}}}))
             }
+            services::GITHUB if method == "status" => {
+                Ok(json!({"connected":true,"account":"octo"}))
+            }
             services::GITHUB if method == "submit_listener" => {
                 return Box::pin(async move {
                     let result =
@@ -149,14 +161,7 @@ impl Host for FakeHost {
                     Ok(json!(crate::tools::ok_json("Synced".into(), &result)))
                 });
             }
-            services::GITHUB if method == "sync_hook" => {
-                self.syncs.lock().unwrap().push(input.clone());
-                if self.fail_sync.load(std::sync::atomic::Ordering::Relaxed) {
-                    Err(HostError::new("github_webhook", "Webhooks: write required"))
-                } else {
-                    Ok(json!({"hook_id":42,"deleted":input["delete"]}))
-                }
-            }
+            services::GITHUB if method == "sync_hook" => self.sync_hook(input),
             services::RUNTIMES if method == "steer" => {
                 self.steer.lock().unwrap().push(input);
                 Ok(json!({"queued": 1}))

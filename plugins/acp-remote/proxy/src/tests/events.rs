@@ -452,6 +452,7 @@ fn codex_command_progress_failure_and_generated_image_have_one_terminal_result()
     assert_eq!(results.len(), 3);
     assert_eq!(results[0]["arguments"]["command"], "echo");
     assert_eq!(results[0]["output"], "oops");
+    assert_eq!(results[0]["result"]["output"], "oops");
     assert_eq!(results[0]["ok"], false);
     assert_eq!(results[1]["content"][0]["data"], "QUJD");
     assert_eq!(results[1].to_string().matches("QUJD").count(), 1);

@@ -7,6 +7,8 @@ pub(super) use crate::program::mode;
 struct Settings {
     repository: String,
     events: Vec<String>,
+    #[serde(default)]
+    include_self: bool,
 }
 
 #[derive(Deserialize)]
@@ -48,6 +50,7 @@ pub(super) fn config(args: &Value, item: Option<&Listener>) -> Result<filter::Co
         }
         value["repository"] = json!(settings.repository);
         value["events"] = json!(settings.events);
+        value["include_self"] = json!(settings.include_self);
     }
     for (key, field) in fields {
         if !matches!(key.as_str(), "name" | "code" | "max_runs" | "expires_at_ms") {

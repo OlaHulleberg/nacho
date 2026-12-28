@@ -12,6 +12,24 @@ use crate::acp_stdio;
 use crate::state::ProxyState;
 use crate::validate_bind_auth;
 
+#[tokio::test]
+async fn failed_version_probe_can_be_retried() {
+    let cache = crate::probe_cache::ProbeCache::default();
+    let key = crate::probe_cache::VersionCacheKey {
+        harness_id: "test".into(),
+        binary: crate::probe_pool::binary_fingerprint("test", &[]),
+        args: vec![],
+    };
+    let failure = nacho_contracts::acp_remote::AcpProxyInstalledVersion {
+        harness_id: "test".into(),
+        installed: true,
+        version: None,
+        detail: Some("timeout".into()),
+    };
+    cache.put_version(key.clone(), failure).await;
+    assert!(cache.get_version(&key).await.is_none());
+}
+
 #[test]
 fn system_prompt_requires_a_fresh_turn_and_new_acp_session() {
     let mut req = sample_req("test", AcpProtocol::AcpStdio, AcpHarnessLaunchSpec::default());

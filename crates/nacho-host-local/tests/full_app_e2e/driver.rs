@@ -314,14 +314,26 @@ async fn boot_hermetic_kernel(
         ))),
         ..Default::default()
     };
-    boot_full_kernel_with_overrides(
+    let (kernel, rpc) = boot_full_kernel_with_overrides(
         Some(db_path),
         false,
         default_host_dispatch_policy(),
         overrides,
     )
     .await
-    .map_err(|e| format!("boot hermetic kernel: {e}"))
+    .map_err(|e| format!("boot hermetic kernel: {e}"))?;
+    let cancel = nacho_contracts::timer::CancelOwnerTimersReq {
+        owner_plugin_id: "nacho.app-updater".into(),
+    };
+    kernel
+        .call_service(
+            services::TIMER,
+            "cancel_owner",
+            Payload::json(&cancel).map_err(|e| e.to_string())?,
+        )
+        .await
+        .map_err(|e| format!("cancel updater timers: {e}"))?;
+    Ok((kernel, rpc))
 }
 
 fn resolve_profile_dir(explicit: Option<PathBuf>) -> Result<(PathBuf, bool), String> {

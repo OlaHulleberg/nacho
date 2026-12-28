@@ -1,6 +1,6 @@
 [package]
 name = "nacho-host-local"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 description = "Local Wasmtime host runtime for Nacho with live WASM Component hot-swapping."

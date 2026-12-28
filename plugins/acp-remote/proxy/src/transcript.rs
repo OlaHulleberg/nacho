@@ -279,6 +279,15 @@ fn compat_result(frame: &Value) -> Value {
     if let Some(code) = frame["exit_code"].as_i64() {
         result["exit_code"] = json!(code);
     }
+    if frame["ok"] == false
+        && let Some(detail) = ["error", "failure", "output", "content"]
+            .iter()
+            .map(|key| &frame[*key])
+            .find(|v| !v.is_null() && *v != "")
+    {
+        let text = detail["message"].as_str().or_else(|| detail.as_str());
+        result["output"] = Value::String(text.map_or_else(|| detail.to_string(), str::to_owned));
+    }
     if let Some(summary) = compat_summary(frame) {
         result["summary"] = json!(summary);
     }

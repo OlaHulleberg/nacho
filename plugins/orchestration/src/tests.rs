@@ -63,6 +63,7 @@ struct FakeHost {
     local_turns: Mutex<Vec<RunTurnReq>>,
     use_local_turn: Mutex<bool>,
     get_events_requests: Mutex<Vec<Value>>,
+    event_page_cap: Option<usize>,
     resolve_requests: Mutex<Vec<Value>>,
     spawn_enabled: Mutex<bool>,
     reject_spawn: Mutex<bool>,
@@ -308,7 +309,7 @@ impl FakeHost {
         events.retain(|e| {
             e.seq > req.after_seq && query.before_seq.is_none_or(|n| e.seq < n)
         });
-        let limit = req.limit.unwrap();
+        let limit = req.limit.unwrap().min(self.event_page_cap.unwrap_or(usize::MAX));
         if query.before_seq.is_some() {
             events.drain(..events.len().saturating_sub(limit));
         } else {

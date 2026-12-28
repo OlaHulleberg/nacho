@@ -178,6 +178,18 @@ fn provider_clamped_permission_elevation_is_rejected() {
 }
 
 #[test]
+fn provider_discovery_failure_is_not_an_empty_catalog() {
+    let err = run(api::dispatch(
+        &FakeHost::default(),
+        services::ORCHESTRATION,
+        "orchestrator_capabilities",
+        json!({}),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "service_not_found");
+}
+
+#[test]
 fn isolation_modes_match_runtime_validation() {
     use WorkspaceIsolation::{Sandbox, Worktree};
     for (runtime, allowed, denied, error) in [
@@ -190,6 +202,7 @@ fn isolation_modes_match_runtime_validation() {
         ),
     ] {
         let host = FakeHost::default();
+        *host.provider_state.lock().unwrap() = Some(wave_provider_state());
         install_runtimes(&host, &[runtime], runtime);
         let caps: Value = call_orch(&host, "orchestrator_capabilities", json!({}));
         assert_eq!(caps["isolation_modes"], json!(["shared", allowed]));

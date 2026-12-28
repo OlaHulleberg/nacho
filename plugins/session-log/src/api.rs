@@ -9,7 +9,6 @@ use nacho_contracts::session::{
     GetSessionReq, GetSessionRes, ListSessionsRes, SessionEvent, SessionKind, SessionMeta,
 };
 use nacho_contracts::topics;
-use nacho_contracts::storage::LogEntry;
 use serde_json::Value;
 
 use crate::codec::{self, CHECKPOINTS, SESSIONS};
@@ -240,22 +239,20 @@ async fn fork_session<S: Store + Sync>(
     store: &S,
     request: ForkSessionReq,
 ) -> Result<Value, Fault> {
-    let entries = read_up_to(store, &request.source_session_id, request.up_to_seq).await?;
+    let forked_from_seq = copy_events(store, &request).await?;
     let now = codec::next_timestamp_ms();
     let meta = SessionMeta {
         id: request.new_session_id.clone(),
         title: request.title,
         title_source: Default::default(),
         parent_session_id: Some(request.source_session_id),
-        forked_from_seq: entries.iter().map(|entry| entry.seq).max(),
+        forked_from_seq,
         kind: SessionKind::Fork,
         archived: false,
         created_at_ms: now,
         updated_at_ms: now,
     };
-    outputs::fork(store, &request.new_session_id, &entries).await?;
     save_meta(store, &meta).await?;
-    copy_events(store, &request.new_session_id, entries).await?;
     codec::encode(&meta)
 }
 
@@ -305,27 +302,33 @@ async fn push_event<S: Store + Sync>(store: &S, request: &AppendEventReq) -> Res
     })
 }
 
-async fn read_up_to<S: Store + Sync>(
-    store: &S,
-    session_id: &str,
-    up_to_seq: Option<u64>,
-) -> Result<Vec<LogEntry>, Fault> {
-    let entries = store.log_read_all(&codec::stream(session_id), 0, None).await?;
-    Ok(entries
-        .into_iter()
-        .filter(|entry| up_to_seq.is_none_or(|limit| entry.seq <= limit))
-        .collect())
-}
-
 async fn copy_events<S: Store + Sync>(
     store: &S,
-    session_id: &str,
-    entries: Vec<LogEntry>,
-) -> Result<(), Fault> {
-    for entry in entries {
-        store
-            .log_append(&codec::stream(session_id), entry.data)
-            .await?;
+    request: &ForkSessionReq,
+) -> Result<Option<u64>, Fault> {
+    let source = codec::stream(&request.source_session_id);
+    let target = codec::stream(&request.new_session_id);
+    let end = store
+        .log_tail(&source, None, 1)
+        .await?
+        .last()
+        .map_or(0, |e| e.seq)
+        .min(request.up_to_seq.unwrap_or(u64::MAX));
+    let mut cursor = 0;
+    let mut copies = outputs::Copies::new();
+    while cursor < end {
+        let limit = (end - cursor).min(256) as usize;
+        let mut page = store.log_read(&source, cursor, Some(limit)).await?;
+        page.retain(|e| e.seq <= end);
+        let Some(last) = page.last().filter(|e| e.seq > cursor) else {
+            break;
+        };
+        cursor = last.seq;
+        outputs::collect(&mut copies, &request.new_session_id, &page);
+        for entry in page {
+            store.log_append(&target, entry.data).await?;
+        }
     }
-    Ok(())
+    outputs::fork(store, &request.new_session_id, copies).await?;
+    Ok((cursor > 0).then_some(cursor))
 }

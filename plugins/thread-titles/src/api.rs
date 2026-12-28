@@ -147,6 +147,14 @@ async fn rename(host: &impl Host, id: &str, origin: Origin) -> Result<Value, Hos
     let Some(content) = prompt_content(host, &session, &origin).await? else {
         return Ok(Value::Null);
     };
+    if automatic
+        && (content == "Check unread mailbox message"
+            || content.starts_with("Mailbox delivery:")
+            || (content.starts_with("You have ")
+                && content.ends_with(" in your mailbox. Use read_mailbox when ready.")))
+    {
+        return Ok(Value::Null);
+    }
     let Some(guard) = activity::begin(host, id, &session.title).await else {
         return Ok(Value::Null);
     };
