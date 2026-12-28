@@ -505,7 +505,8 @@ impl PeerThreads for CfPeerThreads {
         let origin = self.origin.clone();
         Box::pin(async move {
             let client = CfPeerThreads { state, env, origin };
-            if client.is_self_object(&req.thread_id)? {
+            let owner = client.read_owner(&req.thread_id).await?;
+            if client.is_self_object(&owner)? {
                 return Err(KernelError::plugin(
                     "thread_not_found",
                     format!("thread {} not found", req.thread_id),
@@ -514,14 +515,14 @@ impl PeerThreads for CfPeerThreads {
             let body = PeerSendBody {
                 agent: req.agent,
                 automation: req.automation,
-                thread_id: req.thread_id.clone(),
+                thread_id: req.thread_id,
                 message: req.message,
                 mode: req.mode,
                 fallback_model_config: req.fallback_model_config,
                 fallback_context_window: req.fallback_context_window,
             };
             client
-                .post_session(&req.thread_id, "/internal/orchestration/send", &json!(body))
+                .post_session(&owner, "/internal/orchestration/send", &json!(body))
                 .await
         })
     }

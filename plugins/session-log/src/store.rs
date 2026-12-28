@@ -156,22 +156,18 @@ pub trait Store {
         Self: Sync,
     {
         async move {
-            if limit.is_some() || cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            if limit.is_some() {
                 return self.log_read(stream, after_seq, limit).await;
             }
             let mut entries = Vec::new();
             let mut cursor = after_seq;
             loop {
                 let page = self.log_read(stream, cursor, Some(READ_PAGE)).await?;
-                let Some(last) = page.last().map(|entry| entry.seq) else {
+                let Some(last) = page.last().filter(|entry| entry.seq > cursor) else {
                     break;
                 };
-                let short = page.len() < READ_PAGE;
+                cursor = last.seq;
                 entries.extend(page);
-                if short {
-                    break;
-                }
-                cursor = last;
             }
             Ok(entries)
         }

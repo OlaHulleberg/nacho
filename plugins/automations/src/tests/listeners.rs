@@ -79,7 +79,11 @@ fn merged_requires_a_merge_and_ignores_the_connected_sender_unless_enabled() {
     body["sender"] = json!({"login":"Octo"});
     assert_eq!(send(&item, &body, 2), 204);
     args["trigger"]["config"]["include_self"] = json!(true);
-    assert_eq!(send(&tool(&host, "create", args).unwrap(), &body, 3), 202);
+    let opted_in = tool(&host, "create", args).unwrap();
+    assert_eq!(send(&opted_in, &body, 3), 202);
+    let update = json!({"id":opted_in["id"],"trigger":program()["trigger"]});
+    let updated = tool(&host, "update", update).unwrap();
+    assert_eq!(updated["trigger"]["config"]["include_self"], true);
     body["sender"]["login"] = json!("peer");
     assert_eq!(send(&item, &body, 4), 202);
 }
