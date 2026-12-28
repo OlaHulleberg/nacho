@@ -152,7 +152,7 @@ mod wasm {
             &format!("/ws/v2/{method}"),
             Some(body.to_string()),
         )?;
-        if method == "attach" {
+        if method == "attach" || method == "info" && body["owner_do"].is_string() {
             let headers = req.headers_mut().map_err(|e| e.to_string())?;
             headers
                 .set(

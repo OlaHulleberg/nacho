@@ -623,13 +623,18 @@ async fn dispatch(
 ) -> Result<Payload, KernelError> {
     match method {
         "request" => {
-            let req: http::HttpRequest = input.parse_json()?;
-            let plan = plugin.owner.plan(
+            let mut req: http::HttpRequest = input.parse_json()?;
+            let mut plan = plugin.owner.plan(
                 caller,
                 &req.method,
                 &req.url,
                 Some(deadline::request_ms(req.timeout_ms)),
             )?;
+            if req.headers.remove("x-nacho-idle-handoff").is_some()
+                && plugin.owner.internal_handoff(&plan, caller)
+            {
+                plan = None;
+            }
             Payload::json(&plugin.owner.run(plan, CfHttpPlugin::request(req)).await?)
         }
         "request_no_redirect" => {

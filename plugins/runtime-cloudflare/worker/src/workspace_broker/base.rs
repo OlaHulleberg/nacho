@@ -82,13 +82,23 @@ fn valid_sha(s: &str) -> bool {
 impl<'a> Base<'a> {
     pub(super) async fn open(db: &'a Store, env: &'a Env, id: &str) -> Result<Option<Self>> {
         let hydration = super::durable::load_repo_hydration(db, id).unwrap_or_default();
+        Self::for_source(db, env, id, &hydration, None).await
+    }
+
+    pub(super) async fn for_source(
+        db: &'a Store,
+        env: &'a Env,
+        id: &str,
+        hydration: &RepoHydration,
+        origin: Option<&str>,
+    ) -> Result<Option<Self>> {
         let binding = Db::from_sql(db.sql())
             .load_binding_for_workspace(id)
             .ok()
             .flatten();
-        let origin = binding
-            .as_ref()
-            .map(|b| b.origin.as_str())
+        let incoming = origin.is_some();
+        let origin = origin
+            .or_else(|| binding.as_ref().map(|b| b.origin.as_str()))
             .or(hydration.remote_url.as_deref());
         let Some(origin) = origin else {
             return Ok(None);
@@ -103,14 +113,14 @@ impl<'a> Base<'a> {
             repo,
             revision: String::new(),
             tree: Default::default(),
-            bound: binding.is_some(),
+            bound: incoming || binding.is_some(),
             desktop: hydration.commit.is_some()
                 || crate::workspace_commit::receipt(&db.sql(), id)
                     .map_err(err)?
                     .is_some_and(|r| !r.files.is_empty()),
             authorization: Default::default(),
         };
-        base.revision = match base.pin(id, &hydration).await {
+        base.revision = match base.pin(id, hydration).await {
             Err(e) if base.unavailable(&e) => return Ok(None),
             other => other?,
         };
@@ -280,6 +290,19 @@ impl<'a> Base<'a> {
             }
         }
         Ok(nodes)
+    }
+
+    pub(super) async fn modes(
+        &self,
+        files: &BTreeMap<String, crate::workspace::Stamp>,
+    ) -> Result<BTreeMap<String, u32>> {
+        Ok(self
+            .tree()
+            .await?
+            .iter()
+            .filter(|node| files.contains_key(&node.path) && node.mode == "100755")
+            .map(|node| (node.path.clone(), 0o755))
+            .collect())
     }
 
     pub(super) fn mode(&self, path: &str) -> Option<u32> {

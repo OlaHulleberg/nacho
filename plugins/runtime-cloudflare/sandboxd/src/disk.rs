@@ -6,6 +6,7 @@ use std::os::fd::{AsFd, OwnedFd};
 pub fn ensure_headroom(state: &AppState) {
     let root = &state.cargo_home;
     if root.starts_with("/persist")
+        || root.starts_with(&state.workspace_dir)
         || !root.is_absolute()
         || !root.canonicalize().is_ok_and(|p| p == *root)
     {
@@ -20,12 +21,18 @@ pub fn ensure_headroom(state: &AppState) {
 }
 
 fn directory(parent: impl AsFd, name: &str) -> rustix::io::Result<OwnedFd> {
-    openat(
+    let dir = openat(
         parent,
         name,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW,
         Mode::empty(),
-    )
+    )?;
+    if rustix::fs::statat(&dir, ".git", AtFlags::SYMLINK_NOFOLLOW).err()
+        != Some(rustix::io::Errno::NOENT)
+    {
+        return Err(rustix::io::Errno::PERM);
+    }
+    Ok(dir)
 }
 
 fn prune_registry(root: &std::path::Path) -> rustix::io::Result<()> {
@@ -36,16 +43,15 @@ fn prune_registry(root: &std::path::Path) -> rustix::io::Result<()> {
     let cache = directory(directory(&home, "registry")?, "cache")?;
     for item in Dir::read_from(&cache)? {
         let item = item?;
-        if let Some(index) = item
-            .file_name()
-            .to_str()
-            .ok()
-            .filter(|s| s.starts_with("index.crates.io-") || s.starts_with("github.com-"))
-        {
+        if let Some(index) = item.file_name().to_str().ok().filter(|s| {
+            s.strip_prefix("index.crates.io-")
+                .or_else(|| s.strip_prefix("github.com-"))
+                .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) {
             let dir = directory(&cache, index)?;
             let files = archives(&dir)?;
             for name in files {
-                unlinkat(&dir, name.as_c_str(), AtFlags::empty())?;
+                prune_candidate(&dir, &name)?;
             }
         }
     }
@@ -53,7 +59,6 @@ fn prune_registry(root: &std::path::Path) -> rustix::io::Result<()> {
 }
 
 fn archives(dir: &OwnedFd) -> rustix::io::Result<Vec<CString>> {
-    use std::io::Read;
     let mut files = Vec::new();
     for item in Dir::read_from(dir)? {
         let item = item?;
@@ -66,19 +71,68 @@ fn archives(dir: &OwnedFd) -> rustix::io::Result<Vec<CString>> {
         {
             return Ok(Vec::new());
         }
-        let fd = openat(
-            dir,
-            name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )?;
-        let mut magic = [0; 3];
-        if std::fs::File::from(fd).read_exact(&mut magic).is_err() || magic != [31, 139, 8] {
-            return Ok(Vec::new());
-        }
         files.push(name.to_owned());
     }
     Ok(files)
+}
+
+fn prune_candidate(dir: &OwnedFd, name: &std::ffi::CStr) -> rustix::io::Result<()> {
+    use rustix::fs::{RenameFlags, mkdirat, renameat_with};
+    let nonce = getrandom::u64().map_err(|_| rustix::io::Errno::IO)?;
+    let stage_name = format!(".prune-{nonce:016x}");
+    mkdirat(dir, stage_name.as_str(), Mode::RWXU)?;
+    let stage = directory(dir, &stage_name)?;
+    renameat_with(dir, name, &stage, "archive", RenameFlags::NOREPLACE)?;
+    let valid = name
+        .to_str()
+        .ok()
+        .and_then(|s| s.strip_suffix(".crate"))
+        .is_some_and(|package| validate(&stage, package).is_ok());
+    if valid {
+        unlinkat(&stage, "archive", AtFlags::empty())?;
+    } else {
+        renameat_with(&stage, "archive", dir, name, RenameFlags::NOREPLACE)?;
+    }
+    unlinkat(dir, stage_name.as_str(), AtFlags::REMOVEDIR)
+}
+
+fn validate(stage: &OwnedFd, package: &str) -> std::io::Result<()> {
+    use std::io::{ErrorKind, Read};
+    let file = std::fs::File::from(openat(
+        stage,
+        "archive",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?);
+    if !file.metadata()?.is_file() || !package.contains('-') {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let limit = 128 * 1024 * 1024;
+    let stream = flate2::bufread::GzDecoder::new(std::io::BufReader::new(file)).take(limit);
+    let mut archive = tar::Archive::new(stream);
+    let mut manifest = false;
+    for item in archive.entries()? {
+        let entry = item?;
+        let path = entry.path()?;
+        let relative = path
+            .strip_prefix(package)
+            .map_err(|_| ErrorKind::InvalidData)?;
+        if !entry.header().entry_type().is_file()
+            || !relative
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        manifest |= relative == std::path::Path::new("Cargo.toml") && entry.size() > 0;
+    }
+    let mut stream = archive.into_inner();
+    std::io::copy(&mut stream, &mut std::io::sink())?;
+    if !manifest || stream.limit() == 0 || stream.into_inner().into_inner().bytes().next().is_some()
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -87,11 +141,13 @@ mod tests {
     #[test]
     fn cache_prune_rejects_mixed_and_linked_trees() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let cache = root.path().join("registry/cache/index.crates.io-a");
+        let cache = root
+            .path()
+            .join("registry/cache/index.crates.io-0123456789abcdef");
         std::fs::create_dir_all(cache.join(".git"))?;
         let file = cache.join("generated-1.0.0.crate");
         std::fs::write(&file, [31, 139, 8])?;
-        prune_registry(root.path())?;
+        let _ = prune_registry(root.path());
         assert!(file.exists());
         std::fs::remove_dir(cache.join(".git"))?;
         std::fs::write(cache.join("main.rs"), "source")?;
@@ -102,6 +158,21 @@ mod tests {
         prune_registry(root.path())?;
         assert!(file.exists());
         std::fs::remove_file(cache.join("link"))?;
+        prune_registry(root.path())?;
+        assert!(file.exists());
+        let encoder =
+            flate2::write::GzEncoder::new(std::fs::File::create(&file)?, Default::default());
+        let mut tar = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        let data = b"[package]";
+        header.set_size(data.len() as u64);
+        header.set_cksum();
+        tar.append_data(&mut header, "generated-1.0.0/Cargo.toml", data.as_slice())?;
+        tar.into_inner()?.finish()?;
+        std::fs::create_dir(root.path().join(".git"))?;
+        let _ = prune_registry(root.path());
+        assert!(file.exists());
+        std::fs::remove_dir(root.path().join(".git"))?;
         prune_registry(root.path())?;
         assert!(!file.exists());
         Ok(())

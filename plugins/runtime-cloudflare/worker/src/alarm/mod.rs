@@ -184,6 +184,7 @@ pub(crate) async fn fire_with_driver<D: AlarmDriver, F: Fn(&str) -> IdleAction>(
 pub(crate) struct Owner {
     storage: SendWrapper<Storage>,
     transition: LeaseLock,
+    retiring: crate::workspace_broker::SessionGates,
     env: Env,
     pool: bool,
     last_turn: Arc<AtomicU64>,
@@ -289,6 +290,7 @@ impl Owner {
         Self {
             storage: SendWrapper::new(state.storage()),
             transition: LeaseLock::default(),
+            retiring: Default::default(),
             env: env.clone(),
             pool,
             last_turn,
@@ -508,7 +510,7 @@ impl Owner {
         if let Command::Acquire { vm, .. }
         | Command::Stop { vm, .. }
         | Command::Invalidate { vm, .. } = &command
-            && schedule.stopping.contains_key(vm)
+            && (schedule.stopping.contains_key(vm) || self.retiring.try_lock(vm).is_none())
         {
             return Err(failure("VM stop is still pending"));
         }
@@ -591,6 +593,23 @@ impl Owner {
         self.record_vm_expiry(&vm, Some(grant.expires));
         let ticket = schedule.acquire(vm, scope, deadline, grant.clone());
         Ok(Reply::Acquired(ticket, grant))
+    }
+
+    pub(crate) async fn reserve_retirement(
+        &self,
+        vm: &str,
+        epoch: u64,
+    ) -> Result<Option<futures_util::lock::OwnedMutexGuard<()>>, KernelError> {
+        self.transition
+            .run(TRANSITION_LEASE_MS, async {
+                let schedule = self.load().await?;
+                let at = now();
+                if self.is_turn_active(at).await {
+                    return Ok(None);
+                }
+                Ok(schedule.reserve_retirement(&self.retiring, vm, epoch, at))
+            })
+            .await
     }
 
     pub(crate) async fn stop_idle_generation(

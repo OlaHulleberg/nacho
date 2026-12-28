@@ -74,6 +74,9 @@ if [ -n "$origin" ]; then
 elif [ -n "$bundle" ]; then
   git -C "$stage" remote remove origin >/dev/null 2>&1 || true
 fi
+for oid in ${NACHO_HYDRATE_PREREQUISITES:-}; do
+  git -C "$stage" cat-file -e "$oid" 2>/dev/null || git -C "$stage" fetch --no-tags origin "$oid:refs/nacho/handoff/$oid"
+done
 if [ "$existing" = 1 ] && [ -n "$bundle" ]; then
   heads=$(git -C "$stage" bundle unbundle "$bundle")
   if [ -z "$commit" ]; then
@@ -83,9 +86,6 @@ if [ "$existing" = 1 ] && [ -n "$bundle" ]; then
     [ -n "$commit" ] || exit 1
   fi
 fi
-for oid in ${NACHO_HYDRATE_PREREQUISITES:-}; do
-  git -C "$stage" cat-file -e "$oid" 2>/dev/null || git -C "$stage" fetch --no-tags origin "$oid"
-done
 if [ -n "$commit" ]; then
   if ! git -C "$stage" cat-file -e "${commit}^{commit}" 2>/dev/null; then
     git -C "$stage" fetch --depth 50 --no-tags origin "$commit" || git -C "$stage" fetch --no-tags origin "$commit"
@@ -145,14 +145,9 @@ pub(crate) fn repo_key(
     access: Option<&WorkspaceGitAccessRes>,
 ) -> Option<String> {
     if let Some(h) = hydration {
-        if h.bundle_base64
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Some(format!(
-                "bundle:{}:{}",
-                h.branch.as_deref().unwrap_or_default(),
-                h.commit.as_deref().unwrap_or_default()
+        if h.bundle_base64.is_some() || h.patch.is_some() || !h.prerequisites.is_empty() {
+            return Some(nacho_boat_client::ownership::digest(
+                serde_json::to_vec(h).ok()?,
             ));
         }
         if let Some(remote) = h
@@ -227,40 +222,45 @@ async fn stage_temp_file(
     Ok(path)
 }
 
-pub(crate) async fn ensure_hydrated(
+fn source_env(h: &RepoHydration, env: &mut BTreeMap<String, String>) -> Result<(), HostError> {
+    if h.prerequisites
+        .iter()
+        .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(HostError::new("invalid_hydration", "Invalid prerequisite"));
+    }
+    env.insert(
+        "NACHO_HYDRATE_PREREQUISITES".into(),
+        h.prerequisites.join(" "),
+    );
+    if let Some(remote) = h
+        .remote_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        env.insert("NACHO_HYDRATE_REMOTE".to_owned(), remote.to_owned());
+    }
+    if let Some(branch) = h.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        env.insert("NACHO_HYDRATE_BRANCH".to_owned(), branch.to_owned());
+    }
+    if let Some(commit) = h.commit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        env.insert("NACHO_HYDRATE_COMMIT".to_owned(), commit.to_owned());
+    }
+    Ok(())
+}
+
+async fn hydration_env(
     host: &impl Host,
     cfg: &BoatConfig,
     vm: &str,
     hydration: Option<&RepoHydration>,
     base_env: &BTreeMap<String, String>,
-) -> Result<bool, HostError> {
+) -> Result<BTreeMap<String, String>, HostError> {
     let mut env = base_env.clone();
     env.insert("NACHO_HYDRATE_WS".to_owned(), WORKSPACE_ROOT.to_owned());
     if let Some(h) = hydration {
-        if h.prerequisites
-            .iter()
-            .any(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(HostError::new("invalid_hydration", "Invalid prerequisite"));
-        }
-        env.insert(
-            "NACHO_HYDRATE_PREREQUISITES".into(),
-            h.prerequisites.join(" "),
-        );
-        if let Some(remote) = h
-            .remote_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            env.insert("NACHO_HYDRATE_REMOTE".to_owned(), remote.to_owned());
-        }
-        if let Some(branch) = h.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            env.insert("NACHO_HYDRATE_BRANCH".to_owned(), branch.to_owned());
-        }
-        if let Some(commit) = h.commit.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            env.insert("NACHO_HYDRATE_COMMIT".to_owned(), commit.to_owned());
-        }
+        source_env(h, &mut env)?;
         if let Some(bundle) = h
             .bundle_base64
             .as_deref()
@@ -295,6 +295,17 @@ pub(crate) async fn ensure_hydrated(
             env.insert("NACHO_HYDRATE_PATCH_PATH".to_owned(), path);
         }
     }
+    Ok(env)
+}
+
+pub(crate) async fn ensure_hydrated(
+    host: &impl Host,
+    cfg: &BoatConfig,
+    vm: &str,
+    hydration: Option<&RepoHydration>,
+    base_env: &BTreeMap<String, String>,
+) -> Result<bool, HostError> {
+    let env = hydration_env(host, cfg, vm, hydration, base_env).await?;
     let command = crate::api::helper_path_command(HYDRATE_SCRIPT, &env);
     let out = client::run_command(
         host,

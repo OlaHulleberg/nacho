@@ -106,7 +106,30 @@ pub(crate) async fn pull_changes<H: Host>(
     payload
         .deleted_files
         .retain(|path| receipt.files.contains_key(path));
-    let mut expected = preflight(host, &project.root_path, &receipt, &payload).await?;
+    let cursor = payload.cursor.take();
+    let (applied, deleted) = apply_changes(host, &project.root_path, &mut receipt, payload).await?;
+    if let Some(cursor) = cursor {
+        let key = upload::key(config, session_id);
+        receipt.project = project.id;
+        store::put(
+            host,
+            NAMESPACE,
+            &upload::baseline_key(config, session_id),
+            &receipt,
+        )
+        .await?;
+        store::put(host, NAMESPACE, &format!("pull:{key}"), &cursor).await?;
+    }
+    Ok(report(applied, deleted))
+}
+
+async fn apply_changes(
+    host: &impl Host,
+    root: &str,
+    receipt: &mut Receipt,
+    payload: RemoteChangesPayload,
+) -> Result<(Vec<String>, Vec<String>), HostError> {
+    let mut expected = preflight(host, root, receipt, &payload).await?;
     let mut applied = Vec::new();
     for (path, content) in payload.files {
         receipt.files.insert(path.clone(), Stamp::new(&content));
@@ -115,7 +138,7 @@ pub(crate) async fn pull_changes<H: Host>(
             expected_absent: expected_sha256.is_none(),
             expected_sha256,
             file: LocalFsWriteReq {
-                root: project.root_path.clone(),
+                root: root.into(),
                 path: path.clone(),
                 content,
             },
@@ -131,25 +154,13 @@ pub(crate) async fn pull_changes<H: Host>(
             expected_absent: expected_sha256.is_none(),
             expected_sha256,
             file: LocalFsDeleteReq {
-                root: project.root_path.clone(),
+                root: root.into(),
                 path: path.clone(),
             },
         };
         call_void(host, services::FS_LOCAL, "delete", &req).await?;
     }
-    if let Some(cursor) = payload.cursor {
-        let key = upload::key(config, session_id);
-        receipt.project = project.id;
-        store::put(
-            host,
-            NAMESPACE,
-            &upload::baseline_key(config, session_id),
-            &receipt,
-        )
-        .await?;
-        store::put(host, NAMESPACE, &format!("pull:{key}"), &cursor).await?;
-    }
-    Ok(report(applied, deleted))
+    Ok((applied, deleted))
 }
 
 fn report(applied: Vec<String>, deleted: Vec<String>) -> PullChangesRes {

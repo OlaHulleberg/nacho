@@ -258,8 +258,8 @@ pub async fn wait_for_vm_ready<H: Host>(
     let sandbox_id = &expected.id;
     let started_ms = now_epoch_ms();
     let poll_ms = policy.ready_poll_interval_ms.max(1);
-    let max_attempts = (policy.ready_timeout_ms / poll_ms).clamp(2, 600);
-    for attempt in 0..=max_attempts {
+    let mut attempt = 0;
+    loop {
         let Some(rec) = get_verified(host, cfg, &expected.labels, sandbox_id).await? else {
             return Err(HostError::new(
                 "boat_vm_not_found",
@@ -273,7 +273,7 @@ pub async fn wait_for_vm_ready<H: Host>(
             return Err(non_ready_error(sandbox_id, &rec.state));
         }
         let elapsed = now_epoch_ms().saturating_sub(started_ms);
-        if attempt == max_attempts || elapsed >= policy.ready_timeout_ms {
+        if elapsed >= policy.ready_timeout_ms {
             return Err(ready_timeout_error(
                 sandbox_id,
                 policy.ready_timeout_ms,
@@ -282,11 +282,8 @@ pub async fn wait_for_vm_ready<H: Host>(
         }
         let remaining = policy.ready_timeout_ms.saturating_sub(elapsed);
         sleep_ms(poll_backoff_ms(poll_ms, attempt).min(remaining)).await;
+        attempt += 1;
     }
-    Err(HostError::new(
-        "boat_vm_ready_timeout",
-        format!("Boat VM {sandbox_id} readiness polling exhausted"),
-    ))
 }
 
 pub const ARCHIVING_ESCAPE_MS: u64 = 15_000;
@@ -333,11 +330,11 @@ async fn wait_stopped<H: Host>(
     let sandbox_id = &expected.id;
     let started_ms = now_epoch_ms();
     let poll_ms = policy.ready_poll_interval_ms.max(1);
-    let max_attempts = (timeout_ms / poll_ms).clamp(2, 600);
+    let mut attempt = 0;
     let mut last_state = expected.state.clone();
-    for attempt in 0..=max_attempts {
+    loop {
         let elapsed = now_epoch_ms().saturating_sub(started_ms);
-        if attempt == max_attempts || elapsed >= timeout_ms {
+        if elapsed >= timeout_ms {
             return Err(stopping_timeout_error(sandbox_id, timeout_ms, &last_state));
         }
         let remaining = timeout_ms.saturating_sub(elapsed);
@@ -358,8 +355,8 @@ async fn wait_stopped<H: Host>(
             return Err(non_ready_error(sandbox_id, &rec.state));
         }
         last_state = rec.state;
+        attempt += 1;
     }
-    Err(stopping_timeout_error(sandbox_id, timeout_ms, &last_state))
 }
 
 fn ready_timeout_error(sandbox_id: &str, timeout_ms: u64, state: &str) -> HostError {

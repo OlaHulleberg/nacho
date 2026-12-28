@@ -181,7 +181,7 @@ async function exerciseWorkspace(headers) {
   const stage = (revision, files) => request("workspace/batch", {revision, files});
   const commit = (manifest, status) => request("workspace/commit", {manifest, hydration:null}, status);
   const snapshot = async () => (await request("workspace")).files;
-  const first = manifest({a: stamp("abc"), b: stamp("ü")});
+  const first = manifest({a: stamp("abc"), b: {...stamp("ü"),mode:0o755}});
   assert.deepEqual(await stage(first.revision, {a:"abc"}), {revision:first.revision, staged:{a:stamp("abc")}});
   await commit(first, 409);
   assert.deepEqual(await snapshot(), {});

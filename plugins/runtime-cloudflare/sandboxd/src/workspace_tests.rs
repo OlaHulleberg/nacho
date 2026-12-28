@@ -298,3 +298,57 @@ async fn existing_repo_imports_bundle_and_applies_patch_once()
     assert_eq!(std::fs::read_to_string(readme)?, "unrelated\n");
     Ok(())
 }
+
+#[tokio::test]
+async fn unborn_head_keeps_tags_and_bundle_bases_reachable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (dir, app) = new_test_app();
+    let bare = seed_remote(dir.path())?;
+    let root = dir.path().join("workspace");
+    post(
+        &app,
+        "hydrate-repo",
+        json!({"remote_url":bare,"branch":"main"}),
+    )
+    .await;
+    post(&app, "attach", json!({"epoch":2,"overlay":true})).await;
+    git(&root, &["tag", "-am", "local", "local-tag"])?;
+    git(&root, &["checkout", "--orphan", "empty"])?;
+    let state = post(&app, "fs/git_export", json!({"epoch":2})).await;
+    assert_eq!(state["head"], "");
+    assert!(state["bundle"]["size"].as_u64().is_some_and(|n| n > 0));
+    std::fs::remove_dir_all(root.join(".git"))?;
+    git(&root, &["init", "-b", "empty"])?;
+    post(
+        &app,
+        "hydrate-repo",
+        json!({"remote_url":bare,"prerequisites":state["prerequisites"]}),
+    )
+    .await;
+    git(
+        &root,
+        &[
+            "show-ref",
+            "--verify",
+            &format!(
+                "refs/nacho/handoff/{}",
+                state["refs"]["refs/heads/main"].as_str().ok_or("main")?
+            ),
+        ],
+    )?;
+    post(
+        &app,
+        "attach",
+        json!({"epoch":3,"overlay":true,"git":state}),
+    )
+    .await;
+    git(&root, &["cat-file", "-e", "local-tag^{tag}"])?;
+    assert!(!root.join(".git/refs/heads/empty").exists());
+    assert!(
+        !root.join(".git/refs/nacho/handoff").exists()
+            || std::fs::read_dir(root.join(".git/refs/nacho/handoff"))?
+                .next()
+                .is_none()
+    );
+    Ok(())
+}

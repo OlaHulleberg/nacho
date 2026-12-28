@@ -17,6 +17,8 @@ pub(crate) struct BoatSessionState {
     pub generation: u64,
     #[serde(default)]
     pub machine_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_resize: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hydrated: bool,
     #[serde(default)]

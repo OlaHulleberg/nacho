@@ -156,6 +156,12 @@ impl<D: Database> Broker<'_, D> {
         self.write_bytes(path, text.as_bytes(), None)
     }
     fn write_bytes(&self, path: &str, bytes: &[u8], base_mode: Option<u32>) -> Result<()> {
+        let mode = self
+            .lookup(path)?
+            .map_or(base_mode.unwrap_or(0o644), |e| e.mode);
+        self.write_mode(path, bytes, mode)
+    }
+    fn write_mode(&self, path: &str, bytes: &[u8], mode: u32) -> Result<()> {
         let key = hash(bytes);
         let mut chunks = Vec::new();
         if bytes.len() > 2 * 1024 * 1024 {
@@ -167,9 +173,6 @@ impl<D: Database> Broker<'_, D> {
         } else {
             self.put(&key, bytes)?;
         }
-        let mode = self
-            .lookup(path)?
-            .map_or(base_mode.unwrap_or(0o644), |e| e.mode);
         self.entry(
             path,
             &ManifestEntry {

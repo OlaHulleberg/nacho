@@ -300,6 +300,9 @@ async fn refresh_capability(
     check: &ScopeCheck<'_>,
 ) -> Result<CapabilityContext, GitError> {
     let (inv, binding) = server.db.verify_capability(check.capability, server.now)?;
+    if binding.is_none() {
+        return Err(GitError::denied("Unbound Cloud Git capability."));
+    }
     let (require_read, require_intent, allow_other_repo) = check.kind.flags();
     if (require_read && !inv.scope.read) || (require_intent && !inv.scope.intent) {
         return Err(GitError::denied(

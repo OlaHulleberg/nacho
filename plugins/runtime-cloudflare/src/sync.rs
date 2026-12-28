@@ -285,9 +285,10 @@ where
     let response: HttpResponse = call_json(host, services::HTTP, "request", &req).await?;
     crate::api::report_http_status(host, config, response.status).await;
     if !(200..300).contains(&response.status) {
-        return Err(HostError::new(
-            "cloudflare_http",
-            format!("GET {url} returned status {}", response.status),
+        return Err(crate::api::http_status_error(
+            url,
+            response.status,
+            &response.body,
         ));
     }
     serde_json::from_str(&response.body)

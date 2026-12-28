@@ -650,12 +650,7 @@ impl NachoSessionDo {
         let body: crate::workspace::Commit = read_json(req).await?;
         let repo_id = match bind_repo_id(&self.env, &body).await {
             Ok(id) => id,
-            Err(err) => {
-                return json_response(
-                    &json!({"code":"workspace_conflict","error": err.to_string()}),
-                    409,
-                );
-            }
+            Err(err) => return error_response(&err, None).map_err(worker_failure),
         };
         self.kernel().await?;
         let exec = self
@@ -678,10 +673,7 @@ impl NachoSessionDo {
         .await
         {
             Ok(ack) => json_response(&ack, 200),
-            Err(err) => json_response(
-                &json!({"code":"workspace_conflict","error": err.to_string()}),
-                409,
-            ),
+            Err(err) => error_response(&err, None).map_err(worker_failure),
         }
     }
 
@@ -797,13 +789,17 @@ impl NachoSessionDo {
             .gates()
             .idle(id)
             .ok_or_else(|| KernelError::plugin("workspace_busy", "Command still running"))?;
-        let _gate = exec.lock_session(id).await;
+        let _gate = exec
+            .gates()
+            .try_lock(id)
+            .ok_or_else(|| KernelError::plugin("workspace_busy", "Workspace in use"))?;
         let failure = |e| KernelError::plugin("workspace_owner", e);
         let state = crate::workspace_broker::status(&exec.broker, id).map_err(failure)?;
-        if state.owner_kind == "isolate" {
+        if state.owner_kind == "isolate" && expected.is_none() {
             return Ok(());
         }
-        if expected.is_some_and(|vm| Some(vm) != state.owner_instance_id.as_deref())
+        if expected.is_some() && (generation.is_none() || state.owner_kind != "container")
+            || expected.is_some_and(|vm| Some(vm) != state.owner_instance_id.as_deref())
             || generation.is_some_and(|epoch| epoch != state.epoch)
         {
             return Err(KernelError::plugin(
@@ -838,6 +834,10 @@ impl NachoSessionDo {
                     continue;
                 };
                 let _gate = self.session_gates.lock(&id).await;
+                let Some(_retirement) = self.alarms.reserve_retirement(&vm, generation).await?
+                else {
+                    continue;
+                };
                 if crate::workspace_broker::workspace_for_vm(&db, &vm)
                     .map_err(|e| KernelError::plugin("workspace_owner", e))?
                     .as_deref()

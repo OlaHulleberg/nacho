@@ -67,6 +67,7 @@ fn recent_grant(
     let target = tier_to_machine(req.compute_tier, &cfg.machine_type);
     if session.generation != cfg.generation
         || session.sandbox_id.is_empty()
+        || session.planned_resize.is_some()
         || now.saturating_sub(session.verified_at_ms) >= 25_000.min(req.policy.renew_interval_ms)
         || remaining
             < req
@@ -195,7 +196,11 @@ async fn reuse_or_resize_session<H: Host>(
     let (initial_record, intent) = ctx;
     let settled;
     let record = if lease::is_stopping_state(&initial_record.state) {
-        settled = lease::wait_for_vm_stopped(host, cfg, initial_record, req.policy).await?;
+        settled = if existing.planned_resize.is_some() {
+            lease::wait_for_planned_stop(host, cfg, initial_record, req.policy).await?
+        } else {
+            lease::wait_for_vm_stopped(host, cfg, initial_record, req.policy).await?
+        };
         &settled
     } else {
         initial_record
@@ -248,8 +253,9 @@ async fn reuse_active_session<H: Host>(
         record.clone()
     };
     let current = effective_session_machine(&existing, &ready, cfg).to_owned();
-    if existing.machine_type != current {
+    if existing.machine_type != current || existing.planned_resize.is_some() {
         existing = session::update(host, req.session_id, &existing, |state| {
+            state.planned_resize = None;
             state.machine_type.clone_from(&current);
             Ok(())
         })
@@ -268,10 +274,18 @@ async fn stop_before_resize<H: Host>(
     existing: &BoatSessionState,
     record: &BoatSandboxRecord,
 ) -> Result<bool, HostError> {
-    let current = session::load(host, req.session_id, existing).await?.1;
-    if current.workspace_v2_ready || current.owner_epoch != existing.owner_epoch {
-        return Ok(false);
-    }
+    session::update(host, req.session_id, existing, |state| {
+        if state.workspace_v2_ready || state.owner_epoch != existing.owner_epoch {
+            return Err(HostError::new(
+                "boat_ownership",
+                "Workspace changed during resize",
+            ));
+        }
+        state.planned_resize = Some(tier_to_machine(req.compute_tier, &cfg.machine_type).into());
+        state.verified_at_ms = 0;
+        Ok(())
+    })
+    .await?;
     let stopped = match client::stop_sandbox(host, cfg, &record.id).await {
         Err(error) if nacho_boat_client::http::is_vm_in_use_error(&error) => return Ok(false),
         other => other?,
@@ -302,6 +316,7 @@ async fn resume_and_save_session<H: Host>(
     };
     record_fallback_cap(host, cfg, target, &resolved).await;
     let existing = session::update(host, req.session_id, &existing, |state| {
+        state.planned_resize = None;
         state.machine_type.clone_from(&resolved);
         state.helper_signature.clear();
         state.gh_bridge_revision.clear();

@@ -229,6 +229,28 @@ async fn retire(host: &impl Host, input: Value) -> Result<Value, HostError> {
     Ok(Value::Null)
 }
 
+async fn workspace_binding(host: &impl Host, input: &Value) -> Result<Value, HostError> {
+    let tier = input
+        .get("compute_tier")
+        .cloned()
+        .filter(|v| !v.is_null())
+        .map(decode)
+        .transpose()?;
+    let id = input["session_id"].as_str().unwrap_or_default();
+    let state = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, id).await?;
+    Ok(state
+        .filter(|s| s.workspace_v2_ready)
+        .map_or(Value::Null, |s| {
+            json!({
+                "resize":tier.is_some_and(|t|sizing::needs_resize(&s,t)),
+                "instance_id": s.sandbox_id,
+                "epoch": s.owner_epoch,
+                "boot_id": s.owner_boot,
+                "head_seq": s.owner_seq,
+                "dirty_count": 0
+            })
+        }))
+}
 pub(super) async fn dispatch(
     host: &impl Host,
     method: &str,
@@ -244,26 +266,7 @@ pub(super) async fn dispatch(
         return retire(host, input).await;
     }
     if method == "workspace_binding" {
-        let tier = input
-            .get("compute_tier")
-            .cloned()
-            .filter(|v| !v.is_null())
-            .map(decode)
-            .transpose()?;
-        let id = input["session_id"].as_str().unwrap_or_default();
-        let state = store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, id).await?;
-        return Ok(state
-            .filter(|s| s.workspace_v2_ready)
-            .map_or(Value::Null, |s| {
-                json!({
-                    "resize":tier.is_some_and(|t|sizing::needs_resize(&s,t)),
-                    "instance_id": s.sandbox_id,
-                    "epoch": s.owner_epoch,
-                    "boot_id": s.owner_boot,
-                    "head_seq": s.owner_seq,
-                    "dirty_count": 0
-                })
-            }));
+        return workspace_binding(host, &input).await;
     }
     if method == "workspace_ensure" {
         return ensure_owner(host, input).await;
@@ -271,7 +274,41 @@ pub(super) async fn dispatch(
     if method == "workspace_hydrate_repo" {
         return hydrate_repo(host, input).await;
     }
+    let mut input = input;
+    let internal = input
+        .as_object_mut()
+        .and_then(|o| o.remove("_idle_handoff"))
+        == Some(Value::Bool(true));
     let rpc = rpc_method(method)?;
+    if internal && matches!(rpc, "commit" | "changes" | "blob/get" | "fs/git_export") {
+        return dispatch_rpc(&HandoffHost(host), rpc, input).await;
+    }
+    dispatch_rpc(host, rpc, input).await
+}
+
+struct HandoffHost<'a, H>(&'a H);
+impl<H: Host> Host for HandoffHost<'_, H> {
+    fn call<'a>(
+        &'a self,
+        service: &'a str,
+        method: &'a str,
+        mut input: Value,
+    ) -> crate::host::HostFuture<'a, Result<Value, HostError>> {
+        if service == services::HTTP && method == "request" {
+            input["headers"]["x-nacho-idle-handoff"] = json!("1");
+        }
+        self.0.call(service, method, input)
+    }
+    fn emit<'a>(
+        &'a self,
+        topic: &'a str,
+        data: Value,
+    ) -> crate::host::HostFuture<'a, Result<(), HostError>> {
+        self.0.emit(topic, data)
+    }
+}
+
+async fn dispatch_rpc(host: &impl Host, rpc: &str, input: Value) -> Result<Value, HostError> {
     let id = input["session_id"].as_str().unwrap_or_default().to_owned();
     let mut cfg = require_config(host).await?;
     store::get::<BoatSessionState, _>(host, SESSIONS_NAMESPACE, &id)

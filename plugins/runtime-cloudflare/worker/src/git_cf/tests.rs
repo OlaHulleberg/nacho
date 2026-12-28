@@ -37,28 +37,27 @@ fn mint(
     deadline: Option<u64>,
     now: i64,
 ) -> (String, String, String) {
-    let binding = db.load_binding(session).unwrap().unwrap();
-    let (handle, _invocation) = db
-        .create_pending_invocation(
-            PendingInvocation {
-                session_id: session,
-                logical_session_id: session,
-                root_session_id: root,
-                workspace_session_id: session,
-                kind,
-                turn_id: Some("turn-1"),
-                call_id: Some("call-1"),
-                external: false,
-                scope: GitScopes {
-                    read: true,
-                    intent: true,
-                },
-                deadline_ms: deadline,
-                now,
-            },
-            &binding,
-        )
-        .unwrap();
+    let pending = PendingInvocation {
+        session_id: session,
+        logical_session_id: session,
+        root_session_id: root,
+        workspace_session_id: session,
+        kind,
+        turn_id: Some("turn-1"),
+        call_id: Some("call-1"),
+        external: false,
+        scope: GitScopes {
+            read: true,
+            intent: true,
+        },
+        deadline_ms: deadline,
+        now,
+    };
+    let (handle, _) = match db.load_binding(session).unwrap() {
+        Some(binding) => db.create_pending_invocation(pending, &binding),
+        None => db.create_unbound_invocation(pending),
+    }
+    .unwrap();
     let (row, capability) = db
         .redeem_handle(
             &handle,
@@ -250,4 +249,16 @@ fn github_cli_repo_policy_paths_decode_and_reject_encoded_traversal() {
     assert!(gh_graphql_is_mutation(None));
     assert!(gh_path_valid("/repos/octocat/demo"));
     assert!(!gh_path_valid("//evil/repos"));
+}
+
+#[test]
+fn unbound_grants_cannot_renew_after_credentials_change() {
+    let db = memory();
+    let (_, capability, _) = mint(&db, ("session", "session"), "user", None, 1);
+    assert_eq!(
+        db.verify_or_renew_capability(&capability, 2)
+            .unwrap_err()
+            .status,
+        403
+    );
 }

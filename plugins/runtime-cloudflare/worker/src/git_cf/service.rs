@@ -552,7 +552,7 @@ impl WorkspaceGitPlugin {
         };
         if let Some((state, dirty)) = snapshot {
             if let Some(head) = state["head"].as_str() {
-                info.head_sha = Some(head.to_owned());
+                info.head_sha = (!head.is_empty()).then(|| head.to_owned());
                 info.branch = None;
                 info.ref_name = None;
             }

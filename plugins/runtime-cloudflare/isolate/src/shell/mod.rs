@@ -191,7 +191,7 @@ pub fn command_needs_container(script: &str) -> Option<String> {
             if !is_builtin(cmd) {
                 return Some(cmd.clone());
             }
-            if parsed.argv[1..].iter().any(|arg| is_host_abs_path(arg)) {
+            if host_operands(cmd, &parsed.argv[1..]) {
                 return Some("host-fs".to_owned());
             }
         }
@@ -226,15 +226,73 @@ fn is_host_abs_path(arg: &str) -> bool {
     if !arg.starts_with('/') {
         return false;
     }
-    if arg == "/home/user/workspace"
-        || arg.starts_with("/home/user/workspace/")
-        || arg == "/workspace"
-        || arg.starts_with("/workspace/")
-        || arg == "/dev/null"
-    {
-        return false;
+    let mut parts = Vec::new();
+    for part in arg.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
     }
-    true
+    !matches!(
+        parts.as_slice(),
+        ["home", "user", "workspace", ..] | ["workspace", ..] | ["dev", "null"]
+    )
+}
+
+fn host_operands(cmd: &str, args: &[String]) -> bool {
+    match cmd {
+        "grep" | "rg" | "egrep" | "fgrep" | "sed" | "awk" | "jq" => pattern_paths(args),
+        "cd" | "ls" | "cat" | "head" | "tail" | "wc" | "sort" | "uniq" | "nl" | "tac" | "rev"
+        | "diff" | "tee" | "realpath" | "readlink" | "stat" | "du" | "touch" | "rm" | "rmdir"
+        | "cp" | "mv" | "mkdir" | "cut" => args.iter().any(|a| is_host_abs_path(a)),
+        "test" | "[" => args.windows(2).any(|a| {
+            matches!(
+                a[0].as_str(),
+                "-f" | "-d" | "-e" | "-r" | "-w" | "-x" | "-s" | "-L"
+            ) && is_host_abs_path(&a[1])
+        }),
+        "find" => args
+            .iter()
+            .take_while(|a| !a.starts_with('-'))
+            .any(|a| is_host_abs_path(a)),
+        _ => false,
+    }
+}
+
+fn pattern_paths(args: &[String]) -> bool {
+    let mut pattern = true;
+    let mut options = true;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if options && arg.starts_with('-') {
+            match arg.as_str() {
+                "--" => options = false,
+                "-e" | "--regexp" | "--expression" => {
+                    pattern = false;
+                    it.next();
+                }
+                "-f" | "--file" => {
+                    pattern = false;
+                    if it.next().is_some_and(|a| is_host_abs_path(a)) {
+                        return true;
+                    }
+                }
+                "-A" | "-B" | "-C" | "-m" | "-g" | "--glob" | "--include" | "--exclude" => {
+                    it.next();
+                }
+                _ if arg.starts_with("-e") || arg.starts_with("--regexp=") => pattern = false,
+                _ => {}
+            }
+        } else if pattern {
+            pattern = false;
+        } else if is_host_abs_path(arg) {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn is_builtin(cmd: &str) -> bool {
@@ -349,6 +407,16 @@ fn run_pipeline(state: &mut ShellState, pipeline: &str, abort_on_missing: bool) 
             return;
         }
         let parsed = parse_stage(stage, &state.env, state.exit_code, &state.cwd, &state.known);
+        if abort_on_missing
+            && (redirects_host_abs(&parsed.redirects)
+                || parsed
+                    .argv
+                    .split_first()
+                    .is_some_and(|(cmd, args)| host_operands(cmd, args)))
+        {
+            state.missing_command = Some("host-fs".into());
+            return;
+        }
         if parsed.argv.is_empty() {
             for (k, v) in parsed.assignments {
                 state.env.insert(k, v);

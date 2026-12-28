@@ -5,7 +5,6 @@ use crate::workspace::{Ack, Batch, Commit, Files, Receipt, Stamp, valid_path};
 use crate::workspace_cache_cf::write_batch;
 use nacho_kernel::KernelError;
 use serde_json::{Value, json};
-use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use worker::{SqlStorage, State};
 
 const PENDING: &str = "workspace_pending";
@@ -115,12 +114,14 @@ fn verify(
             continue;
         }
         if let Some(expected) = after {
-            if pending.as_ref().and_then(|ack| ack.staged.get(path)) != Some(expected) {
+            let mut expected = expected.clone();
+            expected.mode = None;
+            if pending.as_ref().and_then(|ack| ack.staged.get(path)) != Some(&expected) {
                 return Err(conflict(format!("Unacknowledged upload: {path}")));
             }
             let text: String = read_kv(sql, &staged, path)?
                 .ok_or_else(|| conflict(format!("Missing upload: {path}")))?;
-            if Stamp::new(&text) != *expected {
+            if Stamp::new(&text) != expected {
                 return Err(conflict(format!("Invalid upload: {path}")));
             }
             writes.insert(path.clone(), text);
@@ -168,12 +169,24 @@ fn validate_binding(
     Ok((canonical_origin, db))
 }
 
+type UploadOwner<'a> = (
+    &'a crate::workspace_broker::Store,
+    std::collections::BTreeMap<String, u32>,
+);
+
+fn content_stamp(stamp: Option<&Stamp>) -> Option<Stamp> {
+    stamp.cloned().map(|mut s| {
+        s.mode = None;
+        s
+    })
+}
+
 fn publish(
     sql: &SqlStorage,
     session: &str,
     commit: Commit,
     repo_id: Option<u64>,
-    owner: Option<&crate::workspace_broker::Store>,
+    owner: Option<UploadOwner<'_>>,
 ) -> Result<(), KernelError> {
     let next = &commit.manifest;
     let old = receipt(sql, session)?.unwrap_or_default();
@@ -188,7 +201,7 @@ fn publish(
     if old == *next {
         return Ok(());
     }
-    if let Some(db) = owner {
+    if let Some((db, modes)) = owner {
         if commit.upload_paths.is_some() {
             return Err(conflict("Workspace owner changed"));
         }
@@ -202,7 +215,7 @@ fn publish(
         {
             if let Some(text) =
                 crate::workspace_broker::overlay_text(db, session, &path).map_err(conflict)?
-                && old.files.get(&path) != Some(&Stamp::new(&text))
+                && content_stamp(old.files.get(&path)) != Some(Stamp::new(&text))
                 && files.get(&path) != Some(&text)
             {
                 files.insert(
@@ -211,8 +224,7 @@ fn publish(
                 );
             }
         }
-        crate::workspace_broker::upload(db, session, &files, &next.deleted_files)
-            .map_err(conflict)?;
+        crate::workspace_broker::upload(db, session, &files, next, &modes).map_err(conflict)?;
     }
     write_rows(
         sql,
@@ -302,19 +314,27 @@ pub async fn commit(
         .initialize()
         .map_err(|error| conflict(error.message))?;
     let remote = apply_upload(&sql, session, &body, target).await?;
-    let id = session.to_owned();
-    let owner = (!remote).then(|| crate::workspace_broker::Store::new(state.storage()));
-    let transaction = Closure::once(move || -> Result<(), JsValue> {
-        publish(&sql, &id, body, repo_id, owner.as_ref())
-            .map_err(|err| JsValue::from_str(&err.to_string()))
-    });
-    let failure = |err: JsValue| conflict(err.as_string().unwrap_or_else(|| format!("{err:?}")));
-    let storage = state.as_raw().storage().map_err(failure)?;
-    let method = js_sys::Reflect::get(&storage, &"transactionSync".into()).map_err(failure)?;
-    let function = method.dyn_into::<js_sys::Function>().map_err(failure)?;
-    function
-        .call1(&storage, transaction.as_ref())
-        .map_err(failure)?;
+    let owner = if remote {
+        None
+    } else {
+        let modes =
+            crate::workspace_broker::upload_modes(&target.0.broker, target.1, session, &body)
+                .await?;
+        Some((&target.0.broker, modes))
+    };
+    let mut failure = None;
+    state
+        .storage()
+        .transaction_sync(|| {
+            publish(&sql, session, body, repo_id, owner).map_err(|error| {
+                let message = error.to_string();
+                failure = Some(error);
+                worker::Error::RustError(message)
+            })
+        })
+        .map_err(|err| {
+            failure.unwrap_or_else(|| KernelError::plugin("storage", err.to_string()))
+        })?;
     Ok(json!({"committed": receipt(&state.storage().sql(), session)?}))
 }
 
@@ -356,7 +376,7 @@ pub fn changes(
     for path in edits.keys().chain(&removed) {
         let live = edits.get(path);
         let previous = baseline.files.get(path);
-        if live.map(|s| Stamp::new(s)).as_ref() == previous {
+        if live.map(|s| Stamp::new(s)) == content_stamp(previous) {
             continue;
         }
         if files.contains_key(path) || deleted.contains(path) {

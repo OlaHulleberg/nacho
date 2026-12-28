@@ -226,10 +226,10 @@ async fn configure_repo(
 ) -> Result<(), String> {
     let origin = non_empty(req.env.get("NACHO_GIT_CANONICAL_URL").map(String::as_str)).or(remote);
     configure_origin(work, origin, from_bundle, req).await?;
+    fetch_prerequisites(work, req).await?;
     if existing && from_bundle {
         import_bundle(work, req).await?;
     }
-    fetch_prerequisites(work, req).await?;
     if existing
         && !from_bundle
         && origin.is_some()
@@ -266,7 +266,8 @@ async fn fetch_prerequisites(work: &Path, req: &HydrateRepoReq) -> Result<(), St
             .await
             .is_err()
         {
-            run_git(work, &["fetch", "--no-tags", "origin", oid], &req.env).await?;
+            let spec = format!("{oid}:refs/nacho/handoff/{oid}");
+            run_git(work, &["fetch", "--no-tags", "origin", &spec], &req.env).await?;
         }
     }
     Ok(())

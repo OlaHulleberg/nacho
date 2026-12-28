@@ -86,3 +86,23 @@ fn host_redirect_requires_real_filesystem() {
     assert!(super::command_needs_container("cat /custom/mount/file").is_some());
     assert!(super::command_needs_container("echo saved > /workspace/result").is_none());
 }
+
+#[test]
+fn expanded_host_operands_are_not_pattern_text() {
+    let runner = LazyRunner::new(BTreeMap::new());
+    for cmd in [
+        "sed -n '/start/,/end/p' f",
+        "grep -rn '/api/v1' src",
+        "echo /api",
+        "awk '/foo/' f",
+    ] {
+        assert_eq!(super::command_needs_container(cmd), None);
+    }
+    for cmd in [
+        "OUT=/persist/result; echo saved > $OUT",
+        "F=/etc/hosts; cat $F",
+        "echo x > /workspace/../persist/result",
+    ] {
+        assert_eq!(runner.run(cmd).missing_command.as_deref(), Some("host-fs"));
+    }
+}

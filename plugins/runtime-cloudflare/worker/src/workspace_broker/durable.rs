@@ -81,7 +81,7 @@ pub(crate) fn status(db: &Store, id: &str) -> Result<Status> {
 
 enum SandboxOwner<'a> {
     Container(&'a Env),
-    Boat(&'a Context),
+    Boat(&'a Context, bool),
 }
 impl SandboxOwner<'_> {
     async fn call<T: DeserializeOwned>(
@@ -92,7 +92,10 @@ impl SandboxOwner<'_> {
     ) -> Result<T> {
         match self {
             Self::Container(env) => workspace_call(env, id, method, body).await,
-            Self::Boat(ctx) => {
+            Self::Boat(ctx, handoff) => {
+                if *handoff {
+                    body["_idle_handoff"] = json!(true);
+                }
                 body["session_id"] = json!(id);
                 let op = format!("workspace_{}", method.replace('/', "_"));
                 ctx.call_service(
@@ -110,7 +113,7 @@ impl SandboxOwner<'_> {
     async fn get(&self, id: &str, key: &str) -> Result<Vec<u8>> {
         match self {
             Self::Container(env) => workspace_blob(env, id, key, None).await,
-            Self::Boat(_) => {
+            Self::Boat(..) => {
                 let v: Value = self.call(id, "blob/get", json!({"hash":key})).await?;
                 serde_json::from_value(v["bytes"].clone()).map_err(err)
             }
@@ -177,6 +180,9 @@ impl Broker<'_, Store> {
                 }
             }
             self.apply_commit(&c, &blobs)?;
+        }
+        if self.status()?.mirror_seq < res.head_seq {
+            return Err("incomplete workspace replay".into());
         }
         Ok(())
     }
@@ -371,7 +377,7 @@ impl SandboxOwner<'_> {
             Self::Container(env) => {
                 workspace_blob(env, id, key, Some(bytes)).await?;
             }
-            Self::Boat(_) => {
+            Self::Boat(..) => {
                 let _: Value = self
                     .call(id, "blob/put", json!({"hash":key,"bytes":bytes}))
                     .await?;
@@ -398,6 +404,15 @@ async fn promote(
         info,
     } = owner;
     let Some(seed) = b.reserve(owner)? else {
+        if let SandboxOwner::Container(env) = remote {
+            let _: WorkspaceInfo = workspace_call(
+                env,
+                b.id,
+                "info",
+                json!({"owner_do":b.db.owner_do,"epoch":info.epoch}),
+            )
+            .await?;
+        }
         return Ok(info.epoch);
     };
     let epoch = seed.epoch;
@@ -419,7 +434,7 @@ async fn promote(
     };
     let overlay = match remote {
         SandboxOwner::Container(env) => hydrate_container_repo(b.db, env, b.id, &target).await?,
-        SandboxOwner::Boat(ctx) => {
+        SandboxOwner::Boat(ctx, _) => {
             hydrate_boat_repo(b.db, ctx, b.id, target.hydration, target.logical_id)
                 .await
                 .map_err(err)?
@@ -481,7 +496,7 @@ pub(crate) async fn demote(db: &Store, env: &Env, ctx: &Context, id: &str) -> Re
     let state = b.ensure_state()?;
     let remote = match state.owner_kind.as_str() {
         "container" => SandboxOwner::Container(env),
-        "boat" => SandboxOwner::Boat(ctx),
+        "boat" => SandboxOwner::Boat(ctx, true),
         "isolate" => return Ok(()),
         _ => return Err("owner fenced".into()),
     };
@@ -549,9 +564,6 @@ pub(crate) async fn commit_container(
     db.query("UPDATE workspace_state SET head_seq=max(head_seq,CAST(? AS INTEGER)) WHERE session_id=? AND epoch=?",&[&res.head_seq.to_string(),id,&epoch.to_string()])?;
     b.replay(&SandboxOwner::Container(env), epoch, &res, Some(out))
         .await?;
-    if b.status()?.mirror_seq < res.head_seq {
-        return Err("incomplete workspace replay".into());
-    }
     out.workspace_committed = true;
     Ok(())
 }
@@ -583,7 +595,7 @@ async fn hydrate_boat_repo(
         "git_handle": handle,
         "logical_session_id": logical_id,
     });
-    let res: std::result::Result<Value, nacho_kernel::KernelError> = SandboxOwner::Boat(ctx)
+    let res: std::result::Result<Value, nacho_kernel::KernelError> = SandboxOwner::Boat(ctx, false)
         .call(id, "hydrate_repo", body)
         .await
         .map_err(broker_err);
@@ -603,7 +615,7 @@ pub(crate) async fn prepare_boat(
     let id = &req.session_id;
     let b = Broker { db, id };
     let state = b.ensure_state().map_err(broker_err)?;
-    let remote = SandboxOwner::Boat(ctx);
+    let remote = SandboxOwner::Boat(ctx, false);
     if state.owner_kind == "boat" && req.compute_tier.is_some() {
         let binding: Value = remote
             .call(id, "binding", json!({"compute_tier":req.compute_tier}))
@@ -654,7 +666,7 @@ pub(crate) async fn record_boat(
 ) -> Result<()> {
     let b = Broker { db, id };
     out.workspace_committed = false;
-    let remote = SandboxOwner::Boat(ctx);
+    let remote = SandboxOwner::Boat(ctx, false);
     let v: Value = remote.call(id, "binding", json!({})).await?;
     let instance = v["instance_id"].as_str().ok_or("missing instance")?;
     let info: WorkspaceInfo = serde_json::from_value(v.clone()).map_err(err)?;
@@ -695,7 +707,7 @@ pub(crate) async fn owner_file(
     let b = Broker { db, id };
     let s = b.status().map_err(broker_err)?;
     let remote = match s.owner_kind.as_str() {
-        "boat" => SandboxOwner::Boat(target.1),
+        "boat" => SandboxOwner::Boat(target.1, false),
         "container" => SandboxOwner::Container(target.0),
         _ => return Err(broker_err("owner fenced")),
     };
@@ -747,7 +759,7 @@ pub(crate) async fn owner_bytes(
     s: Status,
 ) -> std::result::Result<Payload, nacho_kernel::KernelError> {
     let remote = match s.owner_kind.as_str() {
-        "boat" => SandboxOwner::Boat(ctx),
+        "boat" => SandboxOwner::Boat(ctx, false),
         "container" => SandboxOwner::Container(env),
         _ => return Err(broker_err("owner fenced")),
     };

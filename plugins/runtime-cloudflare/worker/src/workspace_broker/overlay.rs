@@ -335,17 +335,51 @@ pub(crate) fn import_bytes(db: &Store, id: &str, path: &str, bytes: &[u8]) -> Re
     db.atomic(|| broker.write_bytes(path, bytes, None))
 }
 
+pub(crate) async fn upload_modes(
+    db: &Store,
+    env: &Env,
+    id: &str,
+    body: &crate::workspace::Commit,
+) -> Reply<BTreeMap<String, u32>> {
+    if body.manifest.files.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let fallback = body
+        .hydration
+        .is_none()
+        .then(|| load_repo_hydration(db, id))
+        .flatten();
+    let empty = Default::default();
+    let hydration = body
+        .hydration
+        .as_ref()
+        .or(fallback.as_ref())
+        .unwrap_or(&empty);
+    let base = Base::for_source(db, env, id, hydration, body.origin.as_deref())
+        .await
+        .map_err(failure)?;
+    match base {
+        Some(base) => base.modes(&body.manifest.files).await.map_err(failure),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
 pub(crate) fn upload(
     db: &Store,
     id: &str,
     files: &BTreeMap<String, String>,
-    deleted: &std::collections::BTreeSet<String>,
+    next: &crate::workspace::Receipt,
+    modes: &BTreeMap<String, u32>,
 ) -> Result<()> {
     let b = Broker { db, id };
     for (path, text) in files {
-        b.write(path, text)?;
+        if let Some(mode) = next.files.get(path).and_then(|stamp| stamp.mode) {
+            b.write_mode(path, text.as_bytes(), mode & 0o777)?;
+        } else {
+            b.write_bytes(path, text.as_bytes(), modes.get(path).copied())?;
+        }
     }
-    for path in deleted {
+    for path in &next.deleted_files {
         b.delete(path)?;
     }
     Ok(())

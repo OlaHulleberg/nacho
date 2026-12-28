@@ -62,7 +62,9 @@ pub(super) struct TicketGuard<F: FnOnce(Ticket)> {
 
 impl<F: FnOnce(Ticket)> TicketGuard<F> {
     pub fn new(ticket: Ticket, release: F) -> Self {
-        Self { cleanup: Some((ticket, release)) }
+        Self {
+            cleanup: Some((ticket, release)),
+        }
     }
 
     pub fn disarm(mut self) {
@@ -79,6 +81,23 @@ impl<F: FnOnce(Ticket)> Drop for TicketGuard<F> {
 }
 
 impl Schedule {
+    pub fn reserve_retirement(
+        &self,
+        gates: &crate::workspace_broker::SessionGates,
+        vm: &str,
+        epoch: u64,
+        at: u64,
+    ) -> Option<futures_util::lock::OwnedMutexGuard<()>> {
+        let lease = self.leases.get(vm)?;
+        if lease.owner_epoch != epoch
+            || !lease.holders.is_empty()
+            || lease.idle_at.is_none_or(|idle| idle > at)
+        {
+            return None;
+        }
+        gates.try_lock(vm)
+    }
+
     pub fn blocks_stop(&mut self, vm: &str, scope: &str, now: u64) -> bool {
         self.leases.get_mut(vm).is_some_and(|lease| {
             lease.expire(now);
@@ -179,7 +198,11 @@ impl Schedule {
 
 impl Lease {
     pub fn busy(&self, now: u64) -> bool {
-        crate::busy::lease_busy(self.last_seen, self.holders.values().map(|h| h.deadline), now)
+        crate::busy::lease_busy(
+            self.last_seen,
+            self.holders.values().map(|h| h.deadline),
+            now,
+        )
     }
 
     pub fn next_alarm(&self) -> u64 {
@@ -242,6 +265,26 @@ mod tests {
         };
         let ticket = schedule.acquire_at(("vm-1".into(), "scope".into()), 61_000, grant, 1_000);
         (schedule, ticket)
+    }
+
+    #[test]
+    fn idle_handoff_preserves_generation_and_excludes_activity() {
+        let (mut s, t) = sample_schedule();
+        let gates = crate::workspace_broker::SessionGates::default();
+        assert!(s.finish(&t, None, None, 2000));
+        let epoch = s.leases["vm-1"].owner_epoch;
+        let guard = s.reserve_retirement(&gates, "vm-1", epoch, 70000);
+        assert!(guard.is_some());
+        assert!(gates.try_lock("vm-1").is_none());
+        assert_eq!(s.leases["vm-1"].owner_epoch, epoch);
+        drop(guard);
+        s.acquire_at(
+            ("vm-1".into(), "scope".into()),
+            100000,
+            s.leases["vm-1"].grant.clone(),
+            71000,
+        );
+        assert!(s.reserve_retirement(&gates, "vm-1", epoch, 72000).is_none());
     }
 
     #[test]

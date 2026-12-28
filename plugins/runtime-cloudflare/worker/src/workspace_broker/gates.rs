@@ -24,6 +24,10 @@ impl SessionGates {
             created
         }
     }
+    pub(crate) fn try_lock(&self, id: &str) -> Option<futures_util::lock::OwnedMutexGuard<()>> {
+        self.mutex(id).try_lock_owned()
+    }
+
     pub(crate) async fn execution(&self, id: &str) -> futures_util::lock::OwnedMutexGuard<()> {
         self.lock(&format!("\0exec:{id}")).await
     }

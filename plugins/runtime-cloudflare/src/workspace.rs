@@ -10,6 +10,8 @@ pub type Files = BTreeMap<String, String>;
 pub struct Stamp {
     pub(crate) sha256: String,
     size: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mode: Option<u32>,
 }
 
 impl Stamp {
@@ -17,6 +19,7 @@ impl Stamp {
         Self {
             sha256: hex_lower(Sha256::digest(content.as_bytes())),
             size: content.len(),
+            mode: None,
         }
     }
 }

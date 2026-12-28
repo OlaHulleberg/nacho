@@ -418,6 +418,11 @@ impl Db {
         now: i64,
     ) -> Result<(InvocationRow, Option<BindingRow>)> {
         let (mut row, binding) = self.verify_capability(capability, now)?;
+        if binding.is_none() {
+            return Err(GitError::denied(
+                "Cannot renew an unbound Cloud Git capability.",
+            ));
+        }
         let deadline = now
             .saturating_add(300_000)
             .min(row.created_at_ms.saturating_add(MAX_DEADLINE_MS) as i64);
