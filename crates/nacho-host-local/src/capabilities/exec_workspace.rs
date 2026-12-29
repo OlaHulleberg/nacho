@@ -33,12 +33,78 @@ async fn read(ctx: &Context, ns: &str, key: &str) -> Result<Option<String>, Kern
     Ok(result.value.and_then(|v| v.as_str().map(str::to_owned)))
 }
 
+async fn list_sizes(
+    ctx: &Context,
+    ns: &str,
+    prefix: &str,
+    out: &mut ExecWorkspaceRes,
+) -> Result<(), KernelError> {
+    let mut after = None::<String>;
+    loop {
+        let page: KvListSizesRes = ctx
+            .call_service(
+                services::STORAGE,
+                "kv_list_sizes",
+                Payload::json(&json!({"namespace":ns,"prefix":prefix,"after":after,"limit":512}))?,
+            )
+            .await?
+            .parse_json()?;
+        for entry in page.entries {
+            out.file_sizes.insert(entry.key, entry.size_bytes);
+        }
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn list_hashes(
+    ctx: &Context,
+    ns: &str,
+    prefix: &str,
+    out: &mut ExecWorkspaceRes,
+) -> Result<(), KernelError> {
+    let mut after = None::<String>;
+    loop {
+        let page: KvListHashesRes = ctx
+            .call_service(
+                services::STORAGE,
+                "kv_list_hashes",
+                Payload::json(&json!({"namespace":ns,"prefix":prefix,"after":after,"limit":256}))?,
+            )
+            .await?
+            .parse_json()?;
+        for entry in page.entries {
+            out.fingerprints.insert(
+                entry.key,
+                FileFingerprint {
+                    sha256: entry.sha256,
+                    size: entry.size_bytes,
+                },
+            );
+        }
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
 async fn inventory(
     ctx: &Context,
     ns: &str,
     q: &ExecWorkspaceReq,
     out: &mut ExecWorkspaceRes,
 ) -> Result<(), KernelError> {
+    if matches!(q.op.as_str(), "file_sizes" | "file_sizes_uncached") {
+        return list_sizes(ctx, ns, &q.prefix, out).await;
+    }
+    if q.op == "fingerprints" {
+        return list_hashes(ctx, ns, &q.prefix, out).await;
+    }
     let mut after = None::<String>;
     let mut bytes = 0;
     loop {
@@ -60,30 +126,14 @@ async fn inventory(
             let Some(value) = read(ctx, ns, &key).await? else {
                 continue;
             };
-            match q.op.as_str() {
-                "snapshot" => {
-                    bytes += key.len() + value.len();
-                    if bytes > 2 * 1024 * 1024 {
-                        return Err(KernelError::plugin(
-                            "workspace_limit",
-                            "Snapshot exceeds 2 MiB",
-                        ));
-                    }
-                    out.files.insert(key, value);
-                }
-                "fingerprints" => {
-                    out.fingerprints.insert(
-                        key,
-                        FileFingerprint {
-                            sha256: hash(&value),
-                            size: value.len(),
-                        },
-                    );
-                }
-                _ => {
-                    out.file_sizes.insert(key, value.len());
-                }
+            bytes += key.len() + value.len();
+            if bytes > 2 * 1024 * 1024 {
+                return Err(KernelError::plugin(
+                    "workspace_limit",
+                    "Snapshot exceeds 2 MiB",
+                ));
             }
+            out.files.insert(key, value);
         }
         after = page.next;
         if after.is_none() {

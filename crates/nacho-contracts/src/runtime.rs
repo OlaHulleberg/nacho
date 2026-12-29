@@ -224,8 +224,6 @@ pub struct ComputeStatus {
     pub detail: Option<String>,
     #[serde(default)]
     pub can_sleep: bool,
-    #[serde(default)]
-    pub can_pull_changes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -238,14 +236,4 @@ pub struct RemoteGitDiffReq {
     pub session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct PullChangesRes {
-    #[serde(default)]
-    pub applied_files: Vec<String>,
-    #[serde(default)]
-    pub deleted_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
 }

@@ -100,3 +100,52 @@ fn direct_rpc_recovers_stale_socket_and_non_utf8_files() -> std::io::Result<()> 
     assert!(!meta.join("owner.sock").exists());
     Ok(())
 }
+
+#[test]
+fn blob_batch_round_trip_and_byte_budget() -> std::io::Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let d = tempfile::tempdir()?;
+    let root = d.path().join("ws");
+    let meta = d.path().join("meta");
+    let call = |method: &str, q: Value| -> std::io::Result<Value> {
+        let mut p = Command::new(BIN)
+            .arg("--workspace")
+            .arg(&root)
+            .arg("--meta")
+            .arg(&meta)
+            .args(["rpc", method])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        if let Some(mut input) = p.stdin.take() {
+            input.write_all(q.to_string().as_bytes())?;
+        }
+        let o = p.wait_with_output()?;
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        Ok(serde_json::from_slice(&o.stdout)?)
+    };
+    let one = vec![b'a'; 50_000];
+    let two = vec![b'b'; 50_000];
+    let h1 = nacho_workspace::cas::hash(&one);
+    let h2 = nacho_workspace::cas::hash(&two);
+    call(
+        "blob/put_batch",
+        json!({"blobs": {h1.clone(): STANDARD.encode(&one), h2.clone(): STANDARD.encode(&two)}}),
+    )?;
+    let full = call("blob/get_batch", json!({"hashes": [h1.clone(), h2.clone()]}))?;
+    assert_eq!(
+        STANDARD.decode(full["blobs"][&h1].as_str().unwrap()).unwrap(),
+        one
+    );
+    assert_eq!(
+        STANDARD.decode(full["blobs"][&h2].as_str().unwrap()).unwrap(),
+        two
+    );
+    let capped = call(
+        "blob/get_batch",
+        json!({"hashes": [h1.clone(), h2.clone()], "max_bytes": 65_536}),
+    )?;
+    assert_eq!(capped["blobs"].as_object().unwrap().len(), 1);
+    assert!(capped["blobs"].get(&h1).is_some());
+    Ok(())
+}

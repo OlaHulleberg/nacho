@@ -123,6 +123,59 @@ impl SandboxOwner<'_> {
             }
         }
     }
+    async fn get_batch(&self, id: &str, keys: &[String]) -> Result<Blobs> {
+        if keys.is_empty() {
+            return Ok(Blobs::new());
+        }
+        match self {
+            Self::Container(_) => self.get_individual(id, keys).await,
+            Self::Boat(..) => self.boat_get_batch(id, keys).await,
+        }
+    }
+    async fn get_individual(&self, id: &str, keys: &[String]) -> Result<Blobs> {
+        let mut out = Blobs::new();
+        for key in keys {
+            out.insert(key.clone(), self.get(id, key).await?);
+        }
+        Ok(out)
+    }
+    async fn boat_get_batch(&self, id: &str, keys: &[String]) -> Result<Blobs> {
+        let mut out = Blobs::new();
+        let mut idx = 0usize;
+        while idx < keys.len() {
+            let end = (idx + 64).min(keys.len());
+            let slice = &keys[idx..end];
+            let Ok(v) = self
+                .call::<Value>(
+                    id,
+                    "blob/get_batch",
+                    json!({"hashes": slice, "max_bytes": 1_048_576}),
+                )
+                .await
+            else {
+                out.extend(self.get_individual(id, &keys[idx..]).await?);
+                return Ok(out);
+            };
+            let Some(map) = v["blobs"].as_object() else {
+                out.extend(self.get_individual(id, &keys[idx..]).await?);
+                return Ok(out);
+            };
+            let mut advanced = 0usize;
+            for key in slice {
+                let Some(encoded) = map.get(key).and_then(Value::as_str) else {
+                    break;
+                };
+                out.insert(key.clone(), STANDARD.decode(encoded).map_err(err)?);
+                advanced += 1;
+            }
+            if advanced == 0 {
+                out.extend(self.get_individual(id, &keys[idx..]).await?);
+                return Ok(out);
+            }
+            idx += advanced;
+        }
+        Ok(out)
+    }
 }
 pub(super) fn keys(entry: &ManifestEntry) -> &[String] {
     if entry.kind == EntryKind::Dir {
@@ -134,6 +187,64 @@ pub(super) fn keys(entry: &ManifestEntry) -> &[String] {
     }
 }
 impl Broker<'_, Store> {
+    async fn sync_commit_blobs(
+        &self,
+        remote: &SandboxOwner<'_>,
+        commit: &WorkspaceCommit,
+        inline: &Blobs,
+    ) -> Result<Blobs> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut missing = Vec::new();
+        for change in &commit.changes {
+            let Some(entry) = &change.entry else {
+                continue;
+            };
+            for key in keys(entry) {
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
+                if let Some(data) = inline.get(key) {
+                    self.put(key, data)?;
+                } else if !self.has_blob(key)? {
+                    missing.push(key.clone());
+                }
+            }
+        }
+        let fetched = remote.get_batch(self.id, &missing).await?;
+        for (key, data) in &fetched {
+            self.put(key, data)?;
+        }
+        Ok(fetched)
+    }
+
+    fn summary_blobs(
+        &self,
+        commit: &WorkspaceCommit,
+        inline: &Blobs,
+        fetched: &Blobs,
+    ) -> Result<Blobs> {
+        let mut blobs = Blobs::new();
+        for change in &commit.changes {
+            let Some(entry) = &change.entry else {
+                continue;
+            };
+            if entry.kind != EntryKind::File
+                || entry.size > 65536
+                || blobs.contains_key(&entry.hash)
+            {
+                continue;
+            }
+            let data = if let Some(data) = inline.get(&entry.hash).or_else(|| fetched.get(&entry.hash))
+            {
+                data.clone()
+            } else {
+                self.blob(&entry.hash)?
+            };
+            blobs.insert(entry.hash.clone(), data);
+        }
+        Ok(blobs)
+    }
+
     async fn replay(
         &self,
         remote: &SandboxOwner<'_>,
@@ -159,31 +270,19 @@ impl Broker<'_, Store> {
                     .commits
             }
         };
+        let empty = Blobs::new();
         for c in commits {
             if c.epoch != epoch {
                 return Err("stale commit".into());
             }
-            let mut blobs = Blobs::new();
-            for change in &c.changes {
-                if let Some(entry) = &change.entry {
-                    for key in keys(entry) {
-                        if !blobs.contains_key(key) {
-                            let data = match res.inline_blobs.get(key) {
-                                Some(data) => data.clone(),
-                                None => remote.get(self.id, key).await?,
-                            };
-                            self.put(key, &data)?;
-                            if data.len() <= 65536 {
-                                blobs.insert(key.clone(), data);
-                            }
-                        }
-                    }
-                }
-                if let Some(out) = out.as_deref_mut() {
+            let fetched = self.sync_commit_blobs(remote, &c, &res.inline_blobs).await?;
+            if let Some(out) = out.as_deref_mut() {
+                let blobs = self.summary_blobs(&c, &res.inline_blobs, &fetched)?;
+                for change in &c.changes {
                     summarize(out, change, &blobs);
                 }
             }
-            self.apply_commit(&c, &blobs)?;
+            self.apply_commit(&c, &empty)?;
         }
         if self.status()?.mirror_seq < res.head_seq {
             return Err("incomplete workspace replay".into());
@@ -389,6 +488,29 @@ impl SandboxOwner<'_> {
         }
         Ok(())
     }
+
+    async fn put_batch(&self, id: &str, items: Vec<(String, Vec<u8>)>) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        if matches!(self, Self::Boat(..)) {
+            let mut map = serde_json::Map::with_capacity(items.len());
+            for (key, bytes) in &items {
+                map.insert(key.clone(), Value::String(STANDARD.encode(bytes)));
+            }
+            if self
+                .call::<Value>(id, "blob/put_batch", json!({"blobs": map}))
+                .await
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        for (key, bytes) in items {
+            self.put(id, &key, bytes).await?;
+        }
+        Ok(())
+    }
 }
 
 async fn pin_promotion(
@@ -510,9 +632,18 @@ async fn send_overlay(
         .chain(bundle.iter())
         .flat_map(keys)
         .collect::<std::collections::BTreeSet<_>>();
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0usize;
     for key in hashes {
-        remote.put(b.id, key, b.blob(key)?).await?;
+        let bytes = b.blob(key)?;
+        if !batch.is_empty() && (batch.len() >= 64 || batch_bytes + bytes.len() > 512 * 1024) {
+            remote.put_batch(b.id, std::mem::take(&mut batch)).await?;
+            batch_bytes = 0;
+        }
+        batch_bytes += bytes.len();
+        batch.push((key.clone(), bytes));
     }
+    remote.put_batch(b.id, batch).await?;
     Ok(git)
 }
 
@@ -545,8 +676,14 @@ pub(crate) async fn demote(db: &Store, env: &Env, ctx: &Context, id: &str) -> Re
         if entry.size > 8 * 1024 * 1024 {
             return Err("git bundle exceeds 8 MiB".into());
         }
+        let mut missing = Vec::new();
         for key in keys(&entry) {
-            b.put(key, &remote.get(id, key).await?)?;
+            if !b.has_blob(key)? {
+                missing.push(key.clone());
+            }
+        }
+        for (key, data) in remote.get_batch(id, &missing).await? {
+            b.put(&key, &data)?;
         }
     }
     if b.status()?.epoch != epoch {
@@ -727,7 +864,6 @@ pub(crate) async fn owner_file(
     target: (&Env, &Context),
     id: &str,
     q: &nacho_contracts::exec::ExecWorkspaceReq,
-    device: Option<(&str, &crate::workspace::Receipt)>,
 ) -> std::result::Result<nacho_contracts::exec::ExecWorkspaceRes, nacho_kernel::KernelError> {
     let b = Broker { db, id };
     let s = b.status().map_err(broker_err)?;
@@ -736,16 +872,7 @@ pub(crate) async fn owner_file(
         "container" => SandboxOwner::Container(target.0),
         _ => return Err(broker_err("owner fenced")),
     };
-    let (method, mut body) = files::request(q, s.epoch)?;
-    if let Some((device, receipt)) = device {
-        body["device"] = json!(device);
-        let modes = q
-            .files
-            .keys()
-            .filter_map(|path| Some((path, receipt.files.get(path)?.mode?)))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        body["modes"] = json!(modes);
-    }
+    let (method, body) = files::request(q, s.epoch)?;
     let previous = if method == "fs/write" {
         let old: Value = remote
             .call(

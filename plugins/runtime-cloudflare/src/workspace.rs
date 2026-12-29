@@ -67,8 +67,6 @@ pub struct Receipt {
 
 #[derive(Serialize, Deserialize)]
 pub struct Commit {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upload_paths: Option<BTreeSet<String>>,
     pub manifest: Receipt,
     pub hydration: Option<RepoHydration>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -99,9 +97,6 @@ impl Commit {
         };
         let mut digest = Sha256::new();
         digest.update(data);
-        if let Some(paths) = &self.upload_paths {
-            digest.update(serde_json::to_vec(paths)?);
-        }
         Ok(hex_lower(digest.finalize()))
     }
 }

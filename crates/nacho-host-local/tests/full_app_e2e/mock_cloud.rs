@@ -659,7 +659,6 @@ async fn session_compute_status(
             "state": "ready",
             "tier": "sandbox",
             "can_sleep": true,
-            "can_pull_changes": false,
         })),
     )
         .into_response()

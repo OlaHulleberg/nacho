@@ -108,7 +108,7 @@ impl<'a> View<'a> {
     async fn single(&self, q: &ExecWorkspaceReq) -> Reply<ExecWorkspaceRes> {
         let b = &self.broker;
         if let Some(target) = self.remote {
-            return owner_file(b.db, target, b.id, q, None).await;
+            return owner_file(b.db, target, b.id, q).await;
         }
         let path = q.path.as_deref().unwrap_or_default();
         if q.op == "delete_file" {
@@ -195,7 +195,7 @@ impl<'a> View<'a> {
                 path: Some(path.into()),
                 ..Default::default()
             };
-            return Ok(owner_file(self.broker.db, target, self.broker.id, &q, None)
+            return Ok(owner_file(self.broker.db, target, self.broker.id, &q)
                 .await?
                 .content);
         }
@@ -219,7 +219,7 @@ impl<'a> View<'a> {
                 op: "list_files".into(),
                 ..Default::default()
             };
-            return Ok(owner_file(b.db, target, b.id, &q, None).await?.file_sizes);
+            return Ok(owner_file(b.db, target, b.id, &q).await?.file_sizes);
         }
         let mut sizes = if let Some(base) = &self.base {
             base.sizes().await.map_err(failure)?
@@ -263,7 +263,7 @@ impl<'a> View<'a> {
             let mut filtered = q.clone();
             filtered.files.retain(|k, _| out.modified.contains(k));
             filtered.deleted_files.clone_from(&out.deleted);
-            return owner_file(b.db, target, b.id, &filtered, None).await;
+            return owner_file(b.db, target, b.id, &filtered).await;
         }
         if let Some(base) = &self.base
             && !out.modified.is_empty()
@@ -389,15 +389,4 @@ pub(crate) fn upload(
         b.delete(path)?;
     }
     Ok(())
-}
-
-pub(crate) fn overlay_text(db: &Store, id: &str, path: &str) -> Result<Option<String>> {
-    let b = Broker { db, id };
-    let Some(e) = b.lookup(path)? else {
-        return Ok(None);
-    };
-    if e.kind != EntryKind::File || !e.chunks.is_empty() {
-        return Ok(None);
-    }
-    Ok(String::from_utf8(b.blob(&e.hash)?).ok())
 }

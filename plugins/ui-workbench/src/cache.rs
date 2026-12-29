@@ -148,31 +148,6 @@ pub(crate) async fn put_entry<H: Host, T: Serialize>(host: &H, key: &str, value:
     let _ = call_void(host, services::STORAGE, "kv_put", &req).await;
 }
 
-pub(crate) async fn invalidate_session<H: Host>(host: &H, session_id: &str) {
-    invalidate_key::<H, ComputeStatus>(host, &compute_key(session_id)).await;
-    invalidate_key::<H, GitStatusRes>(host, &remote_git_key(session_id)).await;
-}
-
-pub(crate) async fn invalidate_project<H: Host>(host: &H, project_id: &str) {
-    invalidate_key::<H, GitStatusRes>(host, &local_git_key(project_id)).await;
-}
-
-async fn invalidate_key<H: Host, T: Serialize + DeserializeOwned>(host: &H, key: &str) {
-    let Some(mut entry) = get_entry::<H, T>(host, key).await else {
-        return;
-    };
-    entry.fetched_ms = 0;
-    let Ok(encoded) = encode(&entry) else {
-        return;
-    };
-    let req = KvPutReq {
-        namespace: CACHE_NAMESPACE.to_owned(),
-        key: key.to_owned(),
-        value: encoded,
-    };
-    let _ = call_void(host, services::STORAGE, "kv_put", &req).await;
-}
-
 pub(crate) async fn schedule_refresh<H: Host>(
     host: &H,
     kind: RefreshKind,

@@ -5,7 +5,7 @@ use nacho_contracts::agent::{ResumeReq, RunTurnReq, SteerReq};
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
     ComputeSessionReq, ComputeStatus, GetThreadRuntimeReq, ListRuntimesRes, ListThreadRuntimesRes,
-    PullChangesRes, RegisterRuntimeReq, RemoteGitDiffReq, RuntimeDecisionActionReq,
+    RegisterRuntimeReq, RemoteGitDiffReq, RuntimeDecisionActionReq,
     RuntimeReadiness, RuntimeTarget, SetDefaultRuntimeReq, SetRuntimeEnabledReq,
     SetThreadRuntimeReq, ThreadRuntimeRes, UnregisterRuntimeReq,
 };
@@ -61,7 +61,6 @@ async fn dispatch_compute<H: Host>(
         "turn_status" => turn_status(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
         "sleep_compute" => sleep_compute(host, decode(input)?).await,
-        "pull_changes" => pull_changes(host, decode(input)?).await,
         "remote_git_status" => remote_git_status(host, decode(input)?).await,
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
         "decision_action" => decision_action(host, decode(input)?).await,
@@ -289,18 +288,6 @@ async fn sleep_compute<H: Host>(
 ) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
     forward(host, &target.service, "sleep_compute", &request).await
-}
-
-async fn pull_changes<H: Host>(
-    host: &H,
-    request: ComputeSessionReq,
-) -> Result<Value, HostError> {
-    let target = target_for_thread(host, &request.session_id).await?;
-    match forward(host, &target.service, "pull_changes", &request).await {
-        Ok(value) => Ok(value),
-        Err(error) if is_unknown_method(&error) => encode(&PullChangesRes::default()),
-        Err(error) => Err(error),
-    }
 }
 
 async fn remote_git_status<H: Host>(

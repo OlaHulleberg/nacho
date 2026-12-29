@@ -143,7 +143,7 @@ bin=/home/user/.nacho/bin/nacho-workspaced
 if [ -n "${NACHO_WORKSPACED_BIN:-}" ]; then exec "$NACHO_WORKSPACED_BIN" --version; fi
 need_install=1
 if [ -x "$bin" ]; then
-  if "$bin" --version 2>/dev/null | grep -q '"handoff_v1"'; then
+  if "$bin" --version 2>/dev/null | grep -q '"blob_batch_v1"'; then
     need_install=0
   fi
 fi

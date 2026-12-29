@@ -107,6 +107,16 @@ impl<D: Database> Broker<'_, D> {
         )?;
         self.status()
     }
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn has_blob(&self, key: &str) -> Result<bool> {
+        Ok(!self
+            .db
+            .query(
+                "SELECT '1' AS data FROM workspace_blobs WHERE session_id=? AND hash=? LIMIT 1",
+                &[self.id, key],
+            )?
+            .is_empty())
+    }
     fn blob(&self, key: &str) -> Result<Vec<u8>> {
         let parts = self.db.query(
             "SELECT bytes AS data FROM workspace_blobs WHERE session_id=? AND hash=? ORDER BY part",

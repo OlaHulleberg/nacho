@@ -74,6 +74,9 @@ impl Live {
     pub async fn write(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, HostError> {
         Ok(self.writes.lock().await)
     }
+    pub fn set_launch_revision(&self, revision: Option<String>) {
+        self.view().launch_revision = revision;
+    }
     pub fn set_launch(&self, items: Option<Vec<crate::managed::Entry>>) {
         *self
             .launch_inventory

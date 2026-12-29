@@ -127,6 +127,10 @@ impl FakeHost {
                 "id":"bound","name":"Remote","root_path":"",
                 "remote_url":"https://github.com/org/demo","git_branch":"topic"
             }),
+            Some("desktop-repo") => json!({
+                "id":"bound","name":"Desktop Repo","root_path":"/home/user/demo",
+                "remote_url":"https://github.com/org/demo.git","git_branch":"main"
+            }),
             Some("portable") => json!({"id":"bound","name":"Remote","root_path":"  "}),
             Some("local") => json!({"id":"local","name":"Local","root_path":"/missing"}),
             Some("sync-fail") => return Err(HostError::new("fs_io", "workspace unreadable")),
@@ -284,13 +288,18 @@ impl FakeHost {
     }
 
     fn http_request(&self, input: Value) -> Result<Value, HostError> {
-        if input["url"]
-            .as_str()
-            .is_some_and(|url| url.ends_with("/repo/workspace/commit"))
+        if let Some(url) = input["url"].as_str()
+            && (url.ends_with("/repo/workspace/commit")
+                || url.ends_with("/desktop-repo/workspace/commit"))
         {
             let commit: Value = serde_json::from_str(input["body"].as_str().unwrap()).unwrap();
             assert_eq!(commit["origin"], "https://github.com/org/demo.git");
-            assert_eq!(commit["hydration"]["branch"], "topic");
+            let expected_branch = if url.ends_with("/desktop-repo/workspace/commit") {
+                Value::Null
+            } else {
+                json!("topic")
+            };
+            assert_eq!(commit["hydration"]["branch"], expected_branch);
             assert_eq!(commit["manifest"]["files"], json!({}));
             let body = json!({"committed":commit["manifest"]});
             self.http_requests.lock().unwrap().push(input);
@@ -1138,4 +1147,67 @@ fn local_upload_failure_does_not_report_success() {
         dispatch(&host, "run_turn", request).unwrap_err().code,
         "workspace_unavailable"
     );
+}
+
+#[test]
+fn desktop_github_project_seeds_remote_only_once_without_local_reads() {
+    let host = with_config();
+    let head = json!({"committed":null,"pending":null});
+    *host.http.lock().unwrap() = Some(json!({"status":200,"headers":{},"body":head.to_string()}));
+    for _ in 0..3 {
+        block_on(crate::sync::sync_project_workspace(
+            &host,
+            &config(),
+            "desktop-repo",
+        ))
+        .unwrap();
+    }
+    assert_eq!(host.http_requests().len(), 2);
+    assert!(host.shell_requests.lock().unwrap().is_empty());
+    let calls = host.calls.lock().unwrap();
+    assert!(!calls.iter().any(|c| c.starts_with("service.fs_local.")));
+}
+
+#[test]
+fn local_project_does_not_scan_or_overwrite_existing_cloud_workspace() {
+    let host = with_config();
+    let existing = json!({
+        "owner": {"owner_kind": "boat"},
+        "committed": null,
+        "pending": null
+    });
+    *host.http.lock().unwrap() =
+        Some(json!({"status":200,"headers":{},"body":existing.to_string()}));
+    for _ in 0..3 {
+        block_on(crate::sync::sync_project_workspace(
+            &host,
+            &config(),
+            "local",
+        ))
+        .unwrap();
+    }
+    assert_eq!(host.http_requests().len(), 1);
+    assert_eq!(host.http_requests()[0]["method"], "GET");
+    assert!(host.shell_requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn normalize_github_origin_rejects_credentials_and_non_github_hosts() {
+    use crate::workspace::normalize_github_origin;
+    assert_eq!(
+        normalize_github_origin("https://github.com/org/repo.git").as_deref(),
+        Some("https://github.com/org/repo.git")
+    );
+    assert_eq!(
+        normalize_github_origin("git@github.com:org/repo.git").as_deref(),
+        Some("https://github.com/org/repo.git")
+    );
+    assert_eq!(
+        normalize_github_origin("ssh://git@github.com/org/repo").as_deref(),
+        Some("https://github.com/org/repo.git")
+    );
+    assert!(normalize_github_origin("https://user:secret@github.com/org/repo.git").is_none());
+    assert!(normalize_github_origin("https://github.com/org/repo?token=secret").is_none());
+    assert!(normalize_github_origin("https://github.com.evil/org/repo").is_none());
+    assert!(normalize_github_origin("http://github.com/org/repo").is_none());
 }

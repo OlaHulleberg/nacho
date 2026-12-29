@@ -119,10 +119,13 @@ if [ -n "$commit" ]; then
   fi
 elif [ -n "$branch" ] && [ "$branch" != "HEAD" ]; then
   if [ "$existing" = 1 ] && [ -n "$origin" ]; then
-    git -C "$stage" fetch --depth 50 --no-tags -- origin "refs/heads/$branch"
-    git -C "$stage" checkout --force -B "$branch" FETCH_HEAD --
-  else
+    if git -C "$stage" fetch --depth 50 --no-tags -- origin "refs/heads/$branch"; then
+      git -C "$stage" checkout --force -B "$branch" FETCH_HEAD --
+    fi
+  elif git -C "$stage" rev-parse --verify "refs/heads/$branch" >/dev/null 2>&1; then
     git -C "$stage" checkout --force "$branch" --
+  elif git -C "$stage" rev-parse --verify "refs/remotes/origin/$branch" >/dev/null 2>&1; then
+    git -C "$stage" checkout --force -B "$branch" "refs/remotes/origin/$branch" --
   fi
 fi
 if [ -n "$origin" ]; then

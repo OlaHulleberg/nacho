@@ -16,6 +16,7 @@ struct FakeHost {
     exec: Mutex<Option<ExecResult>>,
     workspace: Mutex<BTreeMap<String, String>>,
     last_exec_req: Mutex<Option<ExecRequest>>,
+    legacy_exec: bool,
 }
 
 impl FakeHost {
@@ -23,10 +24,47 @@ impl FakeHost {
         match (service, method) {
             (services::STORAGE, "kv_get") => self.get(input),
             (services::STORAGE, "kv_put") => self.put(input),
+            (services::STORAGE, "kv_delete") => self.delete(input),
+            (services::STORAGE, "kv_list_sizes") => self.list_sizes(input),
+            (services::EXEC, "workspace") if self.legacy_exec => {
+                Err(HostError::new("unknown_method", "unknown exec method: workspace"))
+            }
             (services::EXEC, "workspace") => self.workspace_request(decode(input)?),
             (services::EXEC, "exec") => self.exec(input),
             _ => Err(HostError::new("unknown", "unknown method")),
         }
+    }
+
+    fn delete(&self, input: Value) -> Result<Value, HostError> {
+        let req: nacho_contracts::storage::KvDeleteReq = decode(input)?;
+        self.store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(req.namespace, req.key));
+        Ok(Value::Null)
+    }
+
+    fn list_sizes(&self, input: Value) -> Result<Value, HostError> {
+        let req: nacho_contracts::storage::KvListSizesReq = decode(input)?;
+        let entries = self
+            .store
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .filter(|((ns, key), _)| *ns == req.namespace && key.starts_with(&req.prefix))
+            .filter_map(|((_, key), value)| {
+                value
+                    .as_str()
+                    .map(|text| nacho_contracts::storage::KvEntrySize {
+                        key: key.clone(),
+                        size_bytes: text.len(),
+                    })
+            })
+            .collect();
+        encode(&nacho_contracts::storage::KvListSizesRes {
+            entries,
+            next: None,
+        })
     }
 
     fn get(&self, input: Value) -> Result<Value, HostError> {
@@ -206,5 +244,37 @@ fn workspace_commit_forwards_guarded_changes() -> Result<(), HostError> {
             "edit"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn workspace_falls_back_to_storage_when_exec_workspace_is_missing() -> Result<(), HostError> {
+    let host = FakeHost {
+        legacy_exec: true,
+        ..FakeHost::default()
+    };
+    call(
+        &host,
+        services::WORKSPACE,
+        "write_file",
+        json!({"session_id": "s", "path": "notes.md", "content": "hello"}),
+    )?;
+    let sizes = call(&host, services::WORKSPACE, "file_sizes", json!({"session_id": "s"}))?;
+    assert_eq!(sizes["files"]["notes.md"], 5);
+    let read = call(
+        &host,
+        services::WORKSPACE,
+        "read_file",
+        json!({"session_id": "s", "path": "notes.md"}),
+    )?;
+    assert_eq!(read["content"], "hello");
+    call(
+        &host,
+        services::WORKSPACE,
+        "delete_file",
+        json!({"session_id": "s", "path": "notes.md"}),
+    )?;
+    let sizes = call(&host, services::WORKSPACE, "file_sizes", json!({"session_id": "s"}))?;
+    assert_eq!(sizes["files"], json!({}));
     Ok(())
 }

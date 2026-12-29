@@ -658,13 +658,8 @@ impl NachoSessionDo {
             .get()
             .ok_or_else(|| KernelError::plugin("unavailable", "No workspace"))?;
         let _owner = exec.lock_session(session_id).await;
-        let device = req
-            .headers()
-            .get("x-nacho-device-id")
-            .map_err(worker_failure)?
-            .unwrap_or_else(|| "local".into());
         match workspace_commit::commit(
-            (exec, &self.env, &device),
+            (exec, &self.env),
             self.state.as_ref(),
             session_id,
             body,

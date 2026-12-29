@@ -298,7 +298,6 @@ async fn dispatch_runtime<H: Host>(
         "turn_status" => cancel::turn_status(host, decode(input)?).await,
         "compute_status" => compute_status(host, decode(input)?).await,
         "sleep_compute" => sleep_compute(host, decode(input)?).await,
-        "pull_changes" => pull_changes(host, decode(input)?).await,
         "remote_git_status" => remote_git_status(host, decode(input)?).await,
         "remote_git_diff" => remote_git_diff(host, decode(input)?).await,
         "decision_action" => encode(&crate::decisions::decision_action(host, decode(input)?).await?),
@@ -858,13 +857,6 @@ async fn sleep_compute<H: Host>(host: &H, request: ComputeSessionReq) -> Result<
     let status = sync::sleep_compute(host, &config, &request.session_id).await?;
     emit_updated(host).await?;
     encode(&status)
-}
-
-async fn pull_changes<H: Host>(host: &H, request: ComputeSessionReq) -> Result<Value, HostError> {
-    let config = load_config(host).await?;
-    let res = sync::pull_changes(host, &config, &request.session_id).await?;
-    emit_updated(host).await?;
-    encode(&res)
 }
 
 async fn remote_git_status<H: Host>(

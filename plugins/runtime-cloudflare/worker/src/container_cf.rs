@@ -43,7 +43,6 @@ fn sleeping_status(session_id: &str, size: Option<String>) -> ComputeStatus {
         instance_size: size,
         detail: Some("Container sleeping (wakes on build commands)".to_owned()),
         can_sleep: false,
-        can_pull_changes: true,
     }
 }
 
@@ -66,7 +65,6 @@ fn parse_status_payload(session_id: &str, text: &str) -> ComputeStatus {
             .detail
             .or_else(|| Some("Scales to zero when idle".to_owned())),
         can_sleep: awake,
-        can_pull_changes: true,
     }
 }
 
@@ -477,7 +475,6 @@ mod wasm {
             instance_size: None,
             detail: Some("Zero-container isolate (container binding not enabled)".to_owned()),
             can_sleep: false,
-            can_pull_changes: true,
         }
     }
 

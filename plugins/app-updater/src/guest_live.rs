@@ -37,6 +37,14 @@ impl Live {
             .map_err(host_error)
     }
 
+    pub fn set_launch_revision(&self, revision: Option<String>) {
+        if let Some(revision) = revision {
+            let _ = LIVE.put("launch_revision", revision);
+        } else {
+            let _ = LIVE.remove("launch_revision");
+        }
+    }
+
     pub fn set_launch(&self, items: Option<Vec<Entry>>) {
         if let Some(items) = items {
             let _ = LIVE.put("launch", items);
@@ -53,6 +61,9 @@ impl Live {
 
     pub fn view(&self) -> Edit {
         let mut view = LIVE.get::<View>("view").ok().flatten().unwrap_or_default();
+        if let Ok(Some(revision)) = LIVE.get::<String>("launch_revision") {
+            view.launch_revision = Some(revision);
+        }
         if !matches!(LIVE.get("running"), Ok(Some(true))) {
             view.progress = None;
             view.desktop_updating = false;

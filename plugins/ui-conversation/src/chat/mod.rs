@@ -1219,17 +1219,20 @@ async fn load_files<H: Host>(
         return Ok(BTreeMap::new());
     };
     let request = SnapshotReq { session_id };
-    if let Ok(response) =
-        call_json::<_, _, FileSizesRes>(host, services::WORKSPACE, "file_sizes", &request).await
-    {
-        return Ok(response.files);
-    }
-    match call_json::<_, _, SnapshotRes>(host, services::WORKSPACE, "snapshot", &request).await {
-        Ok(response) => Ok(response
-            .files
-            .into_iter()
-            .map(|(path, body)| (path, body.len()))
-            .collect()),
+    match call_json::<_, _, FileSizesRes>(host, services::WORKSPACE, "file_sizes", &request).await {
+        Ok(response) => Ok(response.files),
+        Err(error) if error.code == "unknown_method" => {
+            match call_json::<_, _, SnapshotRes>(host, services::WORKSPACE, "snapshot", &request)
+                .await
+            {
+                Ok(response) => Ok(response
+                    .files
+                    .into_iter()
+                    .map(|(path, body)| (path, body.len()))
+                    .collect()),
+                Err(_) => Ok(BTreeMap::new()),
+            }
+        }
         Err(_) => Ok(BTreeMap::new()),
     }
 }

@@ -66,7 +66,11 @@ async fn run_live_rpc(
 }
 
 fn needs_owner_upgrade(s: &BoatSessionState) -> bool {
-    s.workspaced_version.is_empty() || !s.workspaced_capabilities.iter().any(|c| c == "handoff_v1")
+    s.workspaced_version.is_empty()
+        || !s
+            .workspaced_capabilities
+            .iter()
+            .any(|c| c == "blob_batch_v1")
 }
 
 async fn ensure_owner(host: &impl Host, input: Value) -> Result<Value, HostError> {
@@ -281,7 +285,12 @@ pub(super) async fn dispatch(
         .and_then(|o| o.remove("_idle_handoff"))
         == Some(Value::Bool(true));
     let rpc = rpc_method(method)?;
-    if internal && matches!(rpc, "commit" | "changes" | "blob/get" | "fs/git_export") {
+    if internal
+        && matches!(
+            rpc,
+            "commit" | "changes" | "blob/get" | "blob/get_batch" | "fs/git_export"
+        )
+    {
         return dispatch_rpc(host, rpc, input, true).await;
     }
     dispatch_rpc(host, rpc, input, false).await
@@ -391,6 +400,8 @@ fn rpc_method(method: &str) -> Result<&str, HostError> {
         "workspace_fs_list" => "fs/list",
         "workspace_blob_get" => "blob/get",
         "workspace_blob_put" => "blob/put",
+        "workspace_blob_get_batch" => "blob/get_batch",
+        "workspace_blob_put_batch" => "blob/put_batch",
         _ => return Err(unknown(SERVICE, method)),
     })
 }
