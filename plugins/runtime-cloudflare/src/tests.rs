@@ -1092,6 +1092,34 @@ fn remote_workspace_capability_and_publication() {
 }
 
 #[test]
+fn remote_only_device_joins_existing_cloud_workspace_without_conflict() {
+    let host = with_config();
+    let existing = json!({
+        "committed": {
+            "revision": "rev-from-desktop",
+            "parent": "",
+            "project": "other-device-project",
+            "files": {"README.md": {"sha256": "abc123", "size": 6}},
+            "deleted_files": []
+        },
+        "pending": null,
+        "origin": "https://github.com/org/demo",
+        "hydration": {"branch": "main", "commit": "0123456789abcdef0123456789abcdef01234567"}
+    });
+    *host.http.lock().unwrap() =
+        Some(json!({"status":200,"headers":{},"body":existing.to_string()}));
+    for session in ["repo", "portable"] {
+        block_on(crate::sync::sync_project_workspace(&host, &config(), session)).unwrap();
+    }
+    assert_eq!(host.http_requests().len(), 2);
+    assert!(
+        host.http_requests()
+            .iter()
+            .all(|req| req["method"] == "GET")
+    );
+}
+
+#[test]
 fn local_upload_failure_does_not_report_success() {
     let host = with_config();
     let sync = |session| {
