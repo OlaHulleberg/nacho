@@ -26,10 +26,12 @@ pub(super) fn page(tab: &str, children: Vec<UiNode>) -> UiNode {
 }
 
 pub(super) fn index(view: &NavView<'_>) -> Vec<UiNode> {
-    sections(view.extras, view.mobile)
+    let mut groups: Vec<UiNode> = sections(view.extras, view.mobile)
         .chunk_by(|a, b| group_name(a.3) == group_name(b.3))
         .map(|entries| group(view, entries))
-        .collect()
+        .collect();
+    groups.push(session_actions(settings_group_style()));
+    groups
 }
 
 fn group_name(order: i32) -> &'static str {

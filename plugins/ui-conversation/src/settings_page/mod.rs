@@ -322,7 +322,22 @@ fn settings_nav(view: &NavView<'_>) -> UiNode {
             view.current == id,
         ));
     }
+    items.push(session_actions(NodeStyle {
+        axis: Axis::Vertical,
+        border: Some(BorderSide::Top),
+        ..NodeStyle::default()
+    }));
     settings_nav_panel(items)
+}
+
+pub(super) fn session_actions(style: NodeStyle) -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            session_actions: Some(true),
+            ..style
+        },
+        Vec::new(),
+    )
 }
 
 fn settings_nav_panel(items: Vec<UiNode>) -> UiNode {

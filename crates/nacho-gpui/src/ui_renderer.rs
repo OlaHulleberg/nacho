@@ -141,14 +141,7 @@ pub fn render_children(
     render_siblings(rctx, children, path, tag, None)
 }
 
-pub(crate) fn render_siblings(
-    rctx: &mut RenderCtx<'_, '_>,
-    children: &[UiNode],
-    path: &str,
-    tag: &str,
-    remaining: Option<f32>,
-) -> Vec<AnyElement> {
-    let depth = rctx.keys.len();
+fn push_virtual_tail_keys(rctx: &mut RenderCtx<'_, '_>, children: &[UiNode]) {
     for child in children {
         if let UiNode::Scroll {
             mode: nacho_contracts::ui::ScrollMode::VirtualizedTail,
@@ -160,11 +153,35 @@ pub(crate) fn render_siblings(
             rctx.keys.push(key.clone());
         }
     }
+}
+
+pub(crate) fn render_siblings(
+    rctx: &mut RenderCtx<'_, '_>,
+    children: &[UiNode],
+    path: &str,
+    tag: &str,
+    remaining: Option<f32>,
+) -> Vec<AnyElement> {
+    let depth = rctx.keys.len();
+    push_virtual_tail_keys(rctx, children);
     let viewport = rctx.viewport();
     let visibility = rctx.app.pane_state.visibility(children, viewport);
     let media = rctx.media_viewport();
-    let visible =
-        |node: &UiNode| visibility.shows(node) && (remaining.is_some() || media.fits(node));
+    let has_session_actions = rctx.app.has_session_actions();
+    let empty_session_slot = |node: &UiNode| {
+        matches!(
+            node,
+            UiNode::Box { style, children }
+                if style.session_actions == Some(true)
+                    && children.is_empty()
+                    && !has_session_actions
+        )
+    };
+    let visible = |node: &UiNode| {
+        !empty_session_slot(node)
+            && visibility.shows(node)
+            && (remaining.is_some() || media.fits(node))
+    };
     let retained = rctx.app.exits.retained_for_parent(
         path,
         children,

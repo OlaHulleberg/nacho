@@ -657,6 +657,8 @@ pub struct NodeStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_pane: Option<Box<CompactPane>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_actions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_viewport_height: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_fade_left: Option<u8>,

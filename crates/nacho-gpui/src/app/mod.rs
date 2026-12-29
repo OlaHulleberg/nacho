@@ -281,6 +281,10 @@ impl NachoApp {
         self
     }
 
+    pub(crate) fn has_session_actions(&self) -> bool {
+        !self.pane_state.session_actions.is_empty()
+    }
+
     pub(crate) fn session_actions(&self) -> impl Iterator<Item = gpui::AnyElement> + '_ {
         self.pane_state
             .session_actions

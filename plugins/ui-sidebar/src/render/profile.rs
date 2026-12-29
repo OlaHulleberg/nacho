@@ -24,7 +24,8 @@ pub(super) fn dock(
     settings.active = studio.active_view == "settings" && !in_devices;
     settings.payload = json!({"view":"settings","tab":"appearance"});
     let mut items = vec![settings, devices(studio)];
-    add_extensions(&mut items, studio, views, accounts);
+    add_views(&mut items, studio, views);
+    add_account_items(&mut items, accounts, true);
     let trigger = UiNode::Dropdown {
         id: "sidebar-profile-menu".to_owned(),
         label: if expanded { title } else { String::new() },
@@ -224,16 +225,12 @@ pub(super) fn drawer_items(
     if desktop {
         items.push(devices(studio));
     }
-    add_extensions(&mut items, studio, views, accounts);
+    add_views(&mut items, studio, views);
+    add_account_items(&mut items, accounts, desktop);
     items
 }
 
-fn add_extensions(
-    items: &mut Vec<DropdownItem>,
-    studio: &StudioState,
-    views: &[ShellViewExt],
-    accounts: &ListAccountsRes,
-) {
+fn add_views(items: &mut Vec<DropdownItem>, studio: &StudioState, views: &[ShellViewExt]) {
     for view in views {
         if view.id.trim().is_empty()
             || view.title.trim().is_empty()
@@ -246,10 +243,18 @@ fn add_extensions(
         item.active = studio.active_view == view.id;
         items.push(item);
     }
+}
+
+fn add_account_items(
+    items: &mut Vec<DropdownItem>,
+    accounts: &ListAccountsRes,
+    include_sign_out: bool,
+) {
     let mut account_items = accounts
         .accounts
         .iter()
         .filter(|acc| acc.scope == AccountScope::Workspace)
+        .filter(|acc| include_sign_out || acc.status != AccountStatus::SignedIn)
         .filter_map(account_menu_item);
     if let Some(mut first) = account_items.next() {
         first.divider = MenuDivider::Before;
