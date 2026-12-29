@@ -130,7 +130,6 @@ fn runtime_prefix_policy(mut policy: DispatchPolicy) -> DispatchPolicy {
         "remote_git_status",
         "list_sessions",
         "get_events",
-        "pull_changes",
         "sleep_sandboxes",
     ] {
         policy = policy.with_prefix_method_class(

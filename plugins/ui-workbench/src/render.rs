@@ -46,10 +46,6 @@ impl DrawerContext {
     fn status(&self) -> Option<&GitStatusRes> {
         self.remote_status.as_ref().or(self.local_status.as_ref())
     }
-
-    fn remote_dirty(&self) -> usize {
-        self.remote_status.as_ref().map_or(0, |git| git.files.len())
-    }
 }
 
 struct InitialBatch {
@@ -362,7 +358,7 @@ async fn body<H: Host>(
     let custom_tab = extra_tabs.iter().find(|t| studio.drawer_is(&t.id));
     let mut children = tab_content(host, studio, ctx, custom_tab, client_context).await;
     let selected = studio.selected_session_id.as_deref();
-    if let Some(runtime) = compute::section(host, selected, &ctx.compute, ctx.remote_dirty()).await
+    if let Some(runtime) = compute::section(host, selected, &ctx.compute).await
     {
         if !children.is_empty() {
             children.push(UiNode::Divider);
@@ -431,11 +427,7 @@ async fn tab_content<H: Host>(
     match studio.drawer.as_str() {
         "files" => files::panel(host, studio, ctx).await,
         "agents" => agents::panel(&ctx.agents_view, studio),
-        _ => {
-            let mut changes = changes::panel(host, studio, ctx).await;
-            changes.extend(compute::pending_changes(&ctx.compute, ctx.remote_dirty()));
-            changes
-        }
+        _ => changes::panel(host, studio, ctx).await,
     }
 }
 

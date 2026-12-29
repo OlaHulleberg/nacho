@@ -1,16 +1,12 @@
 use std::collections::BTreeMap;
 
-mod hydration;
-mod pull;
-pub(crate) use pull::pull_changes;
 mod upload;
 use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::projects::{
     GetSessionProjectReq, GitDiffRes, GitStatusRes, LocalFsFullReadRes, LocalFsReadReq,
-    LocalFsWriteReq, ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes,
-    ShellRunWithLimitsReq,
+    ProjectInfo, SessionProjectRes, ShellRunReq, ShellRunRes, ShellRunWithLimitsReq,
 };
-use nacho_contracts::runtime::{ComputeState, ComputeStatus, PullChangesRes};
+use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::services;
 use serde::Deserialize;
 use serde_json::json;
@@ -20,27 +16,11 @@ use crate::api::{
     CHANGES_TIMEOUT_MS, COMPUTE_STATUS_TIMEOUT_MS, CloudflareConfig, auth_headers, get_timeout_ms,
     post_json, worker_endpoint,
 };
-use crate::host::{Host, HostError, call_json, call_void, join_all};
+use crate::host::{Host, HostError, call_json, join_all};
 use crate::manifest::NAMESPACE;
 use crate::store;
 
 const GIT_TIMEOUT_MS: u64 = 25_000;
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub(crate) struct RemoteChangesPayload {
-    #[serde(default)]
-    next: Option<String>,
-    #[serde(default)]
-    cursor: Option<(u64, u64)>,
-    #[serde(default)]
-    full: bool,
-    #[serde(default)]
-    skipped: Vec<String>,
-    #[serde(default)]
-    pub files: BTreeMap<String, String>,
-    #[serde(default)]
-    pub deleted_files: Vec<String>,
-}
 
 async fn read_local_file<H: Host>(
     host: &H,
@@ -55,10 +35,6 @@ async fn read_local_file<H: Host>(
         full: true,
     };
     call_json::<_, _, LocalFsFullReadRes>(host, services::FS_LOCAL, "read", &req).await
-}
-
-async fn run_git<H: Host>(host: &H, root: &str, command: &str) -> Result<String, HostError> {
-    run_git_with_limit(host, root, command, None).await
 }
 
 async fn run_git_with_limit<H: Host>(
@@ -154,7 +130,6 @@ pub(crate) async fn compute_status<H: Host>(
             instance_size: None,
             detail: None,
             can_sleep: false,
-            can_pull_changes: false,
         },
     }
 }
@@ -190,42 +165,6 @@ fn encode_query_value(text: &str) -> String {
             }
         })
         .collect()
-}
-
-pub(crate) async fn fetch_remote_changes<H: Host>(
-    host: &H,
-    config: &CloudflareConfig,
-    session_id: &str,
-) -> Result<RemoteChangesPayload, HostError> {
-    let key = format!("pull:{}", upload::key(config, session_id));
-    let cursor: Option<(u64, u64)> = store::get(host, NAMESPACE, &key).await?;
-    let mut url = worker_endpoint(config, session_id, "changes?view=journal");
-    if let Some((epoch, seq)) = cursor {
-        url.push_str(&format!("&epoch={epoch}&seq={seq}"));
-    }
-    let mut out = get_json_with_timeout::<_, RemoteChangesPayload>(
-        host,
-        config,
-        &url,
-        Some(CHANGES_TIMEOUT_MS),
-    )
-    .await?;
-    while let Some(after) = out.next.take() {
-        let page_url = format!("{url}&after={}", encode_query_value(&after));
-        let page: RemoteChangesPayload =
-            get_json_with_timeout(host, config, &page_url, Some(CHANGES_TIMEOUT_MS)).await?;
-        if page.cursor != out.cursor || page.next.as_ref().is_some_and(|k| k <= &after) {
-            return Err(HostError::new(
-                "workspace_conflict",
-                "Workspace changed during pull",
-            ));
-        }
-        out.files.extend(page.files);
-        out.deleted_files.extend(page.deleted_files);
-        out.skipped.extend(page.skipped);
-        out.next = page.next;
-    }
-    Ok(out)
 }
 
 pub(crate) async fn remote_git_status<H: Host>(

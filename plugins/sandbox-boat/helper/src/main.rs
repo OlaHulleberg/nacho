@@ -1,6 +1,7 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use nacho_contracts::workspace::*;
 use nacho_workspace::WorkspaceEngine;
-use serde_json::{Value, from_value, json, to_value};
+use serde_json::{Map, Value, from_value, json, to_value};
 use std::{
     env, fs, io,
     net::Shutdown,
@@ -48,8 +49,48 @@ fn rpc(e: &mut WorkspaceEngine, method: &str, q: Value) -> io::Result<Value> {
                 .put(key, &from_value::<Vec<u8>>(q["bytes"].clone())?)?;
             Ok(json!({"ok":true}))
         }
+        "blob/get_batch" => blob_get_batch(e, &q),
+        "blob/put_batch" => blob_put_batch(e, &q),
         _ => e.fs_rpc(method, q),
     }
+}
+
+fn blob_get_batch(e: &WorkspaceEngine, q: &Value) -> io::Result<Value> {
+    let hashes = q["hashes"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("missing hashes"))?;
+    let max_bytes = q["max_bytes"]
+        .as_u64()
+        .unwrap_or(1_048_576)
+        .clamp(65_536, 4 * 1024 * 1024) as usize;
+    let mut blobs = Map::new();
+    let mut total = 0usize;
+    for item in hashes {
+        let hash = item
+            .as_str()
+            .ok_or_else(|| io::Error::other("invalid hash"))?;
+        let bytes = e.cas.get(hash)?;
+        if !blobs.is_empty() && total.saturating_add(bytes.len()) > max_bytes {
+            break;
+        }
+        total = total.saturating_add(bytes.len());
+        blobs.insert(hash.to_owned(), Value::String(STANDARD.encode(&bytes)));
+    }
+    Ok(json!({"blobs": blobs}))
+}
+
+fn blob_put_batch(e: &WorkspaceEngine, q: &Value) -> io::Result<Value> {
+    let blobs = q["blobs"]
+        .as_object()
+        .ok_or_else(|| io::Error::other("missing blobs"))?;
+    for (hash, encoded) in blobs {
+        let text = encoded
+            .as_str()
+            .ok_or_else(|| io::Error::other("invalid base64 blob"))?;
+        let bytes = STANDARD.decode(text).map_err(io::Error::other)?;
+        e.cas.put(hash, &bytes)?;
+    }
+    Ok(json!({"ok": true}))
 }
 
 fn read_boot_id() -> String {
@@ -131,7 +172,7 @@ fn main() -> io::Result<()> {
                     "{}",
                     json!({
                         "version": env!("CARGO_PKG_VERSION"),
-                        "capabilities": ["workspace_v2", "direct_rpc_v1", "baseline_overlay_v1","handoff_v1"]
+                        "capabilities": ["workspace_v2", "direct_rpc_v1", "baseline_overlay_v1", "handoff_v1", "blob_batch_v1"]
                     })
                 );
                 return Ok(());

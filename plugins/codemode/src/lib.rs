@@ -13,5 +13,7 @@ mod native;
 #[cfg(all(test, feature = "native"))]
 mod tests;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
+mod vfs_fallback;
+#[cfg(any(target_arch = "wasm32", feature = "native"))]
 #[cfg(feature = "native")]
 pub use native::CodeModeNativePlugin;

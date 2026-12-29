@@ -82,15 +82,9 @@ impl FakeHost {
                 "session_id": input["session_id"],
                 "runtime_id": "remote",
                 "state": "sleeping",
-                "can_sleep": false,
-                "can_pull_changes": true
+                "can_sleep": false
             })),
             (services::RUNTIMES, "remote_git_status") => Ok(self.get(&self.remote_status)),
-            (services::RUNTIMES, "pull_changes") => Ok(json!({
-                "applied_files": ["src/main.rs"],
-                "deleted_files": [],
-                "message": "Pulled 1 modified file"
-            })),
             (services::TIMER, "schedule" | "cancel_owner")
             | (services::KERNEL_CONTROL, "call_parallel") => self.handle_infra(service, method, input),
             _ => Err(HostError::new("unknown", "unknown call")),

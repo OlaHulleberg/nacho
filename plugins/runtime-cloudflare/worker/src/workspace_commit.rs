@@ -83,7 +83,6 @@ fn verify(
     session: &str,
     old: &Receipt,
     next: &Receipt,
-    uploads: Option<&std::collections::BTreeSet<String>>,
 ) -> Result<Files, KernelError> {
     let pending =
         read_kv::<Ack>(sql, PENDING, session)?.filter(|ack| ack.revision == next.revision);
@@ -96,8 +95,8 @@ fn verify(
         .filter(|p| !next.files.contains_key(*p))
         .cloned()
         .collect::<std::collections::BTreeSet<_>>();
-    if uploads.is_some_and(|paths| paths.iter().any(|p| !next.files.contains_key(p)))
-        || (uploads.is_none() && (old.revision != next.parent || deleted != next.deleted_files))
+    if old.revision != next.parent
+        || deleted != next.deleted_files
         || (!old.revision.is_empty() && old.project != next.project)
     {
         return Err(conflict(
@@ -110,7 +109,7 @@ fn verify(
         if !valid_path(path) || (after.is_some() && next.deleted_files.contains(path)) {
             return Err(conflict("Invalid workspace path"));
         }
-        if uploads.map_or(before == after, |paths| !paths.contains(path)) {
+        if before == after {
             continue;
         }
         if let Some(expected) = after {
@@ -186,15 +185,15 @@ fn publish(
     session: &str,
     commit: Commit,
     repo_id: Option<u64>,
-    owner: Option<UploadOwner<'_>>,
+    owner: UploadOwner<'_>,
 ) -> Result<(), KernelError> {
-    if let Some((db, _)) = &owner
-        && crate::workspace_broker::status(db, session)
-            .map_err(conflict)?
-            .owner_kind
-            != "isolate"
+    let (broker, modes) = owner;
+    if crate::workspace_broker::status(broker, session)
+        .map_err(conflict)?
+        .owner_kind
+        != "isolate"
     {
-        return Err(conflict("Workspace owner changed during upload"));
+        return Err(conflict("Workspace already hosted in cloud"));
     }
     let next = &commit.manifest;
     let old = receipt(sql, session)?.unwrap_or_default();
@@ -209,31 +208,8 @@ fn publish(
     if old == *next {
         return Ok(());
     }
-    if let Some((db, modes)) = owner {
-        if commit.upload_paths.is_some() {
-            return Err(conflict("Workspace owner changed"));
-        }
-        let mut files = verify(sql, session, &old, next, None)?;
-        for path in next
-            .deleted_files
-            .iter()
-            .chain(files.keys())
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            if let Some(text) =
-                crate::workspace_broker::overlay_text(db, session, &path).map_err(conflict)?
-                && content_stamp(old.files.get(&path)) != Some(Stamp::new(&text))
-                && files.get(&path) != Some(&text)
-            {
-                files.insert(
-                    format!(".nacho/conflicts/local/{}/{path}", js_sys::Date::now()),
-                    text,
-                );
-            }
-        }
-        crate::workspace_broker::upload(db, session, &files, next, &modes).map_err(conflict)?;
-    }
+    let files = verify(sql, session, &old, next)?;
+    crate::workspace_broker::upload(broker, session, &files, next, &modes).map_err(conflict)?;
     write_rows(
         sql,
         &[
@@ -271,53 +247,8 @@ fn upsert_binding(
     Ok(())
 }
 
-async fn apply_upload(
-    sql: &SqlStorage,
-    session: &str,
-    body: &Commit,
-    target: (&crate::exec_cf::CfExecRouterPlugin, &worker::Env, &str),
-) -> Result<bool, KernelError> {
-    let (exec, env, device) = target;
-    let state = crate::workspace_broker::status(&exec.broker, session).map_err(conflict)?;
-    if state.owner_kind == "isolate" {
-        return Ok(false);
-    }
-    let next = &body.manifest;
-    let old = receipt(sql, session)?.unwrap_or_default();
-    if old == *next {
-        return Ok(true);
-    }
-    if body
-        .revision(session)
-        .map_err(|e| conflict(e.to_string()))?
-        != next.revision
-    {
-        return Err(conflict("Invalid workspace revision"));
-    }
-    validate_binding(sql, session, body, &old)?;
-    let files = verify(sql, session, &old, next, body.upload_paths.as_ref())?;
-    let ctx = exec
-        .mounted_ctx()
-        .ok_or_else(|| conflict("workspace unavailable"))?;
-    let request = nacho_contracts::exec::ExecWorkspaceReq {
-        op: "commit".into(),
-        files,
-        deleted_files: next.deleted_files.iter().cloned().collect(),
-        ..Default::default()
-    };
-    crate::workspace_broker::owner_file(
-        &exec.broker,
-        (env, &ctx),
-        session,
-        &request,
-        Some((device, next)),
-    )
-    .await?;
-    Ok(true)
-}
-
 pub async fn commit(
-    target: (&crate::exec_cf::CfExecRouterPlugin, &worker::Env, &str),
+    target: (&crate::exec_cf::CfExecRouterPlugin, &worker::Env),
     state: &State,
     session: &str,
     body: Commit,
@@ -327,20 +258,20 @@ pub async fn commit(
     GitDb::from_sql(sql.clone())
         .initialize()
         .map_err(|error| conflict(error.message))?;
-    let remote = apply_upload(&sql, session, &body, target).await?;
-    let owner = if remote {
-        None
-    } else {
-        let modes =
-            crate::workspace_broker::upload_modes(&target.0.broker, target.1, session, &body)
-                .await?;
-        Some((&target.0.broker, modes))
-    };
+    if crate::workspace_broker::status(&target.0.broker, session)
+        .map_err(conflict)?
+        .owner_kind
+        != "isolate"
+    {
+        return Err(conflict("Workspace already hosted in cloud"));
+    }
+    let modes =
+        crate::workspace_broker::upload_modes(&target.0.broker, target.1, session, &body).await?;
     let mut failure = None;
     state
         .storage()
         .transaction_sync(|| {
-            publish(&sql, session, body, repo_id, owner).map_err(|error| {
+            publish(&sql, session, body, repo_id, (&target.0.broker, modes)).map_err(|error| {
                 let message = error.to_string();
                 failure = Some(error);
                 worker::Error::RustError(message)

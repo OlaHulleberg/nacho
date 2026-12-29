@@ -185,7 +185,7 @@ fn rerun_without_git_env() -> Result<bool, Box<dyn Error>> {
 }
 
 #[tokio::test]
-async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
+async fn dropped_batch_prevents_sync_and_retry_commits_once_forever()
 -> Result<(), Box<dyn Error>> {
     if rerun_without_git_env()? {
         return Ok(());
@@ -226,67 +226,20 @@ async fn dropped_batch_prevents_sync_and_retry_commits_then_tracks_deletion()
     );
     assert_eq!(server.lock().unwrap_or_else(|e| e.into_inner()).attempts, 3);
     fs::remove_file(temp.0.join("file 4"))?;
-    reset_thread_sync(&kernel, &key).await?;
+    fs::write(temp.0.join("file 0"), "changed locally")?;
     turn(&kernel).await?;
-    let next = receipt(&kernel, &key).await?;
-    assert_eq!(next["parent"], old["revision"]);
-    assert_eq!(next["deleted_files"], json!(["file 4"]));
     assert_eq!(
-        next,
+        old,
         server.lock().unwrap_or_else(|e| e.into_inner()).committed
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn journal_pull_backs_up_local_edit_before_applying_remote_changes()
--> Result<(), Box<dyn Error>> {
-    if rerun_without_git_env()? {
-        return Ok(());
-    }
-    let local = Temp::new()?;
-    let (kernel, _) = boot_full_kernel(None).await?;
-    let server = Server::default();
-    configure(&kernel, server.clone(), &local.0).await?;
-    fs::write(local.0.join("hello.txt"), "world")?;
-    fs::write(local.0.join("gone"), "remove")?;
-    fs::write(local.0.join("untouched"), "v1")?;
+    assert_eq!(server.lock().unwrap_or_else(|e| e.into_inner()).attempts, 3);
+    reset_thread_sync(&kernel, &key).await?;
     turn(&kernel).await?;
-    fs::write(local.0.join("hello.txt"), "local")?;
-    fs::write(local.0.join("untouched"), "v2")?;
-    fs::write(local.0.join("recreated"), "local")?;
-    server.lock().unwrap_or_else(|e| e.into_inner()).changes = json!({"full":false,"files":{"hello.txt":"remote","untouched":"v1"},"deleted_files":["gone","gone","recreated"],"cursor":[2,1]});
-    let _: Value = call_json(
-        &kernel,
-        RUNTIME,
-        "pull_changes",
-        &json!({"session_id":"ws"}),
-    )
-    .await?;
-    let backup = fs::read_dir(local.0.join(".nacho/conflicts/local"))?
-        .next()
-        .ok_or("missing conflict backup")??
-        .path();
-    assert_eq!(fs::read_to_string(backup.join("hello.txt"))?, "local");
-    assert_eq!(fs::read_to_string(local.0.join("hello.txt"))?, "remote");
-    assert!(!local.0.join("gone").exists());
-    assert_eq!(fs::read_to_string(local.0.join("untouched"))?, "v2");
-    assert_eq!(fs::read_to_string(local.0.join("recreated"))?, "local");
-    server.lock().unwrap_or_else(|e| e.into_inner()).changes =
-        json!({"full":false,"files":{"hello.txt":"updated"},"deleted_files":[],"cursor":[2,2]});
-    let _: Value = call_json(
-        &kernel,
-        RUNTIME,
-        "pull_changes",
-        &json!({"session_id":"ws"}),
-    )
-    .await?;
-    assert_eq!(fs::read_to_string(local.0.join("hello.txt"))?, "updated");
     assert_eq!(
-        fs::read_dir(local.0.join(".nacho/conflicts/local"))?.count(),
-        1
+        old,
+        server.lock().unwrap_or_else(|e| e.into_inner()).committed
     );
-    assert_eq!(fs::read_to_string(backup.join("hello.txt"))?, "local");
+    assert_eq!(server.lock().unwrap_or_else(|e| e.into_inner()).attempts, 3);
     Ok(())
 }
 

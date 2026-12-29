@@ -48,24 +48,29 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
     .await;
 
     let revision = inventory::operations(host).await;
-    *host.live().view() = crate::live::View {
-        launch_revision: revision["revision"].as_str().map(str::to_owned),
-        ..Default::default()
-    };
+    host.live()
+        .set_launch_revision(revision["revision"].as_str().map(str::to_owned));
     schedule::start(host).await;
     let env = state::fetch_env(host).await;
-    let mounted = state::change(host, |st| {
-        st.last_env = env;
-        if st.available.as_ref().is_some_and(|upd| {
-            st.last_env.as_ref().is_none_or(|env| {
-                upd.version == env.current_version || upd.current_version != env.current_version
-            })
-        }) {
-            st.available = None;
+    let auto_update = match state::load(host).await {
+        Ok(mut st) => {
+            let before = st.clone();
+            st.last_env = env;
+            if st.available.as_ref().is_some_and(|upd| {
+                st.last_env.as_ref().is_none_or(|env| {
+                    upd.version == env.current_version || upd.current_version != env.current_version
+                })
+            }) {
+                st.available = None;
+            }
+            if st != before {
+                let _ = state::save(host, &st).await;
+            }
+            st.auto_update
         }
-    })
-    .await;
-    let inventory = if mounted.is_ok_and(|st| st.auto_update) {
+        Err(_) => false,
+    };
+    let inventory = if auto_update {
         Some(managed::list(host, true, None).await)
     } else {
         None

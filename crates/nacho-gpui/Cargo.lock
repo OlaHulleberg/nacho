@@ -4921,7 +4921,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-app-updater"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -4973,7 +4973,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "gloo-timers",
  "nacho-contracts",
@@ -5351,7 +5351,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.88"
+version = "0.1.89"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5383,7 +5383,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-registry"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5394,7 +5394,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",
@@ -5487,7 +5487,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.92"
+version = "0.1.93"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -5554,7 +5554,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.27"
+version = "0.1.28"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

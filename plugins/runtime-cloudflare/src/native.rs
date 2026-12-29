@@ -345,7 +345,7 @@ impl RuntimeCloudflareNativePlugin {
 fn session_for_invalidation(method: &str, value: &Value) -> Option<String> {
     if !matches!(
         method,
-        "run_turn" | "resume" | "sleep_compute" | "pull_changes"
+        "run_turn" | "resume" | "sleep_compute"
     ) {
         return None;
     }

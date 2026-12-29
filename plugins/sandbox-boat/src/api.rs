@@ -491,7 +491,6 @@ async fn status<H: Host>(host: &H, req: SandboxSessionReq) -> Result<Value, Host
             instance_size: Some(machine_spec(machine).0.to_owned()),
             detail: Some(format!("Boat VM {} waking", session.sandbox_id)),
             can_sleep: true,
-            can_pull_changes: true,
         }
     } else {
         sleeping_status(&req.session_id, machine)
@@ -729,7 +728,6 @@ fn awake_status(
             cfg.ttl_seconds / 60
         )),
         can_sleep: true,
-        can_pull_changes: true,
     }
 }
 
@@ -742,7 +740,6 @@ fn sleeping_status(session_id: &str, machine_type: &str) -> ComputeStatus {
         instance_size: Some(machine_spec(machine_type).0.to_owned()),
         detail: Some("Boat VM stopped ($0 compute while stopped)".to_owned()),
         can_sleep: false,
-        can_pull_changes: true,
     }
 }
 

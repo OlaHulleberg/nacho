@@ -238,7 +238,6 @@ fn optimistic_compute(session_id: &str) -> ComputeStatus {
         instance_size: None,
         detail: Some("Checking remote sandbox...".to_owned()),
         can_sleep: false,
-        can_pull_changes: true,
     }
 }
 

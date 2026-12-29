@@ -1,7 +1,7 @@
 use nacho_contracts::projects::{GitDiffRes, GitStatusRes};
 use nacho_contracts::runtime::{
-    ComputeSessionReq, ComputeState, ComputeStatus, ListRuntimesRes, PullChangesRes,
-    RemoteGitDiffReq, RuntimeTarget,
+    ComputeSessionReq, ComputeState, ComputeStatus, ListRuntimesRes, RemoteGitDiffReq,
+    RuntimeTarget,
 };
 use nacho_contracts::sandbox::SandboxSessionReq;
 use nacho_contracts::services;
@@ -40,16 +40,6 @@ pub(crate) async fn sleep<H: Host>(
     call_json(host, services::RUNTIMES, "sleep_compute", &req).await
 }
 
-pub(crate) async fn pull_changes<H: Host>(
-    host: &H,
-    session_id: &str,
-) -> Result<PullChangesRes, HostError> {
-    let req = ComputeSessionReq {
-        session_id: session_id.to_owned(),
-    };
-    call_json(host, services::RUNTIMES, "pull_changes", &req).await
-}
-
 pub(crate) async fn remote_git_status_live<H: Host>(host: &H, session_id: &str) -> GitStatusRes {
     let req = ComputeSessionReq {
         session_id: session_id.to_owned(),
@@ -81,16 +71,15 @@ pub(crate) async fn section<H: Host>(
     host: &H,
     session_id: Option<&str>,
     status: &ComputeStatus,
-    remote_dirty: usize,
 ) -> Option<UiNode> {
     let session_id = session_id?;
     if is_active(status) {
-        return Some(container_row(status, remote_dirty, false));
+        return Some(container_row(status, false));
     }
     if status.state == ComputeState::None
         && let Some(sandbox) = active_sandbox(host, session_id).await
     {
-        return Some(container_row(&sandbox, 0, true));
+        return Some(container_row(&sandbox, true));
     }
     if !command_running(host, session_id).await {
         return None;
@@ -183,26 +172,7 @@ fn runtime_row(target: &RuntimeTarget) -> UiNode {
     }
 }
 
-pub(crate) fn pending_changes(status: &ComputeStatus, remote_dirty: usize) -> Option<UiNode> {
-    if is_active(status) || !status.can_pull_changes || remote_dirty == 0 {
-        return None;
-    }
-    Some(nodes::boxed(
-        nodes::row_style(),
-        vec![
-            nodes::row(
-                7,
-                vec![
-                    nodes::icon("cloud", 15, UiTone::Muted),
-                    nodes::text("Cloud changes", TextSize::Xs, UiTone::Muted),
-                ],
-            ),
-            pull_action(status),
-        ],
-    ))
-}
-
-fn container_row(status: &ComputeStatus, remote_dirty: usize, sandbox: bool) -> UiNode {
+fn container_row(status: &ComputeStatus, sandbox: bool) -> UiNode {
     let name = if sandbox { "Sandbox" } else { "Container" };
     let (state, tone) = if status.state == ComputeState::Awake {
         ("Awake", UiTone::Success)
@@ -218,7 +188,7 @@ fn container_row(status: &ComputeStatus, remote_dirty: usize, sandbox: bool) -> 
         },
         nodes::text(state, TextSize::Xs, tone),
     ];
-    let actions = section_actions(status, remote_dirty, sandbox);
+    let actions = section_actions(status, sandbox);
     let controls = (!actions.is_empty()).then(|| nodes::boxed(nodes::inline_style(4), actions));
     let mut children = vec![nodes::summary_header(title, controls)];
     if let Some(size) = status.instance_size.as_deref().filter(|s| !s.is_empty()) {
@@ -238,21 +208,8 @@ fn container_row(status: &ComputeStatus, remote_dirty: usize, sandbox: bool) -> 
     )
 }
 
-fn pull_action(status: &ComputeStatus) -> UiNode {
-    Action::new("compute-pull-changes", SERVICE, "pull_changes")
-        .icon("download")
-        .label("Pull")
-        .tooltip("Pull remote changes to local workspace")
-        .variant(ButtonVariant::Ghost)
-        .payload(json!({ "session_id": &status.session_id }))
-        .build()
-}
-
-fn section_actions(status: &ComputeStatus, remote_dirty: usize, sandbox: bool) -> Vec<UiNode> {
+fn section_actions(status: &ComputeStatus, sandbox: bool) -> Vec<UiNode> {
     let mut actions = Vec::new();
-    if status.can_pull_changes && remote_dirty > 0 {
-        actions.push(pull_action(status));
-    }
     if status.can_sleep {
         actions.push(
             Action::new("compute-sleep", SERVICE, "sleep_compute")
