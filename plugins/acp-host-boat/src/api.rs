@@ -1,9 +1,7 @@
 use nacho_boat_client::{
     Connection,
     cloud::{Pool, ProbeMode},
-    http::{
-        boat_json, is_stopping_conflict_error, is_vm_in_use_error, resume_sandbox, stop_sandbox,
-    },
+    http::{is_stopping_conflict_error, is_vm_in_use_error, resume_sandbox, stop_sandbox},
     lease::now_epoch_ms,
     ownership::{ResumeBoundReq, Scope},
 };
@@ -13,14 +11,13 @@ use nacho_contracts::acp_remote::{
     AcpActionButton, AcpConfigField, AcpHostDescriptor, AcpHostEndpoint, AcpHostKind,
     AcpHostReadiness, EnsureAcpEndpointReq, RegisterAcpHostReq,
 };
-use nacho_contracts::http::{HttpRequest, HttpResponse};
 use nacho_contracts::services;
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::lease::{self, EnsureLeaseReq, LeaseGrant, LeasePolicy, LeaseRunCtx, SandboxRecord};
 use crate::manifest::{
     CONFIG_KEY, DEFAULT_MACHINE_TYPE, DEFAULT_PROXY_PORT, HOST_ID, ID, NAMESPACE, SERVICE,
@@ -30,6 +27,7 @@ mod backups;
 mod managed;
 mod onboarding;
 use crate::provision;
+use crate::route::{self, ProbeOutcome, VerifyRouteCtx};
 use crate::store;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,11 +325,6 @@ async fn refresh_registration<H: Host>(host: &H) -> Result<Value, HostError> {
 
 const HOT_ENDPOINT_TRUST_MS: u64 = 25_000;
 pub(crate) const MIN_PROXY_IDLE_SECS: u64 = 360;
-const FAST_PROBE_WINDOW_MS: u64 = 2_500;
-const FAST_PROBE_RETRY_MS: u64 = 150;
-const FAST_PROBE_MAX_ATTEMPTS: u64 = 5;
-const DEFAULT_PROBE_TIMEOUT_MS: u64 = 4_000;
-const FAST_PROBE_ATTEMPT_TIMEOUT_MS: u64 = 1_500;
 
 pub(crate) fn proxy_idle_secs(idle_secs: u64, op_ttl_secs: u64) -> u64 {
     idle_secs.max(op_ttl_secs).max(MIN_PROXY_IDLE_SECS)
@@ -396,12 +389,6 @@ enum CachedEndpointCheck {
         probe_failed: bool,
     },
     Miss,
-}
-
-enum ProbeResult {
-    Matched(provision::Identity),
-    Mismatch,
-    Unavailable,
 }
 
 struct ProvisionCtx<'a> {
@@ -546,7 +533,7 @@ async fn active_proxy<'a, H: Host>(
     let now = now_epoch_ms();
     let (record_res, probe) = lease::race_guard(
         get_sandbox_record(host, cfg, &state.sandbox_id),
-        probe_url(host, cfg, url),
+        route::probe_url(host, cfg, url),
         |res| {
             matches!(
                 res,
@@ -650,7 +637,7 @@ async fn finish_direct_resume<H: Host>(
     };
     report_status(host, cfg, ctx.session_id, "Connecting to Boat.dev...").await;
     let probed = lease::run_with_lease_renewal(host, cfg, &mut lease_ctx, async {
-        Ok(probe_cached_after_wake(host, cfg, url, expected, ctx.policy).await)
+        Ok(route::probe_cached_after_wake(host, cfg, url, expected, ctx.policy).await)
     })
     .await?;
     let Some(identity) = probed else {
@@ -704,7 +691,7 @@ async fn fetch_record_with_optional_probe<H: Host>(
     ctx: &CachedEndpointCtx<'_>,
     url: &str,
     now: u64,
-) -> Result<(Option<SandboxRecord>, Option<ProbeResult>), HostError> {
+) -> Result<(Option<SandboxRecord>, Option<ProbeOutcome>), HostError> {
     let state = ctx.state;
     let can_parallel_probe = state.identity.as_ref().is_some_and(|identity| {
         !ctx.release.is_some_and(|next| next.advances(identity))
@@ -718,7 +705,7 @@ async fn fetch_record_with_optional_probe<H: Host>(
     }
     let (record_res, probe) = lease::race_guard(
         get_sandbox_record(host, cfg, &state.sandbox_id),
-        probe_url_detail(host, cfg, url, DEFAULT_PROBE_TIMEOUT_MS),
+        route::probe_url_detail(host, cfg, url, route::DEFAULT_PROBE_TIMEOUT_MS),
         |res| {
             matches!(
                 res,
@@ -776,9 +763,9 @@ async fn try_active_cached_endpoint<H: Host>(
     }
     let probe = match prefetched_probe {
         Some(res) => res,
-        None => probe_url_detail(host, cfg, url, DEFAULT_PROBE_TIMEOUT_MS).await,
+        None => route::probe_url_detail(host, cfg, url, route::DEFAULT_PROBE_TIMEOUT_MS).await,
     };
-    let ProbeResult::Matched(live) = probe else {
+    let ProbeOutcome::Matched(live) = probe else {
         return Ok(CachedEndpointCheck::NeedsWake {
             record,
             probe_failed: true,
@@ -840,88 +827,6 @@ async fn finish_active_cached_endpoint<H: Host>(
     Ok(build_endpoint(cfg, url.to_owned()))
 }
 
-async fn probe_url_detail<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    base_url: &str,
-    timeout_ms: u64,
-) -> ProbeResult {
-    let token = cfg.proxy_token.trim();
-    let local = base_url
-        .strip_prefix("http://127.0.0.1:")
-        .and_then(|s| s.split('/').next()?.parse::<u16>().ok())
-        .is_some();
-    if token.is_empty() || !(base_url.starts_with("https://") || local) {
-        return ProbeResult::Unavailable;
-    }
-    let url = format!("{}/health", base_url.trim_end_matches('/'));
-    let headers = BTreeMap::from([("authorization".to_owned(), format!("Bearer {token}"))]);
-    let req = HttpRequest {
-        method: "GET".to_owned(),
-        url,
-        headers,
-        body: None,
-        timeout_ms: Some(timeout_ms),
-    };
-    let Ok(resp) = call_json::<_, _, HttpResponse>(host, services::HTTP, "request", &req).await
-    else {
-        return ProbeResult::Unavailable;
-    };
-    if resp.status != 200 {
-        return ProbeResult::Unavailable;
-    }
-    match provision::Identity::parse(&resp.body) {
-        Some(id) => ProbeResult::Matched(id),
-        None => ProbeResult::Mismatch,
-    }
-}
-
-async fn probe_url<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    base_url: &str,
-) -> Option<provision::Identity> {
-    probe_url_with_timeout(host, cfg, base_url, DEFAULT_PROBE_TIMEOUT_MS).await
-}
-
-async fn probe_url_with_timeout<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    base_url: &str,
-    timeout_ms: u64,
-) -> Option<provision::Identity> {
-    match probe_url_detail(host, cfg, base_url, timeout_ms).await {
-        ProbeResult::Matched(id) => Some(id),
-        ProbeResult::Mismatch | ProbeResult::Unavailable => None,
-    }
-}
-
-async fn probe_cached_after_wake<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    base_url: &str,
-    expected: &provision::Identity,
-    policy: &LeasePolicy,
-) -> Option<provision::Identity> {
-    let started_ms = now_epoch_ms();
-    let base_delay_ms = policy.ready_poll_interval_ms.clamp(1, FAST_PROBE_RETRY_MS);
-    for attempt in 0..FAST_PROBE_MAX_ATTEMPTS {
-        match probe_url_detail(host, cfg, base_url, FAST_PROBE_ATTEMPT_TIMEOUT_MS).await {
-            ProbeResult::Matched(live) if &live == expected => return Some(live),
-            ProbeResult::Matched(_) | ProbeResult::Mismatch => return None,
-            ProbeResult::Unavailable => {}
-        }
-        let elapsed = now_epoch_ms().saturating_sub(started_ms);
-        if attempt + 1 >= FAST_PROBE_MAX_ATTEMPTS || elapsed >= FAST_PROBE_WINDOW_MS {
-            return None;
-        }
-        let remaining = FAST_PROBE_WINDOW_MS.saturating_sub(elapsed);
-        let delay = lease::poll_backoff_ms(base_delay_ms, attempt).min(remaining);
-        lease::sleep_ms(delay).await;
-    }
-    None
-}
-
 fn build_endpoint(cfg: &BoatAcpConfig, hosted_url: String) -> AcpHostEndpoint {
     let mut headers = BTreeMap::new();
     if !cfg.proxy_token.trim().is_empty() {
@@ -948,23 +853,33 @@ async fn deploy_and_expose_proxy<H: Host>(
     if let Some(existing_url) = cached_url {
         let identity = ensure_proxy_with_recovery(host, cfg, opts, lease_ctx).await?;
         report_status(host, cfg, opts.session_id, "Connecting to Boat.dev...").await;
-        if probe_url(host, cfg, &existing_url).await.as_ref() == Some(&identity) {
+        if route::probe_url(host, cfg, &existing_url).await.as_ref() == Some(&identity) {
             return Ok((identity, existing_url));
         }
-        let fresh_url = expose_proxy_port(host, cfg, opts.sandbox_id).await?;
-        verify_hosted_route(host, cfg, &fresh_url, &identity).await?;
-        return Ok((identity, fresh_url));
+        let fresh_url = route::expose_proxy_port(host, cfg, opts.sandbox_id).await?;
+        let verify = VerifyRouteCtx {
+            sandbox_id: opts.sandbox_id,
+            initial_url: fresh_url,
+            expected: &identity,
+        };
+        let verified_url = route::verify_hosted_route(host, cfg, verify, lease_ctx).await?;
+        return Ok((identity, verified_url));
     }
     let (identity_res, url_res) = lease::join_both(
         ensure_proxy_with_recovery(host, cfg, opts, lease_ctx),
-        expose_proxy_port(host, cfg, opts.sandbox_id),
+        route::expose_proxy_port(host, cfg, opts.sandbox_id),
     )
     .await;
     let identity = identity_res?;
     let fresh_url = url_res?;
     report_status(host, cfg, opts.session_id, "Connecting to Boat.dev...").await;
-    verify_hosted_route(host, cfg, &fresh_url, &identity).await?;
-    Ok((identity, fresh_url))
+    let verify = VerifyRouteCtx {
+        sandbox_id: opts.sandbox_id,
+        initial_url: fresh_url,
+        expected: &identity,
+    };
+    let verified_url = route::verify_hosted_route(host, cfg, verify, lease_ctx).await?;
+    Ok((identity, verified_url))
 }
 
 async fn provision_and_expose<H: Host>(
@@ -1015,21 +930,6 @@ async fn provision_and_expose<H: Host>(
     encode(&build_endpoint(cfg, hosted_url))
 }
 
-async fn verify_hosted_route<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    hosted_url: &str,
-    identity: &provision::Identity,
-) -> Result<(), HostError> {
-    if probe_url(host, cfg, hosted_url).await.as_ref() != Some(identity) {
-        return Err(HostError::new(
-            "boat_acp_route",
-            "Hosted proxy identity did not match authenticated loopback health",
-        ));
-    }
-    Ok(())
-}
-
 async fn try_fast_wake_endpoint<H: Host>(
     host: &H,
     cfg: &BoatAcpConfig,
@@ -1063,7 +963,7 @@ async fn try_fast_wake_endpoint<H: Host>(
     }
     report_status(host, cfg, ctx.session_id, "Connecting to Boat.dev...").await;
     let probed = lease::run_with_lease_renewal(host, cfg, lease_ctx, async {
-        Ok(probe_cached_after_wake(host, cfg, url, expected, &ctx.policy).await)
+        Ok(route::probe_cached_after_wake(host, cfg, url, expected, &ctx.policy).await)
     })
     .await?;
     let Some(identity) = probed else {
@@ -1321,26 +1221,6 @@ async fn ensure_vm_running_with_lease<H: Host>(
     )
     .await?;
     Ok((sandbox_id, grant))
-}
-
-async fn expose_proxy_port<H: Host>(
-    host: &H,
-    cfg: &BoatAcpConfig,
-    sandbox_id: &str,
-) -> Result<String, HostError> {
-    let path = format!("/sandboxes/{sandbox_id}/host");
-    let body = json!({
-        "port": cfg.proxy_port,
-        "public": true,
-        "localhost": true,
-        "title": "Nacho ACP Proxy",
-    });
-    let res = boat_json(host, cfg, "POST", &path, Some(body)).await?;
-    res.get("url")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| HostError::new("boat_acp", "Boat /host did not return an HTTPS url"))
 }
 
 async fn sleep<H: Host>(host: &H) -> Result<Value, HostError> {

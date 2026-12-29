@@ -31,6 +31,7 @@ struct FakeHost {
     created_count: Mutex<usize>,
     fail_first_cmd_504: Mutex<bool>,
     health_override: Mutex<Option<Value>>,
+    health_responses: Mutex<Vec<Result<HttpResponse, HostError>>>,
     last_health_timeout_ms: Mutex<Option<u64>>,
     last_boat_timeout_ms: Mutex<Option<u64>>,
     vm_commands: Mutex<Vec<String>>,
@@ -58,6 +59,19 @@ impl FakeHost {
         *self.health_calls.lock().unwrap() += 1;
         *self.last_health_timeout_ms.lock().unwrap() = req.timeout_ms;
         assert!(req.headers["authorization"].starts_with("Bearer "));
+        if let Some(next) = {
+            let mut queue = self.health_responses.lock().unwrap();
+            if queue.is_empty() {
+                None
+            } else {
+                Some(queue.remove(0))
+            }
+        } {
+            return match next {
+                Ok(resp) => encode(&resp),
+                Err(err) => Err(err),
+            };
+        }
         if req.url.contains("stale.on.boat.dev") {
             return Err(HostError::new("http", "operation timed out"));
         }
@@ -403,11 +417,118 @@ fn hosted_route_must_match_verified_loopback_even_in_hot_cache() {
             json!("other")
         };
         *host.health_override.lock().unwrap() = Some(mismatch);
-        assert_eq!(ensure(false).unwrap_err().code, "boat_acp_route");
+        let err = ensure(false).unwrap_err();
+        assert_eq!(err.code, "boat_acp_route");
+        assert!(err.message.contains("did not match authenticated loopback health"));
         *host.health_override.lock().unwrap() = Some(json!({"ok":true, "proxy_api":17}));
-        assert_eq!(ensure(false).unwrap_err().code, "boat_acp_route");
+        let unauth = ensure(false).unwrap_err();
+        assert_eq!(unauth.code, "boat_acp_route");
+        assert!(unauth.message.contains("unauthenticated health"));
         assert_eq!(ensure(true).unwrap_err().code, "boat_acp_route");
     }
+}
+
+fn configure_fast_route_policy(host: &FakeHost, ready_timeout_ms: u64) {
+    let key = (
+        crate::manifest::NAMESPACE.to_owned(),
+        crate::manifest::CONFIG_KEY.to_owned(),
+    );
+    host.kv.lock().unwrap().insert(
+        key,
+        json!({
+            "api_key": "boat_test_key",
+            "ready_poll_interval_ms": 5,
+            "ready_timeout_ms": ready_timeout_ms,
+        }),
+    );
+}
+
+#[test]
+fn hosted_route_verification_retries_transient_propagation_and_recovers() {
+    let host = FakeHost::default();
+    configure_fast_route_policy(&host, 500);
+    block_on(api::mount(&host)).unwrap();
+    *host.health_responses.lock().unwrap() = vec![
+        Ok(HttpResponse {
+            status: 404,
+            headers: BTreeMap::new(),
+            body: "not found".to_owned(),
+        }),
+        Ok(HttpResponse {
+            status: 502,
+            headers: BTreeMap::new(),
+            body: "bad gateway".to_owned(),
+        }),
+        Err(HostError::new("http", "connection reset")),
+    ];
+    let endpoint = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "ensure_endpoint",
+        json!({"session_id":"s1","idle_timeout_secs":60,"force_refresh":false}),
+    ))
+    .unwrap();
+    assert_eq!(
+        endpoint["endpoint_url"].as_str(),
+        Some("https://bx-acp-1-7430.on.boat.dev")
+    );
+    assert_eq!(*host.health_calls.lock().unwrap(), 4);
+}
+
+#[test]
+fn hosted_route_verification_reports_status_and_reexposes_when_route_stays_unavailable() {
+    let host = FakeHost::default();
+    configure_fast_route_policy(&host, 60);
+    block_on(api::mount(&host)).unwrap();
+    *host.health_responses.lock().unwrap() = (0..32)
+        .map(|_| {
+            Ok(HttpResponse {
+                status: 404,
+                headers: BTreeMap::new(),
+                body: "not found".to_owned(),
+            })
+        })
+        .collect();
+    let err = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "ensure_endpoint",
+        json!({"session_id":"s1","idle_timeout_secs":60,"force_refresh":false}),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "boat_acp_route");
+    assert!(err.message.contains("HTTP 404"));
+    assert!(err.message.contains("not found"));
+    let host_calls = host
+        .http_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, url, _)| method == "POST" && url.ends_with("/host"))
+        .count();
+    assert!(host_calls >= 2);
+}
+
+#[test]
+fn hosted_route_verification_fails_fast_on_non_transient_http_status() {
+    let host = FakeHost::default();
+    configure_fast_route_policy(&host, 500);
+    block_on(api::mount(&host)).unwrap();
+    *host.health_responses.lock().unwrap() = vec![Ok(HttpResponse {
+        status: 403,
+        headers: BTreeMap::new(),
+        body: "forbidden".to_owned(),
+    })];
+    let err = block_on(api::dispatch(
+        &host,
+        SERVICE,
+        "ensure_endpoint",
+        json!({"session_id":"s1","idle_timeout_secs":60,"force_refresh":false}),
+    ))
+    .unwrap_err();
+    assert_eq!(err.code, "boat_acp_route");
+    assert!(err.message.contains("HTTP 403"));
+    assert_eq!(*host.health_calls.lock().unwrap(), 1);
 }
 
 #[cfg(all(feature = "native", target_os = "linux"))]
