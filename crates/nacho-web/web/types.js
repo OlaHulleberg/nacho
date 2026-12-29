@@ -42,6 +42,7 @@
  *   label_handoff?: {target_id: string, duration_ms: number},
  *   key?: string, layout_transition?: {duration_ms: number, on_action?: string}, submit_preview?: SubmitPreview,
  *   compact_pane?: { primary_selection?: string },
+ *   session_actions?: boolean | null,
  *   action_preview?: { kind: "navigate", on: ActionMatch[], placeholder: UiNode } | { kind: "choice", group?: string, alternate: UiNode }
  *     | { kind: "replace", on: ActionMatch[], replacement: UiNode }
  *     | { kind: "segments", selected: ButtonVariant, unselected: ButtonVariant }

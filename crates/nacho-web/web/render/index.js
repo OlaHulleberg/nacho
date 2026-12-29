@@ -428,11 +428,16 @@ function renderVariant(node, ctx) {
   }
 }
 
+/** @param {UiNode} node */
+function isEmptySessionSlot(node) {
+  return node.type === "box" && node.style?.session_actions === true && (node.children?.length ?? 0) === 0;
+}
+
 /**
  * @param {UiNode[] | undefined} nodes
  * @param {RenderCtx} ctx
  * @returns {VChild[]}
  */
 export function renderChildren(nodes, ctx) {
-  return (nodes ?? []).map((node) => renderNode(node, ctx));
+  return (nodes ?? []).filter((node) => !isEmptySessionSlot(node)).map((node) => renderNode(node, ctx));
 }
