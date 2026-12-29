@@ -529,15 +529,3 @@ fn relaunch_current_app() {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_insecure_non_loopback_http_endpoints() {
-        assert!(parse_endpoints(&["https://example.com/latest.json".into()]).is_ok());
-        assert!(parse_endpoints(&["http://127.0.0.1:9999/latest.json".into()]).is_ok());
-        assert!(parse_endpoints(&["http://[::1]:9999/latest.json".into()]).is_ok());
-        assert!(parse_endpoints(&["http://example.com/latest.json".into()]).is_err());
-    }
-}

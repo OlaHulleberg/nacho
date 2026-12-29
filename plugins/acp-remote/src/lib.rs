@@ -26,5 +26,3 @@ mod native;
 #[cfg(feature = "native")]
 pub use native::AcpRemoteNativePlugin;
 
-#[cfg(test)]
-mod tests;

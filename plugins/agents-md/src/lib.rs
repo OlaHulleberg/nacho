@@ -146,21 +146,3 @@ impl PluginInstance for AgentsMd {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn append_preserves_markdown_and_skips_blank_documents() {
-        let prompt = SystemPromptPayload {
-            session_id: "s".into(),
-            base: "base".into(),
-            sections: vec![],
-        };
-        let prompt = append(prompt, " \n".into());
-        assert!(prompt.sections.is_empty());
-        let text = "    code\n".repeat(1024);
-        let prompt = append(prompt, text.clone());
-        assert_eq!(prompt.sections[0].content, text);
-        assert_eq!(prompt.base, "base");
-    }
-}

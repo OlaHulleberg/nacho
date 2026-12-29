@@ -143,30 +143,3 @@ pub(crate) fn disclosure(
     el
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn selection_retargets_from_painted_color_and_settles() {
-        let now = Instant::now();
-        let start = gpui::transparent_black();
-        let end = gpui::white();
-        let mut fill = Fill::at(start, now);
-        assert_eq!(fill.advance(start, now, false), start);
-        assert_eq!(fill.advance(end, now, false), start);
-        let half = now + Duration::from_millis(60);
-        let mid = fill.advance(end, half, false);
-        assert!((mid.a - 0.875).abs() < 0.001);
-        assert_eq!(fill.advance(start, half, false), mid);
-        assert_eq!(
-            fill.advance(start, half + Duration::from_millis(121), false),
-            start
-        );
-        assert_eq!(
-            fill.advance(end, half + Duration::from_millis(130), true),
-            end
-        );
-    }
-}

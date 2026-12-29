@@ -18,8 +18,5 @@ serde_json = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-[dev-dependencies]
-tokio = { workspace = true }
-
 [lints]
 workspace = true

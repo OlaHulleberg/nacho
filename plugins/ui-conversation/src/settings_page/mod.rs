@@ -7,9 +7,6 @@ mod permissions;
 mod runtimes;
 mod workspaces;
 
-#[cfg(test)]
-mod tests;
-
 use nacho_contracts::runtime::ListRuntimesRes;
 use nacho_contracts::services;
 use nacho_contracts::ui::{

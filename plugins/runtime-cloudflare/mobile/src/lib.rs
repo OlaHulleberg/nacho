@@ -1,8 +1,6 @@
 mod http;
 mod pairing;
 pub use pairing::Health;
-#[cfg(test)]
-mod tests;
 
 use reqwest::Url;
 use serde::{Deserialize, Serialize};

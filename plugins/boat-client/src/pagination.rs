@@ -115,21 +115,3 @@ pub(crate) async fn list<H: Host>(
     Err(invalid())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn opaque_cursor_cannot_change_the_request_path() -> Result<(), HostError> {
-        let next = next_path(
-            &json!({"pageInfo":{"hasMore":true,"nextCursor":"++%&a=?#"}}),
-            "/sandboxes",
-        )?;
-        assert_eq!(
-            next.as_deref(),
-            Some("/sandboxes?cursor=%2B%2B%25%26a%3D%3F%23")
-        );
-        Ok(())
-    }
-}

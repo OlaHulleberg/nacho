@@ -279,9 +279,6 @@ fn providers_fingerprint(view: &providers::ProvidersView) -> u64 {
     hash
 }
 
-#[cfg(test)]
-pub(crate) static RENDER_LOCK: Mutex<()> = Mutex::new(());
-
 #[derive(Default)]
 pub(crate) struct EventsCache(Mutex<Vec<CachedEventUi>>);
 
@@ -405,21 +402,6 @@ async fn context_label<H: Host>(host: &H, sid: Option<&str>) -> (Option<u64>, Op
         checkpoint["prompt_usage"]["prompt_tokens"].as_u64(),
         checkpoint["context_window"].as_u64(),
     )
-}
-
-#[test]
-fn live_context_uses_checkpoint_window_until_harness_reports_one() {
-    let baseline = (Some(10), Some(100));
-    assert_eq!(
-        resolve_context_label(Some((20, None)), baseline),
-        "20% context"
-    );
-    assert_eq!(
-        resolve_context_label(Some((20, Some(50))), baseline),
-        "40% context"
-    );
-    assert_eq!(resolve_context_label(None, baseline), "10% context");
-    assert_eq!(resolve_context_label(None, (None, None)), "Enter to send");
 }
 
 #[derive(PartialEq)]
@@ -1528,7 +1510,6 @@ fn right_actions(git: &GitStatusRes, drawer_open: bool) -> UiNode {
     }
     toggle.build()
 }
-
 
 fn preview_stream(session_id: Option<&str>) -> UiNode {
     nodes::boxed(

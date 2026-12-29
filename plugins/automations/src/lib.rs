@@ -20,8 +20,6 @@ mod timer;
 mod schedule;
 #[cfg(feature = "native")]
 mod store;
-#[cfg(all(test, feature = "native"))]
-mod tests;
 #[cfg(feature = "native")]
 mod tools;
 

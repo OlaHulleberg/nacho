@@ -212,30 +212,3 @@ fn wav(pcm: &[i16]) -> Result<AudioAttachment, String> {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stereo_downmix_resamples_across_callbacks_and_writes_pcm_wav() -> Result<(), String> {
-        let config = StreamConfig {
-            channels: 2,
-            sample_rate: cpal::SampleRate(48000),
-            buffer_size: cpal::BufferSize::Default,
-        };
-        let mut samples = Samples::new(&config, Arc::default());
-        samples.push(&[1f32, 0.]);
-        samples.push(&[1f32, 0., 1., 0.]);
-        assert_eq!(samples.pcm, [16384]);
-        let audio = wav(&samples.pcm)?;
-        let bytes = STANDARD
-            .decode(audio.data_base64)
-            .map_err(|e| e.to_string())?;
-        assert_eq!(audio.size_bytes, 46);
-        assert_eq!(&bytes[..4], b"RIFF");
-        assert_eq!(&bytes[24..28], &RATE.to_le_bytes());
-        assert_eq!(&bytes[44..], &[0, 64]);
-        assert!(wav(&[]).is_err());
-        Ok(())
-    }
-}

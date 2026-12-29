@@ -21,9 +21,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["rt", "sync", "time"] }
 whisper-rs = "0.16"
 
-[dev-dependencies]
-tokio = { version = "1", features = ["macros"] }
-
 [lints.clippy]
 cognitive_complexity = "deny"
 too_many_lines = "deny"

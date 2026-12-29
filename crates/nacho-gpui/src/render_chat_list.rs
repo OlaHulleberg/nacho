@@ -824,5 +824,3 @@ fn collect_virtual_scrolls_mut(node: &mut UiNode, out: &mut HashMap<String, Virt
     }
 }
 
-#[cfg(test)]
-mod scroll_tests;

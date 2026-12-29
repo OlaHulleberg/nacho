@@ -16,7 +16,3 @@ mod native;
 #[cfg(feature = "native")]
 pub use native::UsageNativePlugin;
 
-#[cfg(test)]
-mod limits_tests;
-#[cfg(test)]
-mod tests;

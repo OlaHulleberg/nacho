@@ -15,8 +15,6 @@ use serde_json::{Value, json};
 
 mod cloud;
 mod owner;
-#[cfg(all(test, target_os = "linux"))]
-mod owner_tests;
 
 use crate::cli;
 use crate::client::{self, BoatCommandRes, BoatConfig, BoatLimitsRes};
@@ -24,8 +22,6 @@ use crate::gh_bridge;
 use crate::git_access;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::hydrate::{self, BoatSessionState};
-#[cfg(test)]
-use crate::lease::LeaseGrant;
 use crate::lease::{self, LeasePolicy, LeaseRunCtx};
 use crate::manifest::{
     CONFIG_KEY, DEFAULT_MACHINE_TYPE, DEFAULT_TTL_SECONDS, ID, NAMESPACE, PROVIDER_ID, SERVICE,

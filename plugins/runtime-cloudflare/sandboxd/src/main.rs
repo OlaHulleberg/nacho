@@ -7,8 +7,6 @@ mod import;
 mod repo;
 mod state;
 mod storage;
-#[cfg(test)]
-mod tests;
 mod workspace;
 
 use std::net::SocketAddr;

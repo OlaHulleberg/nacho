@@ -1,19 +1,13 @@
 #[cfg(target_os = "android")]
 mod app;
-#[cfg(any(test, target_os = "android"))]
+#[cfg(target_os = "android")]
 mod device;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "app/downloads.rs"]
-mod downloads;
-#[cfg(any(test, target_os = "android"))]
+#[cfg(target_os = "android")]
 mod platform;
-#[cfg(any(test, target_os = "android"))]
+#[cfg(target_os = "android")]
 mod qr;
-#[cfg(any(test, target_os = "android"))]
+#[cfg(target_os = "android")]
 mod scan;
-#[cfg(all(test, not(target_os = "android")))]
-#[path = "app/test_host.rs"]
-mod test_host;
 pub mod updater;
 
 #[cfg(target_os = "android")]

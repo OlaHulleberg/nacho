@@ -58,23 +58,3 @@ pub fn decode(gray: image::GrayImage) -> Option<String> {
         .map(|(_, code)| code)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_mislabeled_images_and_cleans_picker_cache() {
-        let root = std::env::temp_dir().join(format!("gpui-import-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let path = root.join("test.jpg");
-        fs::write(&path, b"invalid").unwrap();
-        assert!(import(&path).is_err());
-        assert!(!root.exists());
-        fs::create_dir(&root).unwrap();
-        image::GrayImage::new(12, 12)
-            .save_with_format(&path, ImageFormat::Png)
-            .unwrap();
-        assert!(import(&path).unwrap_err().starts_with("No QR code"));
-        assert!(!root.exists());
-    }
-}

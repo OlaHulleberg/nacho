@@ -14,7 +14,7 @@ pub(crate) fn index_url(repo_url: &str) -> String {
     format!("{}/index.json", repo_url.trim_end_matches('/'))
 }
 
-#[cfg(any(feature = "native", test))]
+#[cfg(feature = "native")]
 pub(crate) async fn read_official_index<H: Host>(host: &H) -> Result<serde_json::Value, HostError> {
     use crate::manifest::{OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_URL};
 

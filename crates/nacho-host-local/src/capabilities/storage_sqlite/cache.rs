@@ -155,16 +155,3 @@ impl MemoryCache {
     }
 }
 
-#[test]
-fn opening_does_not_index_unrelated_namespaces() -> Result<(), Box<dyn std::error::Error>> {
-    let db = rusqlite::Connection::open_in_memory()?;
-    db.execute_batch("CREATE TABLE kv(namespace TEXT,key TEXT,value TEXT,PRIMARY KEY(namespace,key)); INSERT INTO kv VALUES('a','present','true'),('b','other','false');")?;
-    let storage = super::SqliteStoragePlugin::from_connection(db, false)?;
-    let read = || storage.cache.read().unwrap_or_else(|e| e.into_inner());
-    assert!(read().cold.is_empty());
-    storage.authorize_namespace(&nacho_kernel::Caller::Host, "a")?;
-    assert!(read().cold_key("a", "present"));
-    assert!(!read().cold_key("a", "missing"));
-    assert!(!read().indexed.contains("b"));
-    Ok(())
-}

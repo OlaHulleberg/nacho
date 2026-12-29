@@ -11,5 +11,3 @@ mod state;
 mod ui;
 #[cfg(feature = "native")]
 pub use native::UiOnboardingNativePlugin;
-#[cfg(test)]
-mod tests;

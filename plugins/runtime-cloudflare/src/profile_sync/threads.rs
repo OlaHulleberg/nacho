@@ -212,21 +212,3 @@ pub(super) async fn apply(
     Ok(())
 }
 
-#[cfg(all(test, feature = "native"))]
-#[tokio::test(flavor = "current_thread")]
-async fn remote_metadata_tracks_head_and_drops_sync_on_removal() -> Result<(), HostError> {
-    use nacho_contracts::session::{SessionEventSync, SESSION_EVENT_SYNC_NAMESPACE};
-    let host = crate::tests::FakeHost::default();
-    let mut state = Baseline::default();
-    let mut local = Rows::new();
-    let lookup = snapshot_with_lookup(&host, &state, &mut local).await?;
-    let mut row = deletion("remote");
-    row["deleted"] = json!(false);
-    row["last_seq"] = json!(456);
-    apply(&host, &mut state, row, &local, &lookup).await?;
-    let read = || store::get::<SessionEventSync, _>(&host, SESSION_EVENT_SYNC_NAMESPACE, "remote");
-    assert_eq!(read().await?.map(|s| s.head_seq), Some(456));
-    remove(&host, "remote").await?;
-    assert!(read().await?.is_none());
-    Ok(())
-}

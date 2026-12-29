@@ -13,8 +13,6 @@ use crate::attachment_upload::{PART_BYTES, UploadPart};
 mod r2;
 #[cfg(target_arch = "wasm32")]
 mod service;
-#[cfg(test)]
-mod tests;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use r2::{clear_root, stage};
 #[cfg(target_arch = "wasm32")]

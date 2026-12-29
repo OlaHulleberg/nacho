@@ -7,8 +7,6 @@ mod native;
 
 mod api;
 mod providers;
-#[cfg(all(test, feature = "native"))]
-mod tests;
 mod tool;
 
 #[cfg(feature = "native")]

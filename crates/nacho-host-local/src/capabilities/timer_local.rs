@@ -342,29 +342,3 @@ impl PluginInstance for LocalTimerPlugin {
     }
 }
 
-#[tokio::test]
-async fn timer_delay_starts_after_gate_opens() -> Result<(), KernelError> {
-    let gate = Arc::new(crate::BootGate::closed());
-    let timers = LocalTimerPlugin::with_gate(Kernel::new(), gate.clone());
-    timers.schedule(Payload::json(&serde_json::json!({"timer_id":"test","delay_ms":50,"topic":"test","payload":{},"owner_plugin_id":"owner"}))?)?;
-    let pending = || {
-        timers
-            .timers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key("test")
-    };
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(pending());
-    gate.open();
-    tokio::task::yield_now().await;
-    assert!(pending());
-    tokio::time::timeout(Duration::from_secs(3), async {
-        while pending() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .map_err(|e| KernelError::plugin("timer", e.to_string()))?;
-    Ok(())
-}

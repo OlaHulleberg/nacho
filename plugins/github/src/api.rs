@@ -60,16 +60,6 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) async fn dispatch<H: Host>(
-    host: &H,
-    service: &str,
-    method: &str,
-    input: Value,
-) -> Result<Value, HostError> {
-    dispatch_with_caller(host, None, service, method, input).await
-}
-
 pub(crate) async fn dispatch_with_caller<H: Host>(
     host: &H,
     caller_plugin: Option<&str>,

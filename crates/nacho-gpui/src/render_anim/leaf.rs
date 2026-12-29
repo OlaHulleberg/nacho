@@ -88,21 +88,6 @@ impl LeafClock {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn with_frame_delays(frame_delays_ms: Vec<u64>, pulsing: bool) -> Self {
-        let total_ms = frame_delays_ms
-            .iter()
-            .copied()
-            .fold(0_u64, u64::saturating_add);
-        Self {
-            started_at: None,
-            frame_delays_ms,
-            total_ms,
-            spin_duration_ms: 0,
-            pulsing,
-        }
-    }
-
     pub fn reset(&mut self) {
         self.started_at = None;
     }
@@ -219,27 +204,6 @@ impl AnimatedLeaf {
         self.wake = None;
         self.clock.reset();
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub(super) fn test_spin_icon(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let clock = LeafClock::for_spin_icon(SPIN_ICON_DURATION_MS);
-        let visual = LeafVisual::SpinIcon {
-            path: SharedString::from("icons/loader-circle.svg"),
-            size: gpui::px(14.),
-            color: gpui::white(),
-        };
-        Self::new(visual, clock, window, cx)
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_wake(&self) -> bool {
-        self.wake.is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_started(&self) -> bool {
-        self.clock.started_at.is_some()
     }
 
     fn schedule_wake(&mut self, delay: Option<Duration>, cx: &mut Context<Self>) {

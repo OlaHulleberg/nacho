@@ -482,9 +482,3 @@ fn row(item: &DropdownItem, p: NachoPalette, scale: f32, hot: bool) -> Button {
     row.cursor_pointer().hover(move |s| s.bg(fill))
 }
 
-#[cfg(test)]
-impl Hold {
-    pub(crate) fn bounds(&self) -> Vec<Bounds<Pixels>> {
-        self.rows.borrow().clone()
-    }
-}

@@ -1,4 +1,4 @@
-#[cfg(any(test, target_os = "wasi"))]
+#[cfg(target_os = "wasi")]
 mod versions;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -77,7 +77,7 @@ pub(crate) struct CompletedBuild {
 
 pub(crate) struct RegistryCache {
     version: u64,
-    #[cfg(any(test, target_os = "wasi"))]
+    #[cfg(target_os = "wasi")]
     version_block_end: u64,
     client_context: Option<UiClientContext>,
     meta: Option<CachedMeta>,
@@ -91,7 +91,7 @@ impl RegistryCache {
     pub(crate) fn new() -> Self {
         Self {
             version: 1,
-            #[cfg(any(test, target_os = "wasi"))]
+            #[cfg(target_os = "wasi")]
             version_block_end: 0,
             client_context: None,
             meta: None,

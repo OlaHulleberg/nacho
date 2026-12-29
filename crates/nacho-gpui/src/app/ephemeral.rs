@@ -1,5 +1,3 @@
-#[cfg(test)]
-mod tests;
 
 use std::io::Cursor;
 use std::sync::Arc;

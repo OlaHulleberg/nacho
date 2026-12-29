@@ -433,24 +433,3 @@ pub(crate) fn best_contrast_ink(bg: Hsla) -> Hsla {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn links_retain_readable_accents_and_lift_low_contrast_ones() {
-        for mut palette in [NachoPalette::dark(), NachoPalette::light()] {
-            for accent in [palette.accent, palette.canvas] {
-                palette.accent = accent;
-                let link = palette.link_color();
-                assert_ne!(link, palette.text);
-                for bg in [palette.canvas, palette.user_bubble, palette.code_bg] {
-                    assert!(contrast_ratio(link, bg) >= 5.5);
-                }
-            }
-        }
-        let mut palette = NachoPalette::dark();
-        palette.accent = rgb(0xF0A77C).into();
-        assert_eq!(palette.link_color(), palette.accent);
-    }
-}

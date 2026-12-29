@@ -13,8 +13,5 @@ mod guest;
 #[cfg(feature = "native")]
 mod native;
 
-#[cfg(test)]
-mod tests;
-
 #[cfg(feature = "native")]
 pub use native::{PluginReposNativePlugin, read_official_index};

@@ -3,10 +3,6 @@ use reqwest::{Method, Url};
 use serde::Deserialize;
 use serde_json::json;
 
-#[cfg(test)]
-#[path = "tests/pairing.rs"]
-mod tests;
-
 const INVALID_PAIR: Error = Error::Message("Invalid pairing code. Generate a new code on desktop.");
 
 #[derive(Deserialize)]

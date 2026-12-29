@@ -127,16 +127,6 @@ async fn run_git(
     env: &BTreeMap<String, String>,
 ) -> Result<String, String> {
     let mut cmd = Command::new("/usr/bin/git");
-    #[cfg(test)]
-    if let Some(base) = dir.ancestors().find(|d| d.join("bare.git").is_dir()) {
-        cmd.args([
-            "-c",
-            &format!(
-                "url.{}.insteadOf=https://fixture.test/repo.git",
-                base.join("bare.git").display()
-            ),
-        ]);
-    }
     cmd.args(args).current_dir(dir);
     git_env::apply_env(&mut cmd, env);
     let out = cmd.output().await.map_err(|e| format!("git failed: {e}"))?;

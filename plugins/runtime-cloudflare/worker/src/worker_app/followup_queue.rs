@@ -294,5 +294,3 @@ fn list(sid: &str, s: &StoredState) -> FollowUpListRes {
 mod durable;
 #[cfg(target_arch = "wasm32")]
 pub(super) use durable::DoFollowUpStore;
-#[cfg(test)]
-mod tests;

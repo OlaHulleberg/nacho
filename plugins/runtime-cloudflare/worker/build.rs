@@ -11,7 +11,6 @@ fn main() {
         "mod.rs",
         "net.rs",
         "parser.rs",
-        "tests.rs",
         "text.rs",
     ] {
         println!("cargo:rerun-if-changed=../isolate/src/shell/{name}");

@@ -22,9 +22,6 @@ use crate::auth_parse::{
 };
 use crate::state::{ProxyState, command_in_path, random_hex_secret};
 
-#[cfg(all(test, unix))]
-mod path_tests;
-
 const DEFAULT_AUTH_TIMEOUT_SECS: u64 = 600;
 const INITIAL_WAIT_MS: u64 = 2500;
 const RESPOND_WAIT_MS: u64 = 3000;

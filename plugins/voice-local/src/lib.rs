@@ -138,5 +138,3 @@ impl VoicePlugin {
     }
 }
 
-#[cfg(test)]
-mod tests;

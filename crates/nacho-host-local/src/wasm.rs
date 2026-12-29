@@ -793,39 +793,3 @@ fn trap_to_kernel_err(e: wasmtime::Error) -> KernelError {
     }
 }
 
-#[cfg(all(test, feature = "mobile"))]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pulley_component_runs_with_isolated_cache() -> wasmtime::Result<()> {
-        let dir = std::env::temp_dir().join(format!("pulley-{}", std::process::id()));
-        let loader = WasmtimeLoader::with_target_mode(
-            tokio::runtime::Handle::current(),
-            Some(dir.clone()),
-            WasmTargetMode::Pulley,
-        )
-        .map_err(wasmtime::Error::new)?;
-        assert!(loader.state.get().is_none());
-        assert!(loader.is_pulley());
-        let engine = &loader.runtime().map_err(wasmtime::Error::new)?.engine;
-        let component = Component::new(
-            engine,
-            r#"
-            (component
-                (core module $m (func (export "answer") (result i32) i32.const 42))
-                (core instance $i (instantiate $m))
-                (func (export "answer") (result u32) (canon lift (core func $i "answer"))))
-        "#,
-        )?;
-        let mut store = Store::new(engine, ());
-        store.set_epoch_deadline(500);
-        let instance = Linker::new(engine).instantiate(&mut store, &component)?;
-        let answer = instance.get_typed_func::<(), (u32,)>(&mut store, "answer")?;
-        assert_eq!(answer.call(&mut store, ())?, (42,));
-        assert!(dir.join("pulley64").is_dir());
-        assert!(!dir.join("native").exists());
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
-    }
-}

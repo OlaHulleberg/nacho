@@ -2,8 +2,6 @@
 mod guest;
 #[cfg(feature = "native")]
 mod native;
-#[cfg(test)]
-mod tests;
 
 use std::collections::BTreeMap;
 

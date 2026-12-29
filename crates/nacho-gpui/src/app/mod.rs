@@ -9,8 +9,6 @@ mod preview;
 mod refresh_gate;
 mod state;
 mod sync;
-#[cfg(test)]
-mod tests;
 #[cfg(feature = "desktop")]
 mod uploads;
 

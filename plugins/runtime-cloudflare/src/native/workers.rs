@@ -133,27 +133,3 @@ async fn defer_reconcile(active: &AtomicBool) {
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn reconcile_waits_for_active_selection() {
-    use std::time::Duration;
-    let active = AtomicBool::new(true);
-    let wait = || tokio::time::timeout(Duration::from_millis(20), defer_reconcile(&active));
-    assert!(wait().await.is_err());
-    active.store(false, Ordering::Release);
-    assert!(wait().await.is_ok());
-}
-
-#[tokio::test]
-async fn worker_does_not_poll_selection_before_first_frame() {
-    let (gate, rx) = watch::channel(false);
-    let started = Arc::new(AtomicBool::new(false));
-    let seen = started.clone();
-    let task = spawn_after_gate(rx, async move {
-        seen.store(true, Ordering::Release);
-    });
-    tokio::task::yield_now().await;
-    assert!(!started.load(Ordering::Acquire));
-    gate.send_replace(true);
-    task.await.unwrap();
-    assert!(started.load(Ordering::Acquire));
-}

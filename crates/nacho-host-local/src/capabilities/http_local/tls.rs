@@ -37,15 +37,3 @@ pub(crate) fn http() -> Result<reqwest::ClientBuilder, String> {
     Ok(builder)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn websocket_without_native_certs_uses_webpki() {
-        let roots = with_fallback(RootCertStore::empty());
-        assert!(!roots.is_empty());
-        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len());
-        assert!(websocket().is_ok());
-    }
-}

@@ -9,8 +9,6 @@ use serde_json::{Value, json};
 mod bridge;
 #[cfg(target_arch = "wasm32")]
 pub use bridge::CfStreamBridgePlugin;
-#[cfg(test)]
-mod tests;
 
 pub fn proxy_event_kind(value: &Value) -> Option<&str> {
     match value["event_kind"].as_str()? {

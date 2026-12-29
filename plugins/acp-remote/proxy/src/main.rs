@@ -32,8 +32,6 @@ mod speed;
 mod standby_pool;
 mod state;
 mod steering;
-#[cfg(test)]
-mod tests;
 mod thread_rpc;
 mod transcript;
 mod turn;

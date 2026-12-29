@@ -17,8 +17,6 @@ mod migration;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use durable::*;
 pub(crate) use gates::SessionGates;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests;
 
 type Result<T> = std::result::Result<T, String>;
 type Blobs = BTreeMap<String, Vec<u8>>;

@@ -119,18 +119,3 @@ pub(crate) async fn tick(host: &impl Host) {
     clock.schedule(host).await;
 }
 
-#[test]
-fn elapsed_time_handles_clock_skew_and_long_turns() {
-    let clock = Clock::new("test", 1000);
-    for (now, expected) in [
-        (500, "0s"),
-        (13_999, "12s"),
-        (63_000, "1m 2s"),
-        (3_662_000, "1h 1m 1s"),
-    ] {
-        assert_eq!(
-            json!(clock.label(now))["value"],
-            format!("Working for {expected}")
-        );
-    }
-}

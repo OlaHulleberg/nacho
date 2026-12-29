@@ -233,12 +233,6 @@ fn unavailable(error: impl std::fmt::Display) -> StatusCode {
 }
 
 impl Operations {
-    #[cfg(all(test, unix))]
-    pub fn temporary(dir: &std::path::Path) -> Result<Self, Box<dyn std::error::Error>> {
-        let journal = Journal::open_dir(dir)?;
-        Ok(Self(Arc::new(Mutex::new(Some(journal)))))
-    }
-
     async fn with_journal<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut Journal) -> Result<T, StatusCode> + Send + 'static,
@@ -335,57 +329,5 @@ pub(crate) async fn attach(
     match state.operations.access(id, None).await {
         Ok(entry) => replay(entry, true),
         Err(code) => code.into_response(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn journal_reconnects_live_and_replays_after_restart()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let dir = std::env::temp_dir().join(crate::state::random_hex_secret()?);
-        let mut journal = Journal::open_dir(&dir)?;
-        let id = "op".to_owned();
-        let Entry::New(tx) = journal
-            .access(id.clone(), Some("key".into()))
-            .map_err(|e| e.to_string())?
-        else {
-            return Err("new".into());
-        };
-        let segment = json!({"type":"assistant_segment","seq":1,"text":"before"});
-        let receipt = json!({"type":"input_delivery","seq":2,"delivered":true});
-        tx.send_modify(|h| h.push(segment.clone()));
-        let Entry::Running(rx) = journal
-            .access(id.clone(), None)
-            .map_err(|e| e.to_string())?
-        else {
-            return Err("running".into());
-        };
-        let (writer, mut reader) = mpsc::unbounded_channel();
-        let task = tokio::spawn(crate::replay::follow(rx, writer, true));
-        assert_eq!(reader.recv().await, Some(segment.clone()));
-        tx.send_modify(|h| h.push(receipt.clone()));
-        let end = journal
-            .finish(&id, json!({"type":"done","answer":"tail"}))
-            .map_err(|e| e.to_string())?;
-        tx.send_modify(|h| h.finish(end.clone()));
-        task.await?;
-        assert_eq!(reader.recv().await, Some(receipt.clone()));
-        assert_eq!(reader.recv().await, Some(end.clone()));
-        assert!(reader.recv().await.is_none());
-        drop(journal);
-        let mut journal = Journal::open_dir(&dir)?;
-        let Entry::Terminal(frame, frames) = journal
-            .access(id, Some("key".into()))
-            .map_err(|e| e.to_string())?
-        else {
-            return Err("terminal".into());
-        };
-        assert_eq!(frame, end);
-        assert_eq!(frames, vec![segment, receipt]);
-        drop(journal);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
     }
 }

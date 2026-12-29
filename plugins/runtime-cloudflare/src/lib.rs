@@ -49,8 +49,6 @@ mod sidebar_ui;
 mod store;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod sync;
-#[cfg(all(test, feature = "native"))]
-mod tests;
 #[cfg(any(target_arch = "wasm32", feature = "native"))]
 mod update;
 

@@ -28,5 +28,3 @@ panic = "deny"
 todo = "deny"
 dbg_macro = "deny"
 
-[dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }

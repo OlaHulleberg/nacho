@@ -72,11 +72,6 @@ tracing = "0.1"
 subtle = "2.6"
 getrandom = { version = "0.4", features = ["wasm_js"] }
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-nacho-workspace = { path = "../../../crates/nacho-workspace" }
-tempfile = "3"
-rusqlite = { version = "0.44", features = ["bundled"] }
-
 [lints.clippy]
 cognitive_complexity = "deny"
 too_many_lines = "deny"

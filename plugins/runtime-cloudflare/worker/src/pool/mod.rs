@@ -11,7 +11,7 @@ pub(crate) use access::blocked;
 pub(crate) use bridge::{Bridge, connection, grant, workspace_proof};
 #[cfg(target_arch = "wasm32")]
 mod ledger;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 mod projection;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use projection::setup;

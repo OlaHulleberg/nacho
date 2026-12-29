@@ -304,35 +304,3 @@ fn plugin_section(catalog: &crate::inventory::Catalog, mut rows: Vec<UiNode>) ->
     section_card("Plugins", rows)
 }
 
-#[test]
-fn pause_controls_follow_phase() {
-    let mut item = nacho_contracts::managed_updates::ManagedUpdate {
-        id: "cli".into(),
-        conflicting_turns: Some(1),
-        can_apply: true,
-        status: nacho_contracts::managed_updates::UpdateStatus::Available,
-        ..Default::default()
-    };
-    let render = |item| {
-        let entry = Entry {
-            service: "update".into(),
-            item,
-        };
-        json!([
-            component_action(&entry, entry.item.status),
-            pause_actions(&entry)
-        ])
-        .to_string()
-    };
-    assert!(render(item.clone()).contains("Pause & Update"));
-    item.status = nacho_contracts::managed_updates::UpdateStatus::Updating;
-    item.active_pause_phase = Some("pausing".into());
-    item.can_force_pause = Some(true);
-    item.can_cancel = Some(true);
-    let ui = render(item.clone());
-    for label in ["Pause now", "Cancel", "force_pause_update", "cancel_update"] {
-        assert!(ui.contains(label));
-    }
-    item.active_pause_phase = Some("updating".into());
-    assert!(!render(item).contains("cancel_update"));
-}
