@@ -49,6 +49,11 @@ pub fn gap_cells(gap_px: u16, axis: Axis) -> u16 {
 
 pub fn is_skipped(node: &UiNode) -> bool {
     matches!(node, UiNode::WindowControls | UiNode::Overlay { .. })
+        || matches!(
+            node,
+            UiNode::Box { style, children }
+                if style.session_actions == Some(true) && children.is_empty()
+        )
 }
 
 pub fn flex_weight(node: &UiNode, axis: Axis) -> Option<u16> {

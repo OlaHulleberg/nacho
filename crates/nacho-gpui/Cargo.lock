@@ -4868,7 +4868,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-gpui"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -5294,7 +5294,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.93"
+version = "0.1.94"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -5339,7 +5339,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
