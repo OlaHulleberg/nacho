@@ -5,9 +5,8 @@ These rules are mandatory for all humans and coding agents working in this repos
 ## CI & Test Discipline
 
 - Never touch `.github/workflows/*` or CI/release scripts unless the task is explicitly about CI or releases.
-- Never create CI/release helper scripts or unit tests, and never add guardrail or meta-test suites.
-- PR CI is compile-only (`ci.yml`, 10-minute hard cap). Run targeted tests locally. Do not add test suites or jobs to GitHub Actions.
-- The same branch is not a new test. Do not add redundant input variations or new test files unless adding genuinely new branching behavior or reproducing a real bug.
+- **No tests unless explicitly asked for.** Never add unit tests, integration tests, E2E test suites, mock harnesses, or CI/release test scripts unless the user explicitly asks for them.
+- PR CI is compile-only (`ci.yml`, 10-minute hard cap). Do not add test suites or test jobs to GitHub Actions.
 
 ## 1. Core (`crates/`) Is Primitives Only
 
@@ -51,17 +50,10 @@ These rules are mandatory for all humans and coding agents working in this repos
   - `too_many_lines <= 60`
   - `too_many_arguments <= 5`
   - `max_struct_bools <= 2`
-  - `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` denied outside tests
-- Always run plugin tests with `--features native` for touched plugins, `crates/nacho-gpui` Clippy + tests when touching GPUI, plus `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`.
+  - `unwrap_used`, `expect_used`, `panic`, `todo`, `dbg_macro` denied
+- Always run `cargo clippy --locked --workspace --all-targets -- -D warnings` plus `crates/nacho-gpui` Clippy when touching GPUI and `wasm32-wasip2` / `wasm32-unknown-unknown` Clippy for touched plugins/workers.
 
 ## 5. Officially Documented APIs & Native Protocols Only (Usage Limits & Integrations)
 
 - Usage-limit providers and external integrations MUST **ONLY** query officially documented public REST endpoints explicitly intended for clients (for example, OpenCode Go's `GET https://opencode.ai/inference/go/v1/usage`, documented at `https://opencode.ai/docs/go/#usage`) or native local CLI/ACP protocols.
 - **NEVER** call undocumented or internal subscription endpoints, scrape web dashboards, or spoof first-party client headers or tokens. Many subscription plans prohibit direct undocumented polling and will suspend or ban user accounts.
-
-## 6. Full-App E2E Verification & Agent Dogfooding
-
-- When touching cloud runtimes, ACP plugins, WASM lifecycle/hot-swap, onboarding, sync, host timeouts, or UI flows, verify end-to-end using the hermetic full-app suite (works in sandboxes and CI with zero credentials):
-  - `cargo test -p nacho-host-local --test full_app_e2e -- --test-threads=1`
-- To interactively dogfood UI state, actions, WASM reloads, restarts, and `diagnostics.jsonl` invariants (hermetic or isolated live profile), use the interactive driver CLI documented in `docs/e2e-harness.md`:
-  - `cargo run -p nacho-host-local --example nacho_driver -- --mode hermetic --onboard-cloud --cmd '{"cmd":"status"}' --cmd '{"cmd":"diagnostics","assert_clean":true}'`

@@ -122,8 +122,5 @@ rustix = { version = "1", features = ["fs"], optional = true }
 [target.'cfg(target_os = "android")'.dependencies]
 rquickjs-sys = { version = "0.15", features = ["bindgen"], optional = true }
 
-[dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
-
 [lints]
 workspace = true
