@@ -194,6 +194,23 @@ struct Uploader<'a, H> {
 
 impl<'a, H: Host> Uploader<'a, H> {
     async fn sync(&self, local: Option<Receipt>) -> Result<(), HostError> {
+        for attempt in 0..2 {
+            match self.sync_once(local.as_ref()).await {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt == 0
+                        && err.code == "workspace_conflict"
+                        && err.message != "Workspace project changed" =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    async fn sync_once(&self, local: Option<&Receipt>) -> Result<(), HostError> {
         let (head_res, snap_res) = join2(
             head(self.host, self.config, self.session),
             snapshot(self.host, &self.project.root_path, self.session),
@@ -209,7 +226,7 @@ impl<'a, H: Host> Uploader<'a, H> {
             Err(err) => return Err(err),
         };
         let mut head = head_res?;
-        self.upload_base(&mut head, local.as_ref())?;
+        self.upload_base(&mut head, local)?;
         let mut metadata = snapshot_stamps(
             metadata,
             skipped,
@@ -232,7 +249,7 @@ impl<'a, H: Host> Uploader<'a, H> {
                 ));
             }
             if !head.owner {
-                rebase(&mut metadata, local.as_ref(), remote);
+                rebase(&mut metadata, local, remote);
             }
             if remote.files == metadata
                 && !remote.revision.is_empty()
@@ -372,7 +389,7 @@ pub(crate) async fn sync_project_workspace<H: Host>(
         if initialized_before {
             return Ok(());
         }
-        publish_remote_only(host, config, session, &project, local).await?;
+        publish_remote_only(host, config, session, &project).await?;
     } else {
         let uploader = Uploader {
             host,
@@ -385,28 +402,43 @@ pub(crate) async fn sync_project_workspace<H: Host>(
     store::put(host, NAMESPACE, &initialized, &true).await
 }
 
+fn remote_workspace_exists(head: &RemoteHead) -> bool {
+    head.owner
+        || head
+            .receipt
+            .as_ref()
+            .is_some_and(|current| !current.revision.is_empty())
+}
+
+fn workspace_unavailable_error() -> HostError {
+    HostError::new(
+        "workspace_unavailable",
+        "This workspace is only available on another device, or its remote is not a GitHub repository. Add a local folder or a GitHub repository workspace.",
+    )
+}
+
 async fn publish_remote_only<H: Host>(
     host: &H,
     config: &CloudflareConfig,
     session: &str,
     project: &ProjectInfo,
-    local: Option<Receipt>,
 ) -> Result<(), HostError> {
-    let Some(origin) = project
+    let origin = project
         .remote_url
         .as_deref()
-        .and_then(normalize_github_origin)
-    else {
-        return Err(HostError::new(
-            "workspace_unavailable",
-            "This workspace is only available on another device, or its remote is not a GitHub repository. Add a local folder or a GitHub repository workspace.",
-        ));
+        .and_then(normalize_github_origin);
+    let head = match head(host, config, session).await {
+        Ok(head) if remote_workspace_exists(&head) => return Ok(()),
+        Ok(head) => head,
+        Err(_) if origin.is_none() => return Err(workspace_unavailable_error()),
+        Err(error) => return Err(error),
     };
-    let head = head(host, config, session).await?;
-    let remote = head.receipt;
-    let deleted_files: BTreeSet<String> = local
-        .as_ref()
-        .map(|receipt| receipt.files.keys().cloned().collect())
+    let Some(origin) = origin else {
+        return Err(workspace_unavailable_error());
+    };
+    let parent = head
+        .receipt
+        .map(|receipt| receipt.revision)
         .unwrap_or_default();
     let hydration = Some(nacho_contracts::exec::RepoHydration {
         remote_url: Some(origin.clone()),
@@ -414,28 +446,11 @@ async fn publish_remote_only<H: Host>(
         commit: None,
         ..Default::default()
     });
-    if let Some(current) = &remote
-        && current.project == project.id
-        && current.files.is_empty()
-        && current.deleted_files == deleted_files
-        && head.origin.as_deref() == Some(origin.as_str())
-        && head.hydration.as_ref().map(|h| h.branch.as_deref())
-            == Some(project.git_branch.as_deref())
-    {
-        return Ok(());
-    }
-    if local != remote {
-        return Err(HostError::new(
-            "workspace_conflict",
-            "Workspace revision changed on another device. Reconcile changes before uploading.",
-        ));
-    }
-    let old = local.unwrap_or_default();
     let manifest = Receipt {
-        parent: old.revision,
+        parent,
         project: project.id.clone(),
         files: BTreeMap::new(),
-        deleted_files,
+        deleted_files: BTreeSet::new(),
         ..Receipt::default()
     };
     let mut commit = Commit {
@@ -448,7 +463,11 @@ async fn publish_remote_only<H: Host>(
         .revision(session)
         .map_err(|e| failure(e.to_string()))?;
     validate_receipt(&commit.manifest, session)?;
-    publish(host, config, session, Vec::new(), commit).await
+    match publish(host, config, session, Vec::new(), commit).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.code == "workspace_conflict" => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 async fn verified_deletions<H: Host>(
