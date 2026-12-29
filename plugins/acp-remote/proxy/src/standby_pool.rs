@@ -145,8 +145,7 @@ impl StandbyProcess {
             Self::Rpc(proc) => proc.kill_and_reap().await,
         }
     }
-
-   }
+}
 
 struct StandbyEntry {
     proc: StandbyProcess,
@@ -403,11 +402,7 @@ impl StandbyPool {
         };
         kill_entries(victims).await;
     }
-
-   
-   
-   
-   }
+}
 
 fn spawn_replenish_task(
     inner: &Arc<StandbyPoolInner>,

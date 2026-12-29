@@ -36,7 +36,6 @@ impl RuntimeCloudflareNativePlugin {
         }
     }
 
-   
     fn context(&self) -> Result<Context, KernelError> {
         self.ctx
             .lock()

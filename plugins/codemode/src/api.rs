@@ -148,13 +148,13 @@ async fn exec_workspace<H: Host>(
     host: &H,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, HostError> {
-       if LEGACY_STORAGE_VFS.load(Ordering::Relaxed) {
+    if LEGACY_STORAGE_VFS.load(Ordering::Relaxed) {
         return vfs_fallback::dispatch(host, request).await;
     }
     match call_json(host, services::EXEC, "workspace", request).await {
         Ok(response) => Ok(response),
         Err(err) if err.code == "unknown_method" => {
-                       LEGACY_STORAGE_VFS.store(true, Ordering::Relaxed);
+            LEGACY_STORAGE_VFS.store(true, Ordering::Relaxed);
             vfs_fallback::dispatch(host, request).await
         }
         Err(err) => Err(err),

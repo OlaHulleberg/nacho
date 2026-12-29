@@ -358,7 +358,6 @@ impl ProxyState {
         })
     }
 
-   
     pub(crate) async fn set_listen_port(&self, port: u16) {
         *self.listen_port.lock().await = port;
     }

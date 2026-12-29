@@ -252,6 +252,4 @@ impl Drawer {
         };
         dragging
     }
-
-   }
-
+}

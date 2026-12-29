@@ -88,7 +88,6 @@ impl LeafClock {
         }
     }
 
-   
     pub fn reset(&mut self) {
         self.started_at = None;
     }
@@ -207,9 +206,6 @@ impl AnimatedLeaf {
         cx.notify();
     }
 
-   
-   
-   
     fn schedule_wake(&mut self, delay: Option<Duration>, cx: &mut Context<Self>) {
         let Some(interval) = delay else {
             self.wake = None;

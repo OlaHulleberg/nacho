@@ -126,6 +126,4 @@ impl ProviderOverlay {
         }
         self.entries.remove(key).is_some()
     }
-
-   }
-
+}

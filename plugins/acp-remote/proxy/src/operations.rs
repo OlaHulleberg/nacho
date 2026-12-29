@@ -233,7 +233,6 @@ fn unavailable(error: impl std::fmt::Display) -> StatusCode {
 }
 
 impl Operations {
-   
     async fn with_journal<T: Send + 'static>(
         &self,
         action: impl FnOnce(&mut Journal) -> Result<T, StatusCode> + Send + 'static,
@@ -332,4 +331,3 @@ pub(crate) async fn attach(
         Err(code) => code.into_response(),
     }
 }
-
