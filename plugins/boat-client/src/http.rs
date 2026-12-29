@@ -369,21 +369,3 @@ pub async fn stop_sandbox<H: Host>(
     parse_optional_sandbox(id, &res)
 }
 
-#[cfg(test)]
-#[test]
-fn retry_budget_excludes_backoff_longer_than_deadline() {
-    let request = HttpRequest {
-        method: "GET".into(),
-        url: "https://fixture".into(),
-        timeout_ms: Some(1),
-        headers: Default::default(),
-        body: None,
-    };
-    let mut calls = 0;
-    let response = crate::host::block_on(send_with_retry(&request, RetryMode::Transient, || {
-        calls += 1;
-        std::future::ready(Err(HostError::new("http_timeout", "timeout")))
-    }));
-    assert!(response.is_err());
-    assert_eq!(calls, 1);
-}

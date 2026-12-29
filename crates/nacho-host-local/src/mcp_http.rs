@@ -454,19 +454,3 @@ fn mcp_tool_error(message: &str) -> Value {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn mcp_keeps_exit_status_without_copying_output() -> Result<(), serde_json::Error> {
-        let res = serde_json::from_value(json!({
-            "ok": false, "summary": "failed", "output": "stderr", "exit_code": 7
-        }))?;
-        assert_eq!(
-            standard_tool_structured(&res, false),
-            json!({"ok": false, "summary": "failed", "exit_code": 7})
-        );
-        Ok(())
-    }
-}

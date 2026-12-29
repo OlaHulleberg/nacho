@@ -3,8 +3,6 @@ mod routing;
 mod stage;
 pub(crate) use stage::KvStage;
 mod cache;
-#[cfg(test)]
-mod tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;

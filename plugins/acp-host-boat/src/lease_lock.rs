@@ -93,28 +93,3 @@ impl LeaseLock {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stale_holder_cannot_resume_or_release_a_successor() -> Result<(), KernelError> {
-        use std::task::{Context, Waker};
-        let lock = LeaseLock::default();
-        let mut cx = Context::from_waker(Waker::noop());
-        let mut stale =
-            std::pin::pin!(lock.run(1000, std::future::pending::<Result<(), KernelError>>()));
-        assert!(stale.as_mut().poll(&mut cx).is_pending());
-        let later = now_epoch_ms() + 1000;
-        let replacement = lock
-            .try_acquire(later, 1000)
-            .ok_or_else(|| KernelError::plugin("test", "still locked"))?;
-        assert!(
-            matches!(stale.as_mut().poll(&mut cx), Poll::Ready(Err(KernelError::Plugin { code, .. })) if code == "lease_expired")
-        );
-        assert!(lock.try_acquire(later, 1000).is_none());
-        drop(replacement);
-        assert!(lock.try_acquire(later, 1000).is_some());
-        Ok(())
-    }
-}

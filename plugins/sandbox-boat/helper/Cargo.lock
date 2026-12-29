@@ -261,7 +261,6 @@ dependencies = [
  "nacho-workspace",
  "serde",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]

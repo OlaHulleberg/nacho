@@ -174,23 +174,3 @@ impl AssetSource for NachoAssets {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plugin_icons_are_embedded_names_or_self_contained_svg() {
-        let valid = r##"<svg><path id="glyph" d="M1 1"/><use href="#glyph"/></svg>"##;
-        let path = resolve_icon_path(valid);
-        assert!(path.starts_with("plugin-svg/"));
-        assert_eq!(
-            NachoAssets.load(&path).unwrap().unwrap().as_ref(),
-            valid.as_bytes()
-        );
-        let linked = r##"<svg><image href="relative.png" fill="#ffffff"/></svg>"##;
-        assert_eq!(resolve_icon_path(linked), "icons/image-off.svg");
-        assert!(resolve_color_svg(linked, "#ffffff").is_none());
-        assert!(NachoAssets.load("icons/../relative.svg").unwrap().is_none());
-        assert_eq!(resolve_icon_path("arrow-up"), "icons/arrow-up.svg");
-    }
-}

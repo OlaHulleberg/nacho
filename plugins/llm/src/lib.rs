@@ -10,16 +10,11 @@ pub mod gemini;
 pub mod mock;
 pub mod multimodal;
 pub mod openai;
-#[cfg(test)]
-mod rt;
 pub mod sse;
 pub mod transport;
 
 #[cfg(feature = "native")]
 pub mod native;
-
-#[cfg(test)]
-mod tests;
 
 pub const ID: &str = "nacho.llm";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

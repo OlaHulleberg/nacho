@@ -3,7 +3,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{fs::File, io::Write, path::PathBuf, time::Duration};
 
-#[cfg(any(test, target_os = "android"))]
+#[cfg(target_os = "android")]
 pub(crate) static INSTALL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const PACKAGE: &str = "app.getnacho.android";
 const MANIFEST: &str =
@@ -182,8 +182,5 @@ pub async fn download(local: &Installed, release: Latest, progress: impl Fn(u64)
     result
 }
 
-#[cfg(test)]
-mod tests;
-
-#[cfg(any(test, target_os = "android"))]
+#[cfg(target_os = "android")]
 pub(crate) mod settings;

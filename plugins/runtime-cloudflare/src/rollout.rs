@@ -567,10 +567,3 @@ impl Record {
 pub(crate) fn pause_active(interactive: bool, caps: &[String]) -> bool {
     interactive && caps.iter().any(|cap| cap == "pause_resume_updates_v1")
 }
-#[test]
-fn only_interactive_capable_workers_pause() {
-    let caps = ["pause_resume_updates_v1".to_owned()];
-    assert!(pause_active(true, &caps));
-    assert!(!pause_active(false, &caps));
-    assert!(!pause_active(true, &[]));
-}

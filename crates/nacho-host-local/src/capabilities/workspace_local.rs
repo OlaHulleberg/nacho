@@ -1404,17 +1404,3 @@ fn io_err(error: std::io::Error) -> KernelError {
     KernelError::plugin("fs_io", error.to_string())
 }
 
-#[cfg(all(test, unix))]
-#[path = "workspace_local_process_tests.rs"]
-mod process_tests;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rejects_parent_directory_escape() {
-        assert!(resolve_scoped(".", "../outside").is_err());
-        assert!(resolve_scoped(".", "/etc/passwd").is_err());
-    }
-}

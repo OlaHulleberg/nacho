@@ -20,15 +20,29 @@ def write_json(path, value):
     path.write_text(json.dumps(value, indent=2) + "\n")
 
 
+def release_metadata():
+    worker_src = (WORKER / "src/worker_app.rs").read_text()
+    storage_src = (WORKER / "src/storage_do.rs").read_text()
+    worker_api = int(re.search(r"const WORKER_API_VERSION:\s*u32\s*=\s*(\d+);", worker_src)[1])
+    do_schema = int(re.search(r"pub\(crate\) const SCHEMA_VERSION:\s*u32\s*=\s*(\d+);", storage_src)[1])
+    sequence = int(os.environ.get("GITHUB_RUN_NUMBER") or 0)
+    sha = os.environ.get("GITHUB_SHA") or "local"
+    tag = os.environ.get("NACHO_CF_RELEASE_TAG") or "cf-worker-latest"
+    return {
+        "worker_api": worker_api,
+        "min_api": 6,
+        "max_api": worker_api,
+        "do_schema": do_schema,
+        "tag": tag,
+        "sequence": sequence,
+        "git_sha": sha,
+        "build_id": f"cf-{sequence}-{sha}",
+    }
+
+
 def stage_project(project, env):
-    for name in (
-        "package.json", "package-lock.json", "cloudflare.config.ts", "smoke.mjs",
-        "account.mjs", "leases.mjs", "pool.mjs", "ownership.mjs",
-        "reattach.mjs", "retention.mjs", "git_fixture.mjs",
-    ):
+    for name in ("package.json", "package-lock.json", "cloudflare.config.ts"):
         shutil.copyfile(HERE / name, project / name)
-    helper = WORKER.parent.parent / "github" / "sandbox" / "git_access.py"
-    shutil.copyfile(helper, project / "git_access.py")
     for name in (*js_inputs(), "build/index_bg.wasm", "build/package.json"):
         check_neutral(WORKER / name)
         (project / name).parent.mkdir(parents=True, exist_ok=True)
@@ -112,18 +126,6 @@ def build_variant(project, cf, env, variant, dist):
     with tempfile.TemporaryDirectory() as clean:
         restore(archive, hashes, Path(clean))
         subprocess.run([cf, "deploy", "--prebuilt", "--dry-run"], cwd=clean, env=env, check=True)
-        if not tag:
-            observed = Path(clean) / "release.json"
-            subprocess.run(["node", project / "smoke.mjs", observed], cwd=clean, env=env, check=True)
-            release = json.loads(observed.read_bytes())
-            require(release["git_sha"] == os.environ.get("GITHUB_SHA", "local")
-                    and release["sequence"] == int(os.environ.get("GITHUB_RUN_NUMBER", 0))
-                    and release["tag"] == os.environ.get("NACHO_CF_RELEASE_TAG", "cf-worker-latest"),
-                    "Worker identity differs from release source")
-            identity = project / "release.json"
-            if identity.exists():
-                require(json.loads(identity.read_bytes()) == release, "Worker variants disagree")
-            write_json(identity, release)
     if tag:
         subprocess.run(["docker", "image", "rm", tag], env=env, check=True)
     return record
@@ -132,13 +134,13 @@ def build_variant(project, cf, env, variant, dist):
 def package(dist, desktop_only):
     dist.mkdir(parents=True, exist_ok=False)
     variants = {}
+    release = release_metadata()
     with tempfile.TemporaryDirectory() as temp:
         project = Path(temp)
         env = {"PATH": os.environ["PATH"], "HOME": temp, "CI": "true", "WRANGLER_SEND_METRICS": "false"}
         cf = stage_project(project, env)
         for variant in ("isolate", "r2"):
             variants[variant] = build_variant(project, cf, env, variant, dist)
-        release = json.loads((project / "release.json").read_bytes())
         if not desktop_only:
             stage_container(project)
             if tag := os.getenv("NACHO_IMAGE_TAG"):

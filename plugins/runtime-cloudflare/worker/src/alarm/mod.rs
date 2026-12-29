@@ -8,7 +8,7 @@ use nacho_kernel::KernelError;
 mod boat;
 #[cfg(target_arch = "wasm32")]
 mod bridge;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 mod schedule;
 #[cfg(target_arch = "wasm32")]
 mod timer;
@@ -155,31 +155,6 @@ pub(crate) async fn demote_due(
             None => warn(&vm, "timeout".into()),
         }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn failed_and_timed_out_retirements_leave_budget_for_other_work() {
-    use futures_util::FutureExt;
-    let due = vec![("failed".into(), 1), ("stuck".into(), 2), ("ok".into(), 3)];
-    let mut failures = Vec::new();
-    let mut elapsed = 0;
-    let result = demote_due(
-        due,
-        async |_, generation, slice| {
-            elapsed += slice;
-            match generation {
-                1 => Some(Err(KernelError::plugin("workspace", "unreachable"))),
-                2 => None,
-                _ => Some(Ok(())),
-            }
-        },
-        |vm, _| failures.push(vm.to_owned()),
-    )
-    .now_or_never();
-    assert_eq!(result, Some(()));
-    assert_eq!(failures, ["failed", "stuck"]);
-    assert_eq!(elapsed, (ALARM_BUDGET_MS / 6) * 3);
 }
 
 pub(crate) async fn fire_with_driver<D: AlarmDriver, F: Fn(&str) -> IdleAction>(

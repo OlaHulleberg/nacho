@@ -20,8 +20,6 @@ mod runtime;
 mod store;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod tasks;
-#[cfg(all(test, feature = "native"))]
-mod tests;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod threads;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]

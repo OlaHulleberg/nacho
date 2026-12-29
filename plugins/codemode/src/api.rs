@@ -12,7 +12,6 @@ use nacho_contracts::workspace::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
@@ -143,22 +142,19 @@ fn effective_timeout_ms(
     requested.unwrap_or(default_ms).clamp(1_000, MAX_TIMEOUT_MS)
 }
 
-#[cfg(not(test))]
 static LEGACY_STORAGE_VFS: AtomicBool = AtomicBool::new(false);
 
 async fn exec_workspace<H: Host>(
     host: &H,
     request: &ExecWorkspaceReq,
 ) -> Result<ExecWorkspaceRes, HostError> {
-    #[cfg(not(test))]
-    if LEGACY_STORAGE_VFS.load(Ordering::Relaxed) {
+       if LEGACY_STORAGE_VFS.load(Ordering::Relaxed) {
         return vfs_fallback::dispatch(host, request).await;
     }
     match call_json(host, services::EXEC, "workspace", request).await {
         Ok(response) => Ok(response),
         Err(err) if err.code == "unknown_method" => {
-            #[cfg(not(test))]
-            LEGACY_STORAGE_VFS.store(true, Ordering::Relaxed);
+                       LEGACY_STORAGE_VFS.store(true, Ordering::Relaxed);
             vfs_fallback::dispatch(host, request).await
         }
         Err(err) => Err(err),

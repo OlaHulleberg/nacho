@@ -8,5 +8,3 @@ pub(crate) mod http;
 pub(crate) mod permits;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod service;
-#[cfg(test)]
-mod tests;

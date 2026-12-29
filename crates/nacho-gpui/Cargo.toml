@@ -48,9 +48,6 @@ futures-util = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"], optional = true }
 
-[dev-dependencies]
-gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
-
 [profile.release]
 strip = "symbols"
 

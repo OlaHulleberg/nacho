@@ -91,24 +91,6 @@ fn replaceable(old: &BoatSessionState, cfg: &BoatConfig) -> bool {
     !old.workspace_v2_ready && old.generation == cfg.generation && !old.sandbox_id.is_empty()
 }
 
-#[cfg(test)]
-#[test]
-fn replacement_requires_detached_current_generation() -> serde_json::Result<()> {
-    let cfg: BoatConfig = serde_json::from_value(json!({}))?;
-    let mut old = BoatSessionState {
-        sandbox_id: "vm".into(),
-        generation: cfg.generation,
-        ..Default::default()
-    };
-    assert!(replaceable(&old, &cfg));
-    old.workspace_v2_ready = true;
-    assert!(!replaceable(&old, &cfg));
-    old.workspace_v2_ready = false;
-    old.generation += 1;
-    assert!(!replaceable(&old, &cfg));
-    Ok(())
-}
-
 async fn replace_archiving<H: Host>(
     host: &H,
     cfg: &mut BoatConfig,

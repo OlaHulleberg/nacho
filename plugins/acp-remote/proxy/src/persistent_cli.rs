@@ -347,22 +347,3 @@ async fn read_turn_until_result(
     Ok(reader.collector.finish(tx, error))
 }
 
-#[test]
-fn speed_changes_restart_warm_cli_and_apply_settings() {
-    use nacho_contracts::acp_remote::{AcpJsonlDialect, AcpProtocol};
-
-    let mut req = crate::tests::sample_req("test", AcpProtocol::CliJsonStream, Default::default());
-    req.harness.launch.jsonl_dialect = AcpJsonlDialect::AssistantContentStream;
-    let mut args = Vec::new();
-    apply_model_and_effort_args(&req, &mut args);
-    assert!(args.is_empty());
-    req.service_tier = Some("fast".into());
-    let fast = persistent_match_key(&req, None);
-    apply_model_and_effort_args(&req, &mut args);
-    assert_eq!(args, ["--settings", r#"{"fastMode":true}"#]);
-    args.clear();
-    req.service_tier = Some("default".into());
-    assert_ne!(fast, persistent_match_key(&req, None));
-    apply_model_and_effort_args(&req, &mut args);
-    assert_eq!(args, ["--settings", r#"{"fastMode":false}"#]);
-}

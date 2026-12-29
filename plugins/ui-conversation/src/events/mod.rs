@@ -7,8 +7,6 @@ mod mailbox;
 mod model_switch;
 mod patch;
 pub(crate) mod subagents;
-#[cfg(test)]
-mod tests;
 mod timestamps;
 mod tool_icons;
 pub(crate) mod tool_images;

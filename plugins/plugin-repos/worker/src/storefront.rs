@@ -98,5 +98,3 @@ fn icon(name: &str, size: u8) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests;

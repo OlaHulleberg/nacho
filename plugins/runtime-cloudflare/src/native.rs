@@ -36,17 +36,7 @@ impl RuntimeCloudflareNativePlugin {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_workers(host: Arc<impl Host + Send + 'static>) -> Self {
-        let plugin = Self::new();
-        *plugin.workers.lock().unwrap_or_else(|e| e.into_inner()) = Some(workers::Workers::start(
-            host,
-            plugin.sync_lock.clone(),
-            plugin.gate.clone(),
-        ));
-        plugin
-    }
-
+   
     fn context(&self) -> Result<Context, KernelError> {
         self.ctx
             .lock()

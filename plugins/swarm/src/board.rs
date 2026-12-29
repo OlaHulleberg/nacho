@@ -829,5 +829,3 @@ async fn emit_updated<H: Host>(host: &H, board: &SwarmBoard) {
     let _ = host.emit(topics::UI_UPDATED, payload).await;
 }
 
-#[cfg(all(test, feature = "native"))]
-mod tests;

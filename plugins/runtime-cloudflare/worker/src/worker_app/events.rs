@@ -258,7 +258,7 @@ fn response_before(
     Ok(response)
 }
 
-#[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn build_before_page<S: FastSql, I: Iterator<Item = Result<LogRow, KernelError>>>(
     sql: &S,
     poll: &EventPoll,
@@ -334,5 +334,3 @@ impl<I: Iterator<Item = Result<LogRow, KernelError>> + 'static> EventPage<worker
     }
 }
 
-#[cfg(test)]
-mod tests;

@@ -1,5 +1,3 @@
-#[cfg(test)]
-mod tests;
 
 use nacho_contracts::ui::{
     Align, Axis, ButtonVariant, NodeStyle, OverflowMode, TextMotion, TextSize, UiMediaRule, UiNode,

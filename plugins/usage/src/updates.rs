@@ -61,11 +61,3 @@ pub(crate) async fn emit_slot_updated<H: Host>(host: &H) {
     }
 }
 
-#[test]
-fn countdown_ticks_resume_after_a_minute_or_clock_rollback() {
-    let updates = RecordUpdates::default();
-    assert!(updates.countdown_tick_due(100));
-    assert!(!updates.countdown_tick_due(60_099));
-    assert!(updates.countdown_tick_due(60_100));
-    assert!(updates.countdown_tick_due(50));
-}

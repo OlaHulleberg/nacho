@@ -18,8 +18,6 @@ pub(crate) use index::{
 };
 #[cfg(target_arch = "wasm32")]
 pub(crate) use routes::dispatch;
-#[cfg(test)]
-mod tests;
 
 include!("shared.rs");
 

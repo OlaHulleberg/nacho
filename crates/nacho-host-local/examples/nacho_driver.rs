@@ -1,4 +1,4 @@
-#[path = "../tests/full_app_e2e/mod.rs"]
+#[path = "nacho_driver/harness/mod.rs"]
 mod harness;
 #[path = "nacho_driver/cli.rs"]
 mod cli;

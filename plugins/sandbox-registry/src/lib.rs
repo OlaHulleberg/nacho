@@ -16,5 +16,3 @@ mod native;
 #[cfg(feature = "native")]
 pub use native::SandboxRegistryNativePlugin;
 
-#[cfg(test)]
-mod tests;

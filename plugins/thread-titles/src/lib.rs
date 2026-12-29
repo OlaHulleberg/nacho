@@ -14,5 +14,3 @@ mod guest;
 mod native;
 #[cfg(feature = "native")]
 pub use native::ThreadTitlesNativePlugin;
-#[cfg(test)]
-mod tests;

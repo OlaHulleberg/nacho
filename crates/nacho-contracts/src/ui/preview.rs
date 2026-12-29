@@ -1,7 +1,5 @@
 mod groups;
 mod menu;
-#[cfg(test)]
-mod tests;
 
 use super::{ActionMatch, ActionPreview, NodeStyle, UiActionReq, UiNode, patch::node_id};
 

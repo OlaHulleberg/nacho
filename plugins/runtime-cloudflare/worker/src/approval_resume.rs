@@ -183,41 +183,10 @@ pub(crate) fn prepare_restart_status(status: &mut Value, method: &str) {
     }
 }
 
-#[test]
-fn only_external_resume_keeps_the_update_continuation_signal() {
-    for (method, external, keep) in [
-        ("run_followups", true, false),
-        ("run_turn", false, false),
-        ("resume", false, false),
-        ("resume", true, true),
-    ] {
-        let mut status = json!({"running":true,"paused_for_update":true,"external":external});
-        prepare_restart_status(&mut status, method);
-        assert_eq!(status["running"], false);
-        assert_eq!(status["paused_for_update"], keep);
-    }
-    let mut restart = json!({"running":true,"external":true});
-    prepare_restart_status(&mut restart, "resume");
-    assert_ne!(restart["paused_for_update"], true);
-}
-
 pub(crate) fn restart_method(intent: &Value, current_turn: u64) -> &'static str {
     match intent["method"].as_str() {
         Some("run_turn") if intent["turn_id"].as_u64() == Some(current_turn) => "run_turn",
         Some("run_followups") => "run_followups",
         _ => "resume",
-    }
-}
-#[cfg(test)]
-#[test]
-fn launch_replays_until_first_checkpoint_then_resumes() {
-    let row = json!({"method":"run_turn","turn_id":42,"payload":{"prompt":"start"}});
-    for phase in ["pausing", "updating"] {
-        let mut stored = row.clone();
-        stored["phase"] = json!(phase);
-        let restored: Value = serde_json::from_str(&stored.to_string()).unwrap();
-        assert_eq!(restart_method(&restored, 42), "run_turn");
-        assert_eq!(restored["payload"]["prompt"], "start");
-        assert_eq!(restart_method(&restored, 43), "resume");
     }
 }

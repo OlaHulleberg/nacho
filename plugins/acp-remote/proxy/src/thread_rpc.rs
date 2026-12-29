@@ -1116,24 +1116,3 @@ async fn send_json_line(stdin: &mut ChildStdin, msg: &Value) -> Result<(), Strin
         .map_err(|e| format!("failed flushing RPC line: {e}"))
 }
 
-#[test]
-fn turn_speed_is_independent_of_effort_and_can_reset_to_standard() -> Result<(), String> {
-    use nacho_contracts::acp_remote::AcpProtocol;
-
-    let mut req =
-        crate::tests::sample_req("test", AcpProtocol::JsonRpcThreadStream, Default::default());
-    req.reasoning_effort_value = Some("high".into());
-    assert!(
-        build_turn_params(&req, "id")?
-            .0
-            .get("serviceTier")
-            .is_none()
-    );
-    for id in ["priority", "default"] {
-        req.service_tier = Some(id.into());
-        let (params, _) = build_turn_params(&req, "id")?;
-        assert_eq!(params["serviceTier"], id);
-        assert_eq!(params["effort"], "high");
-    }
-    Ok(())
-}

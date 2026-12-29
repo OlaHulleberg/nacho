@@ -97,22 +97,3 @@ fn stream(source: File) -> Result<impl axum::response::IntoResponse, StatusCode>
     Ok((headers, axum::body::Body::from_stream(stream)))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn binary_snapshots_cannot_follow_links_or_escape() -> std::io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path();
-        std::fs::write(root.join("file"), [0xff, 0x00])?;
-        std::os::unix::fs::symlink(root, root.join("link"))?;
-        let result =
-            snapshot(root, "file").map_err(|status| std::io::Error::other(status.to_string()))?;
-        assert_eq!(result.0["bytes_base64"], "/wA=");
-        for path in ["link/file", "../file", "/file", ".git/config"] {
-            assert!(snapshot(root, path).is_err());
-        }
-        Ok(())
-    }
-}

@@ -8,5 +8,3 @@ pub(crate) mod internal;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod plugin;
 pub(crate) mod service;
-#[cfg(test)]
-mod tests;

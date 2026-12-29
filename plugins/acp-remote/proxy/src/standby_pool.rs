@@ -146,14 +146,7 @@ impl StandbyProcess {
         }
     }
 
-    #[cfg(test)]
-    fn pid(&self) -> Option<u32> {
-        match self {
-            Self::Acp(proc) => proc.child.id(),
-            Self::Rpc(proc) => proc.child.id(),
-        }
-    }
-}
+   }
 
 struct StandbyEntry {
     proc: StandbyProcess,
@@ -411,41 +404,10 @@ impl StandbyPool {
         kill_entries(victims).await;
     }
 
-    #[cfg(test)]
-    pub(crate) async fn ready_count(&self) -> usize {
-        self.inner.state.lock().await.ready.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn in_flight_count(&self) -> usize {
-        self.inner.state.lock().await.in_flight.len()
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn ready_pid(&self, key: &StandbyKey) -> Option<u32> {
-        self.inner
-            .state
-            .lock()
-            .await
-            .ready
-            .get(key)
-            .and_then(|e| e.proc.pid())
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn wait_ready(&self, key: &StandbyKey, timeout: Duration) -> Option<u32> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if let Some(pid) = self.ready_pid(key).await {
-                return Some(pid);
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
-    }
-}
+   
+   
+   
+   }
 
 fn spawn_replenish_task(
     inner: &Arc<StandbyPoolInner>,

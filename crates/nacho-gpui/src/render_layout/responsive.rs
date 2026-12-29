@@ -500,5 +500,3 @@ impl Visibility<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests;

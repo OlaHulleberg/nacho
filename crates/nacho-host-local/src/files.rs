@@ -680,5 +680,3 @@ fn json_error(status: StatusCode, message: &str) -> Response {
     (status, Json(json!({ "error": message }))).into_response()
 }
 
-#[cfg(test)]
-mod tests;

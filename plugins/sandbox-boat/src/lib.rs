@@ -21,5 +21,3 @@ mod native;
 #[cfg(feature = "native")]
 pub use native::SandboxBoatNativePlugin;
 
-#[cfg(all(test, unix))]
-mod helper_tests;

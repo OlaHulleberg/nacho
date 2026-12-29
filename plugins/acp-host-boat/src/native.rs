@@ -9,7 +9,7 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 
 pub struct AcpHostBoatNativePlugin {
     ctx: Mutex<Option<Context>>,
-    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     lifecycle: crate::LeaseLock,
 }
 
@@ -17,7 +17,7 @@ impl AcpHostBoatNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
-            #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             lifecycle: crate::LeaseLock::default(),
         }
     }
@@ -149,7 +149,7 @@ impl PluginInstance for AcpHostBoatNativePlugin {
                     .map_err(kernel_error)?;
                 Payload::json(&output)
             };
-            #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             if api::mutates_lifecycle(service, method) {
                 let lease_ms = match method {
                     "ensure_endpoint" | "apply" => crate::provision::DEPLOY_TIMEOUT_MS + 30_000,

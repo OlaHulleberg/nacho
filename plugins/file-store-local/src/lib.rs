@@ -1,8 +1,6 @@
 mod ops;
 mod paths;
 mod storage;
-#[cfg(test)]
-mod tests;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};

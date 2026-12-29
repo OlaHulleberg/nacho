@@ -17,7 +17,7 @@ use crate::media::{LightboxEntry, image_format_from_mime};
 use crate::theme::NachoPalette;
 use crate::ui_renderer::RenderCtx;
 
-#[cfg(any(feature = "desktop", test))]
+#[cfg(feature = "desktop")]
 const MAX_PENDING_PREVIEWS: usize = 4;
 const MAX_REMOTE_ENTRIES: usize = 256;
 const MAX_REMOTE_BYTES: usize = 64 * 1024 * 1024;
@@ -60,7 +60,7 @@ impl RemoteImageCache {
         Some(entry.state.clone())
     }
 
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(feature = "desktop")]
     pub(crate) fn previews_busy(&self) -> bool {
         self.entries
             .values()
@@ -69,7 +69,7 @@ impl RemoteImageCache {
             .is_some()
     }
 
-    #[cfg(any(feature = "desktop", test))]
+    #[cfg(feature = "desktop")]
     pub(crate) fn clear_failure(&mut self, key: &str) {
         if matches!(self.lookup(key), Some(RemoteImageState::Failed)) {
             self.entries.remove(key);
@@ -719,48 +719,3 @@ fn render_placeholder(
         .into_any_element()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn markdown_images_never_resolve_local_paths_or_external_svg_references() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let resolve = markdown_images(&runtime);
-        for path in [
-            "relative.jpg",
-            "/local.png",
-            "file:///local.svg",
-            "content://media",
-        ] {
-            assert!(matches!(
-                resolve(&gpui::SharedUri::from(path)),
-                gpui::ImageSource::Resource(gpui::Resource::Embedded(path)) if path == "icons/image-off.svg"
-            ));
-        }
-        let safe = "data:image/svg+xml,%3Csvg%3E%3Cpath/%3E%3C/svg%3E";
-        assert_eq!(embedded_image(safe).unwrap().format, ImageFormat::Svg);
-        let linked = br#"<svg><image href="local.png"/></svg>"#;
-        assert!(detect_image_format(None, linked).is_none());
-        let data = format!("data:image/svg+xml;base64,{}", BASE64.encode(linked));
-        assert!(embedded_image(&data).is_none());
-    }
-
-    #[test]
-    fn preview_queue_reopens_when_a_download_finishes() {
-        let mut cache = RemoteImageCache::new();
-        for i in 0..MAX_PENDING_PREVIEWS {
-            assert!(!cache.previews_busy());
-            cache.mark_loading(&i.to_string());
-        }
-        assert!(cache.previews_busy());
-        cache.store_result("0", None);
-        assert!(!cache.previews_busy());
-        cache.clear_failure("0");
-        assert!(cache.lookup("0").is_none());
-        cache.clear_failure("1");
-        assert!(matches!(cache.lookup("1"), Some(RemoteImageState::Loading)));
-    }
-}

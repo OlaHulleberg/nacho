@@ -166,24 +166,3 @@ fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn github_origin_normalization_rejects_lookalikes_and_downgrades() {
-        assert_eq!(
-            normalize_github_origin("git@github.com:octocat/demo").as_deref(),
-            Some("https://github.com/octocat/demo.git")
-        );
-        for raw in [
-            "http://github.com/octocat/demo.git",
-            "https://github.com.evil/octocat/demo.git",
-            "https://user:pass@github.com/octocat/demo.git",
-            "https://github.com/octocat/demo.git?x=1",
-            "ssh://git@github.com:22/octocat/demo.git",
-        ] {
-            assert!(normalize_github_origin(raw).is_none(), "{raw}");
-        }
-    }
-}

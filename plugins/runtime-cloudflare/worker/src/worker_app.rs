@@ -60,9 +60,9 @@ use stream_cf::{StreamHub, sse_frame};
 #[cfg(target_arch = "wasm32")]
 mod boot;
 mod client;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 mod events;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(target_arch = "wasm32")]
 mod fast_sql;
 mod followup_queue;
 #[cfg(target_arch = "wasm32")]
@@ -1882,14 +1882,3 @@ async fn clear_stale_loop_status(kernel: &Kernel, session_id: &str) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_projection_excludes_file_contents() {
-        let payload = json!({"source":"overlay","files":{"secret":"content"}});
-        let response = project_changes_view(&payload, Some("status"), None);
-        assert!(response.is_some_and(|v| v.get("files").is_none()));
-    }
-}

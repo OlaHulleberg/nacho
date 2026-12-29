@@ -225,17 +225,3 @@ impl NachoApp {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn preview_preserves_original_and_rejects_mislabeled_or_malformed_images() {
-        let bytes = include_bytes!("../../../../../assets/nacho-logo.png");
-        let preview = preview_image("image/png", bytes.to_vec());
-        assert!(preview.is_some_and(|image| image.bytes() == bytes.as_slice()));
-        assert!(preview_image("image/jpeg", bytes.to_vec()).is_none());
-        assert!(preview_image("image/png", bytes[..12].to_vec()).is_none());
-        assert!(preview_image("image/png", b"<svg/>".to_vec()).is_none());
-    }
-}

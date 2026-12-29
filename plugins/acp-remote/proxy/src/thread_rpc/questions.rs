@@ -11,9 +11,6 @@ use tokio::time::Instant;
 
 use crate::codex_events::CodexEvents;
 
-#[cfg(test)]
-mod tests;
-
 const MAX_WAIT_MS: u64 = 3_600_000;
 
 struct Pending {

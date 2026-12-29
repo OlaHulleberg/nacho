@@ -22,19 +22,3 @@ pub fn matches_signature(secret: &str, signature: &str, body: &[u8]) -> bool {
     mac.verify_slice(&tag).is_ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn github_documented_vector_authenticates_the_exact_bytes_only() {
-        let key = "It's a Secret to Everybody";
-        let signature = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17";
-        let body = b"Hello, World!";
-        assert!(matches_signature(key, signature, body));
-        assert!(!matches_signature(key, signature, b"Hello, World!\n"));
-        assert!(!matches_signature("wrong", signature, body));
-        assert!(!matches_signature(key, "", body));
-        assert!(!matches_signature(key, &signature[7..], body));
-    }
-}

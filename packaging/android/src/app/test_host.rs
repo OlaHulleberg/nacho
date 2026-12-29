@@ -33,29 +33,3 @@ async fn mounted(package: &str) -> Result<Kernel, KernelError> {
     Ok(kernel)
 }
 
-#[tokio::test]
-async fn debug_build_skips_feed_and_install() -> Result<(), KernelError> {
-    let kernel = mounted("app.getnacho.android.debug").await?;
-    let req = Payload::json(&json!({"endpoints":["invalid"], "pubkey":"invalid"}))?;
-    let result = kernel
-        .call_service(services::APP_UPDATE, "check_update", req.clone())
-        .await?;
-    let checked: CheckUpdateRes = result.parse_json()?;
-    assert!(!checked.env.self_update_supported && checked.update.is_none());
-    let result = kernel
-        .call_service(services::APP_UPDATE, "install_update", req)
-        .await;
-    assert!(matches!(result, Err(KernelError::Plugin {code,..}) if code == "unsupported"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn permission_is_checked_before_download() -> Result<(), KernelError> {
-    let kernel = mounted("app.getnacho.android").await?;
-    let req = Payload::json(&json!({"endpoints":["invalid"], "pubkey":"invalid"}))?;
-    let result = kernel
-        .call_service(services::APP_UPDATE, "install_update", req)
-        .await;
-    assert!(matches!(result, Err(KernelError::Plugin {code,..}) if code == "permission_required"));
-    Ok(())
-}

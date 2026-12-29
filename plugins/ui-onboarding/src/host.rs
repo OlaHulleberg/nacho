@@ -46,8 +46,3 @@ pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Value, HostError> {
     serde_json::to_value(value).map_err(|error| HostError::new("serialize", error.to_string()))
 }
 
-#[cfg(test)]
-#[allow(clippy::expect_used)]
-pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
-    nacho_sdk::poll_once(future).expect("test future should be ready")
-}

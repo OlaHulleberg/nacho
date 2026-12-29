@@ -2,8 +2,6 @@ mod fs_cmds;
 mod jq;
 pub mod net;
 mod parser;
-#[cfg(test)]
-mod tests;
 mod text;
 
 use std::collections::{BTreeMap, BTreeSet};

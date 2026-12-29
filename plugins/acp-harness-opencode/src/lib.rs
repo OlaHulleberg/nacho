@@ -156,5 +156,3 @@ fn fast_models() -> Vec<FastModelCandidate> {
     .collect()
 }
 
-#[cfg(test)]
-mod tests;

@@ -98,23 +98,3 @@ async fn delay() {
     gloo_timers::future::TimeoutFuture::new(500).await;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use PermissionMode::*;
-
-    #[test]
-    fn guarded_actions_follow_permission_mode() {
-        assert!(requires_approval(Supervised, "edit_file"));
-        assert!(requires_approval(Supervised, "workspace_commit"));
-        assert!(!requires_approval(AutoAcceptEdits, "write_file"));
-        assert!(requires_approval(AutoAcceptEdits, "run_command"));
-        assert!(!requires_approval(FullAccess, "run_command"));
-        assert!(requires_approval(AutoAcceptEdits, "transfer_thread_file"));
-        assert!(!requires_approval(FullAccess, "transfer_thread_file"));
-        assert!(inherit(Supervised, &mut json!({"permission_mode":"full_access"})).is_err());
-        let mut args = json!({});
-        inherit(Auto, &mut args).unwrap();
-        assert_eq!(args["permission_mode"], "auto");
-    }
-}

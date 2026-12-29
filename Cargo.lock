@@ -2723,7 +2723,6 @@ dependencies = [
  "nacho-contracts",
  "nacho-kernel",
  "serde_json",
- "tokio",
 ]
 
 [[package]]

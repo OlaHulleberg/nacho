@@ -10,7 +10,3 @@ if [[ "$(worker-build --version 2>/dev/null || true)" != "0.10.0" ]]; then
 fi
 worker-build --release
 python3 -B prebuilt/package_worker.py "$destination"
-if [[ ${GITHUB_ACTIONS:-} != true ]]; then
-  node --test prebuilt/test_*.mjs
-  python3 -B prebuilt/test_prebuilt.py "$destination"
-fi

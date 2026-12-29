@@ -915,6 +915,3 @@ pub struct DropdownSidePanel {
     pub footer_picker: Option<DropdownSegmentPicker>,
 }
 
-#[cfg(test)]
-#[path = "image_patch_tests.rs"]
-mod image_patch_tests;

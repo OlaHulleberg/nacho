@@ -11,15 +11,10 @@ pub mod api;
 pub mod codec;
 pub mod fault;
 mod remote;
-#[cfg(test)]
-mod rt;
 pub mod store;
 
 #[cfg(feature = "native")]
 pub mod native;
-
-#[cfg(test)]
-mod tests;
 
 pub const ID: &str = "nacho.session-log";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

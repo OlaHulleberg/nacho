@@ -358,12 +358,7 @@ impl ProxyState {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_mcp_foreground_cutoff(mut self, cutoff: Duration) -> Self {
-        self.mcp_foreground_cutoff = cutoff;
-        self
-    }
-
+   
     pub(crate) async fn set_listen_port(&self, port: u16) {
         *self.listen_port.lock().await = port;
     }
