@@ -8,11 +8,11 @@ use serde_json::{Value, json};
 
 use super::{
     BoatAcpConfig, BoatAcpVmState, ensure_endpoint, load_effective_config, operation_pool,
-    probe_url, probe_url_with_timeout,
 };
 use crate::host::{Host, HostError, decode, encode};
 use crate::lease::{self, EnsureLeaseReq, LeasePolicy, LeaseRunCtx, SandboxRecord};
 use crate::manifest::{NAMESPACE, UPDATE_SERVICE};
+use crate::route::{probe_url, probe_url_with_timeout};
 use crate::{provision, release, store};
 
 const CHECK_PROBE_TIMEOUT_MS: u64 = 1_200;

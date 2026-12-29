@@ -45,6 +45,22 @@ impl Identity {
             && !id.instance_generation.trim().is_empty())
         .then_some(id)
     }
+
+    pub(crate) fn mismatch_summary(&self, live: &Self) -> String {
+        let expected_gen: String = self.instance_generation.chars().take(12).collect();
+        let live_gen: String = live.instance_generation.chars().take(12).collect();
+        format!(
+            "expected v{}/{} (api {}, gen {}), got v{}/{} (api {}, gen {})",
+            self.version,
+            self.build_id,
+            self.proxy_api,
+            expected_gen,
+            live.version,
+            live.build_id,
+            live.proxy_api,
+            live_gen,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

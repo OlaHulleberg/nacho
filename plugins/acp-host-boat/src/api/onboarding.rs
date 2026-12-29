@@ -1,4 +1,5 @@
 use super::*;
+use nacho_boat_client::http::boat_json;
 use nacho_boat_client::{CONNECTION_KEY, CONNECTION_NAMESPACE};
 
 pub(super) async fn register(host: &impl Host) {
