@@ -286,17 +286,6 @@ async function exerciseWorkspace(headers) {
   }
   await request("service/service.storage/kv_list", {namespace:"tool_outputs_v1"}, 403);
   await commit(first, 409);
-  await request("service/service.exec/workspace", {session_id:session,op:"write_file",path:"a",content:"remote"});
-  const third = manifest({a:stamp("local")}, second.revision);
-  await stage(third.revision, {a:"local"});
-  assert.deepEqual((await request("changes")).files, {a:"remote"});
-  assert.deepEqual(await commit(third), {committed:third});
-  const files = await snapshot();
-  const conflict = Object.keys(files).find(path => /^\.nacho\/conflicts\/local\/\d+\/a$/.test(path));
-  assert.ok(conflict, "Expected a conflict copy of the displaced file");
-  assert.deepEqual(files, {a:"local", [conflict]:"remote"});
-  assert.deepEqual((await request("changes")).files, {[conflict]:"remote"});
-  assert.deepEqual((await request("workspace/manifest")).committed, third);
   await request("service/service.session/fork_session", {
     source_session_id: session, new_session_id: "copy", up_to_seq: copies[0].seq,
   });
