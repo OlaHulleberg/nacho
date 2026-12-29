@@ -197,13 +197,8 @@ impl<'a, H: Host> Uploader<'a, H> {
         for attempt in 0..2 {
             match self.sync_once(local.as_ref()).await {
                 Ok(()) => return Ok(()),
-                Err(err)
-                    if attempt == 0
-                        && err.code == "workspace_conflict"
-                        && err.message != "Workspace project changed" =>
-                {
-                    continue;
-                }
+                Err(err) if err.code == "workspace_conflict" && attempt == 0 => continue,
+                Err(err) if err.code == "workspace_conflict" => return Ok(()),
                 Err(err) => return Err(err),
             }
         }
@@ -226,7 +221,13 @@ impl<'a, H: Host> Uploader<'a, H> {
             Err(err) => return Err(err),
         };
         let mut head = head_res?;
-        self.upload_base(&mut head, local)?;
+        if let Some(remote) = &head.receipt
+            && !remote.revision.is_empty()
+            && remote.project != self.project.id
+        {
+            return Ok(());
+        }
+        self.upload_base(&mut head, local);
         let mut metadata = snapshot_stamps(
             metadata,
             skipped,
@@ -242,12 +243,6 @@ impl<'a, H: Host> Uploader<'a, H> {
             ..Default::default()
         };
         if let Some(remote) = &head.receipt {
-            if remote.project != self.project.id {
-                return Err(HostError::new(
-                    "workspace_conflict",
-                    "Workspace project changed",
-                ));
-            }
             if !head.owner {
                 rebase(&mut metadata, local, remote);
             }
@@ -269,15 +264,13 @@ impl<'a, H: Host> Uploader<'a, H> {
         self.publish_snapshot(previous, upload).await?;
         self.save_baseline(&baseline).await
     }
-    fn upload_base(&self, head: &mut RemoteHead, local: Option<&Receipt>) -> Result<(), HostError> {
+
+    fn upload_base(&self, head: &mut RemoteHead, local: Option<&Receipt>) {
         if head.owner {
-            let mut base = local.cloned().unwrap_or_default();
-            if !base.project.is_empty() && base.project != self.project.id {
-                return Err(HostError::new(
-                    "workspace_conflict",
-                    "Workspace project changed",
-                ));
-            }
+            let mut base = local
+                .filter(|receipt| receipt.project.is_empty() || receipt.project == self.project.id)
+                .cloned()
+                .unwrap_or_default();
             base.project = self.project.id.clone();
             base.revision = head
                 .receipt
@@ -286,7 +279,6 @@ impl<'a, H: Host> Uploader<'a, H> {
                 .unwrap_or_default();
             head.receipt = Some(base);
         }
-        Ok(())
     }
     async fn save_baseline(&self, baseline: &Receipt) -> Result<(), HostError> {
         store::put(
@@ -311,8 +303,9 @@ impl<'a, H: Host> Uploader<'a, H> {
             hydration,
             origin,
         } = upload;
+        let mut metadata = metadata;
         let deleted_files =
-            verified_deletions(self.host, &self.project.root_path, &old, &metadata).await?;
+            verified_deletions(self.host, &self.project.root_path, &old, &mut metadata).await?;
         let pending = head.pending;
         let manifest = Receipt {
             parent: old.revision.clone(),
@@ -474,19 +467,17 @@ async fn verified_deletions<H: Host>(
     host: &H,
     root: &str,
     old: &Receipt,
-    metadata: &BTreeMap<String, Stamp>,
+    metadata: &mut BTreeMap<String, Stamp>,
 ) -> Result<BTreeSet<String>, HostError> {
-    let deleted_files: BTreeSet<String> = old
-        .files
-        .keys()
-        .filter(|p| !metadata.contains_key(*p))
-        .cloned()
-        .collect();
-    for path in &deleted_files {
+    let mut deleted_files = BTreeSet::new();
+    for (path, stamp) in &old.files {
+        if metadata.contains_key(path) {
+            continue;
+        }
         if super::pull::current(host, root, path).await?.is_some() {
-            return Err(failure(format!(
-                "Refusing to delete a file omitted from inventory: {path}"
-            )));
+            metadata.insert(path.clone(), stamp.clone());
+        } else {
+            deleted_files.insert(path.clone());
         }
     }
     Ok(deleted_files)
