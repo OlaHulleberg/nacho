@@ -694,7 +694,7 @@ impl Db {
             ));
         }
         #[cfg(target_arch="wasm32")]
-        self.rows("UPDATE kv SET value=json_set(value,'$.grants.\"github.access\".value',?,'$.revision',json_extract(value,'$.revision')+1) WHERE namespace='permissions_zones' AND key='root'",vec![update.policy.as_str().into()])?;
+        self.rows("UPDATE kv SET value=json_set(value,'$.grants.\"github.access\"',json_object('kind','enum','value',?),'$.revision',json_extract(value,'$.revision')+1) WHERE namespace='permissions_zones' AND key='root'",vec![update.policy.as_str().into()])?;
         self.load()
     }
 

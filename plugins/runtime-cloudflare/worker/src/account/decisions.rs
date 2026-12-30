@@ -13,22 +13,28 @@ fn valid_revision(revision: i64) -> bool {
 impl Db {
     pub fn publish_decision_root(
         &self,
-        root: &str,
+        (root, zone): (&str, &str),
         revision: i64,
         has_pending: bool,
         now: i64,
     ) -> Result<bool> {
-        if !valid_key(root) || root.contains('/') || !valid_revision(revision) {
+        if !valid_key(root)
+            || root.contains('/')
+            || !nacho_contracts::permissions::valid_zone_id(zone)
+            || !valid_revision(revision)
+        {
             return Err(INVALID);
         }
         let rows = self.rows(
             "INSERT INTO decision_roots(root_session_id,revision,has_pending,updated_at_ms,zone_id)
-             VALUES(?,?,?,?,COALESCE((SELECT zone_id FROM threads WHERE session_id=?),'root'))
+             VALUES(?,?,?,?,COALESCE((SELECT zone_id FROM threads WHERE session_id=?),?))
              ON CONFLICT(root_session_id) DO UPDATE SET revision=excluded.revision,
-             has_pending=excluded.has_pending, updated_at_ms=excluded.updated_at_ms
+             has_pending=excluded.has_pending, updated_at_ms=excluded.updated_at_ms,
+             zone_id=excluded.zone_id
              WHERE excluded.revision > decision_roots.revision
              OR (excluded.revision = decision_roots.revision
-             AND excluded.has_pending != decision_roots.has_pending)
+             AND (excluded.has_pending != decision_roots.has_pending
+             OR excluded.zone_id != decision_roots.zone_id))
              RETURNING root_session_id",
             vec![
                 root.into(),
@@ -36,6 +42,7 @@ impl Db {
                 i64::from(has_pending).into(),
                 now.into(),
                 root.into(),
+                zone.into(),
             ],
         )?;
         Ok(!rows.is_empty())

@@ -229,6 +229,7 @@ pub(super) async fn direct<H: Host>(
     cfg: &GithubConfig,
     method: &str,
     input: &Value,
+    session: &str,
 ) -> Result<GithubCloudWritePolicy, HostError> {
     let view = matching_view(host, cfg).await?;
     let target = input["owner"]
@@ -241,12 +242,20 @@ pub(super) async fn direct<H: Host>(
     };
     let access = access(&view, target, branch)?;
     if method == "merge_pr" || (method == "put_file" && branch.is_none_or(str::is_empty)) {
+        let grants = crate::tools::grants(host, session).await?;
         let merge = if method == "merge_pr" {
             input["number"].as_u64()
         } else {
             None
         };
-        implicit_target(host, cfg, effective(&view, target), None, merge.zip(target)).await?;
+        implicit_target(
+            host,
+            cfg,
+            effective(&view, target),
+            Some(&grants),
+            merge.zip(target),
+        )
+        .await?;
     }
     Ok(access.policy)
 }

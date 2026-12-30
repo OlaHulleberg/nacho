@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use nacho_contracts::github::{
     CloudPushIntentReq, CloudPushIntentRes, GithubAuthorityApiReq, GithubAuthorityApiRes,
-    GithubCloudEffectivePolicy, GithubCloudWritePolicy,
+    GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudWritePolicy,
 };
 
 use super::gh_policy::{
@@ -964,7 +964,13 @@ async fn require_gh_write_policy(server: &ServerContext<'_>, path: &str) -> Resu
             Err(denied())
         };
     }
-    Ok(())
+    let value = ui_json(server, "/internal/github/account-status", json!({})).await?;
+    let view: GithubCloudAccountView = decode(value)?;
+    if view.policy == GithubCloudWritePolicy::FullAccess {
+        Ok(())
+    } else {
+        Err(denied())
+    }
 }
 
 fn gh_authority_request(
@@ -1140,10 +1146,10 @@ fn check_path(
     let pair = repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str()));
     let grants = server.db.authorize_repo(zone, pair, write)?;
     if let Some(method) = write_method
-        && zone != nacho_contracts::permissions::ROOT_ZONE_ID
-        && (super::gh_policy::graphql_path(path)
+        && ((zone != nacho_contracts::permissions::ROOT_ZONE_ID
+            && super::gh_policy::graphql_path(path))
             || (!nacho_github::policy_rules::refs_unrestricted(&grants)
-                && !collaboration_write(method, path)))
+                && (super::gh_policy::graphql_path(path) || !collaboration_write(method, path))))
     {
         return Err(GitError::new(
             403,

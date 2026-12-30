@@ -536,9 +536,22 @@ impl NachoSessionDo {
     }
 
     async fn scope_service(&self,service:&str,method:&str,value:&mut Value)->Result<Option<Response>,KernelError>{
-        if self.role==Role::Session && service==services::ORCHESTRATION && value.is_object(){
-            let meta=crate::peer_threads::authority(&self.state,&self.env)?;
-            value["caller_session_id"]=json!(meta.id);
+        if self.role == Role::Session
+            && matches!(service, services::ORCHESTRATION | services::GITHUB)
+        {
+            if value.is_null() {
+                *value = json!({});
+            }
+            if value.is_object() {
+                let meta = crate::peer_threads::authority(&self.state, &self.env)?;
+                if service == services::ORCHESTRATION {
+                    value["caller_session_id"] = json!(meta.id);
+                } else if !value["session_id"].as_str().is_some_and(|id| {
+                    turns::session_meta(&self.state.storage().sql(), id).is_some()
+                }) {
+                    value["session_id"] = json!(meta.id);
+                }
+            }
         }
         if service==services::PERMISSIONS && method=="delete_zone" {
             let result=account::edge::internal(&self.env,"/internal/zone-in-use",None,value).await.map_err(worker_failure)?;

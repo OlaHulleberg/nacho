@@ -234,20 +234,13 @@ pub(crate) async fn direct<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    if !crate::tools::check(
-        host,
-        input["session_id"].as_str().unwrap_or_default(),
-        method,
-        &input,
-        true,
-    )
-    .await?
-    {
+    let session = input["session_id"].as_str().unwrap_or_default();
+    if !crate::tools::check(host, session, method, &input, true).await? {
         return Err(HostError::new("approval_required", "Approval required"));
     }
     prepare::validate_direct(method, &input)?;
     let cfg = client::require_config(host).await?;
-    let access = policy::direct(host, &cfg, method, &input).await?;
+    let access = policy::direct(host, &cfg, method, &input, session).await?;
     if access != GithubCloudWritePolicy::FullAccess {
         return Err(HostError::new(
             "approval_required",

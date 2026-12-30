@@ -177,13 +177,13 @@ fn upsert(state: &State, update: Update) -> Result<Value> {
     Ok(result)
 }
 
-fn decision_publish(state: &State, input: Value) -> Result<Value> {
+fn decision_publish(state: &State, input: Value, zone: &str) -> Result<Value> {
     let root = super::decisions::parse_root(&input)?;
     let revision = super::decisions::parse_revision(&input)?;
     let has_pending = super::decisions::parse_has_pending(&input)?;
     let changed = {
         let db = Db(state.storage().sql());
-        db.publish_decision_root(root, revision, has_pending, edge::now())?
+        db.publish_decision_root((root, zone), revision, has_pending, edge::now())?
     };
     if changed {
         watch::broadcast(
@@ -330,7 +330,7 @@ impl Route<'_> {
             ("POST", "/internal/decisions/publish") => Some(
                 body(self.req, 4096)
                     .await
-                    .and_then(|input: Value| decision_publish(self.state, input)),
+                    .and_then(|input: Value| decision_publish(self.state, input, &zone)),
             ),
             ("POST", "/internal/decisions/delete") => Some(
                 body(self.req, 4096)
