@@ -166,7 +166,7 @@ fn runtime_row(target: &RuntimeTarget) -> UiNode {
         service: "service.ui.shell".into(),
         plugin_id: ID.into(),
         action_id: "set_view".into(),
-        payload: json!({"view": "settings", "tab": "runtimes"}),
+        payload: json!({"view": "settings", "tab": "agents"}),
         children: vec![title, status],
         context_menu: Vec::new(),
     }

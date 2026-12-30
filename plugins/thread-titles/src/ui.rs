@@ -1,7 +1,7 @@
 use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, FontFamily, FontWeightSpec, Justify,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, FontWeightSpec, Justify, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
 };
 use serde_json::{Value, json};
 
@@ -25,12 +25,10 @@ pub(crate) fn surface(prefs: &Settings, state: Option<&ProviderStateRes>) -> UiS
         },
         children: rows,
     };
-    let title = UiNode::Box {
-        style: NodeStyle {
-            font_family: Some(FontFamily::Serif),
-            ..Default::default()
-        },
-        children: vec![text("Thread Titles", TextSize::Xl, UiTone::Default)],
+    let title = UiNode::Text {
+        value: "Thread titles".into(),
+        tone: UiTone::Default,
+        bold: true,
     };
     let intro = text(
         "Choose how to name new threads from your first message.",

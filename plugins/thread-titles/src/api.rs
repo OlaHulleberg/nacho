@@ -10,21 +10,11 @@ use crate::manifest::{ID, SHELL, SLOT, SURFACE, UI_SERVICE};
 use crate::{activity, generate, models, settings, ui};
 
 pub(crate) async fn mount(host: &impl Host) {
-    let section = json!({
-        "id":"thread-titles", "plugin_id":ID, "label":"Thread Titles",
-        "icon":"message-square", "slot":SLOT, "order":55
-    });
     let provider = json!({
         "id": SURFACE, "plugin_id": ID, "service": UI_SERVICE,
         "slot": SLOT, "priority": 100, "scoped_invalidation": true
     });
-    if host
-        .call(SHELL, "register_slot_provider", provider)
-        .await
-        .is_ok()
-    {
-        let _ = host.call(SHELL, "register_settings_section", section).await;
-    }
+    let _ = host.call(SHELL, "register_slot_provider", provider).await;
 }
 
 pub(crate) async fn unmount(host: &impl Host) {

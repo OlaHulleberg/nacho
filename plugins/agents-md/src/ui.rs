@@ -6,10 +6,7 @@ const SURFACE: &str = "nacho.agents-md.settings";
 
 pub(super) async fn register(ctx: &Context) -> Result<(), KernelError> {
     let provider = json!({"id":SURFACE,"plugin_id":ID,"service":UI,"slot":SLOT,"priority":100,"scoped_invalidation":true});
-    let section = json!({"id":"agents-md","plugin_id":ID,"label":"AGENTS.md","icon":"file-text","slot":SLOT,"order":54});
     ctx.call_service(SHELL, "register_slot_provider", Payload::json(&provider)?)
-        .await?;
-    ctx.call_service(SHELL, "register_settings_section", Payload::json(&section)?)
         .await?;
     Ok(())
 }
@@ -48,7 +45,7 @@ pub(super) fn surface(value: String) -> UiSurface {
             },
             children: vec![
                 UiNode::Text {
-                    value: "AGENTS.md".into(),
+                    value: "Global instructions".into(),
                     tone: UiTone::Default,
                     bold: true,
                 },

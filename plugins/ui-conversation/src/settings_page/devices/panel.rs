@@ -2,15 +2,11 @@ use super::*;
 use crate::events::attachments::utc_date;
 
 pub(super) fn unavailable(message: &str) -> UiNode {
-    let accounts = Action::new("devices-accounts", "service.ui.shell", "set_view")
-        .label("Accounts")
-        .payload(json!({"view":"settings","tab":"accounts"}))
-        .build();
     UiNode::Column {
         gap: 16,
         children: vec![
-            section_title("Devices", message),
-            nodes::row(8, vec![accounts, refresh()]),
+            section_title("Paired devices", message),
+            nodes::row(8, vec![refresh()]),
         ],
     }
 }
@@ -26,7 +22,7 @@ pub(super) fn render(view: &View, can_show: bool) -> UiNode {
     let account = &view.account;
     let label = account.identity.as_deref().unwrap_or(&account.label);
     let mut children = vec![section_title(
-        "Devices",
+        "Paired devices",
         &format!("Manage devices with access to {label}."),
     )];
     if let Some(list) = &view.list {
@@ -48,7 +44,7 @@ pub(super) fn render(view: &View, can_show: bool) -> UiNode {
         ));
         children.push(rows(list, view.pending.as_deref()));
         children.push(nodes::text(
-            "To sign out of this desktop, use the account menu.",
+            "To sign out of this desktop, use Sign out at the bottom of Settings.",
             TextSize::Xs,
             UiTone::Muted,
         ));

@@ -1,5 +1,5 @@
 use super::*;
-use nacho_contracts::accounts::{AccountProvider, AccountStatus, ListAccountsRes};
+use nacho_contracts::accounts::{AccountProvider, AccountScope, AccountStatus, ListAccountsRes};
 use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::ui::UiActionTarget;
 use serde::Serialize;
@@ -8,7 +8,7 @@ const CONFIRM_NS: &str = "ui_state";
 const CONFIRM_KEY: &str = "account_signout_confirm";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct PendingSignOut {
+pub(super) struct PendingSignOut {
     provider_id: String,
     label: String,
     #[serde(default)]
@@ -18,17 +18,28 @@ struct PendingSignOut {
     action_id: String,
 }
 
-pub(super) async fn section<H: Host>(host: &H) -> UiNode {
-    let list: ListAccountsRes = call_json(host, services::ACCOUNTS, "list", &Value::Null)
-        .await
-        .unwrap_or_default();
-    let pending = load_pending(host).await;
+pub(super) fn signed_in_workspace(list: &ListAccountsRes) -> Option<&AccountProvider> {
+    list.accounts
+        .iter()
+        .filter(|a| {
+            a.scope == AccountScope::Workspace
+                && a.status == AccountStatus::SignedIn
+                && a.sign_out_action.is_some()
+        })
+        .max_by_key(|a| list.primary_id.as_ref() == Some(&a.id))
+}
+
+pub(super) fn section(list: &ListAccountsRes) -> UiNode {
     let heading = section_title(
-        "Accounts",
-        "Identities shared with agents and plugins. Signing in here keeps your runtime and model choices.",
+        "Account & Devices",
+        "Manage your workspace sign-in and connected devices.",
     );
     let mut rows = Vec::new();
-    for provider in &list.accounts {
+    for provider in list
+        .accounts
+        .iter()
+        .filter(|a| a.scope == AccountScope::Workspace)
+    {
         if !rows.is_empty() {
             rows.push(UiNode::Divider);
         }
@@ -43,10 +54,7 @@ pub(super) async fn section<H: Host>(host: &H) -> UiNode {
     } else {
         nodes::boxed(settings_group_style(), rows)
     };
-    let mut children = vec![heading, content];
-    if let Some(pending) = pending.as_ref() {
-        children.push(confirm_modal(pending));
-    }
+    let children = vec![heading, content];
     UiNode::Column { gap: 16, children }
 }
 
@@ -100,12 +108,14 @@ async fn confirm_sign_out<H: Host>(
     }
 }
 
-async fn load_pending<H: Host>(host: &H) -> Option<PendingSignOut> {
+pub(super) async fn load_pending<H: Host>(host: &H) -> Option<PendingSignOut> {
     let req = KvGetReq {
         namespace: CONFIRM_NS.to_owned(),
         key: CONFIRM_KEY.to_owned(),
     };
-    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await.ok()?;
+    let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req)
+        .await
+        .ok()?;
     res.value
         .and_then(|value| serde_json::from_value(value).ok())
 }
@@ -151,25 +161,7 @@ fn account(provider: &AccountProvider) -> UiNode {
 
 fn account_button(provider: &AccountProvider, signed_in: bool) -> Option<UiNode> {
     if signed_in {
-        let action = provider.sign_out_action.as_deref()?;
-        return Some(
-            Action::new(
-                &format!("account-{}", provider.id),
-                SERVICE,
-                "request_account_sign_out",
-            )
-            .plugin_id(ID)
-            .label("Sign out")
-            .payload(json!({
-                "provider_id": provider.id,
-                "label": provider.label,
-                "identity": provider.identity,
-                "service": provider.service,
-                "plugin_id": provider.plugin_id,
-                "action_id": action,
-            }))
-            .build(),
-        );
+        return sign_out_button(provider, &format!("account-{}", provider.id));
     }
     let action = provider.sign_in_action.as_deref()?;
     Some(
@@ -185,7 +177,39 @@ fn account_button(provider: &AccountProvider, signed_in: bool) -> Option<UiNode>
     )
 }
 
-fn confirm_modal(pending: &PendingSignOut) -> UiNode {
+fn confirmation_actions() -> UiNode {
+    nodes::boxed(
+        NodeStyle {
+            axis: Axis::Horizontal,
+            justify: Some(Justify::End),
+            gap: Some(8),
+            ..NodeStyle::default()
+        },
+        vec![
+            Action::new(
+                "settings-cancel-signout",
+                SERVICE,
+                "cancel_account_sign_out",
+            )
+            .plugin_id(ID)
+            .label("Cancel")
+            .variant(ButtonVariant::Ghost)
+            .build(),
+            Action::new(
+                "settings-confirm-signout",
+                SERVICE,
+                "confirm_account_sign_out",
+            )
+            .plugin_id(ID)
+            .label("Sign out")
+            .icon("log-out")
+            .variant(ButtonVariant::Danger)
+            .build(),
+        ],
+    )
+}
+
+pub(super) fn confirm_modal(pending: &PendingSignOut) -> UiNode {
     let title = format!("Sign out of {}?", pending.label);
     let subject = pending
         .identity
@@ -198,27 +222,7 @@ fn confirm_modal(pending: &PendingSignOut) -> UiNode {
     let body = format!(
         "This disconnects {subject} from this device. Your cloud data and resources stay intact, and you can sign back in anytime."
     );
-    let actions = nodes::boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            justify: Some(Justify::End),
-            gap: Some(8),
-            ..NodeStyle::default()
-        },
-        vec![
-            Action::new("settings-cancel-signout", SERVICE, "cancel_account_sign_out")
-                .plugin_id(ID)
-                .label("Cancel")
-                .variant(ButtonVariant::Ghost)
-                .build(),
-            Action::new("settings-confirm-signout", SERVICE, "confirm_account_sign_out")
-                .plugin_id(ID)
-                .label("Sign out")
-                .icon("log-out")
-                .variant(ButtonVariant::Danger)
-                .build(),
-        ],
-    );
+    let actions = confirmation_actions();
     UiNode::Overlay {
         id: "settings-account-signout-dialog".into(),
         dim_backdrop: true,
@@ -246,4 +250,23 @@ fn confirm_modal(pending: &PendingSignOut) -> UiNode {
             ],
         )],
     }
+}
+
+pub(super) fn sign_out_button(provider: &AccountProvider, id: &str) -> Option<UiNode> {
+    let action = provider.sign_out_action.as_deref()?;
+    Some(
+        Action::new(id, SERVICE, "request_account_sign_out")
+            .plugin_id(ID)
+            .icon("log-out")
+            .label("Sign out")
+            .payload(json!({
+                "provider_id": provider.id,
+                "label": provider.label,
+                "identity": provider.identity,
+                "service": provider.service,
+                "plugin_id": provider.plugin_id,
+                "action_id": action,
+            }))
+            .build(),
+    )
 }

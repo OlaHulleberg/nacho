@@ -4,10 +4,9 @@ mod attachments;
 mod compact;
 mod devices;
 mod permissions;
-mod runtimes;
 mod workspaces;
 
-use nacho_contracts::runtime::ListRuntimesRes;
+use nacho_contracts::accounts::ListAccountsRes;
 use nacho_contracts::services;
 use nacho_contracts::ui::{
     Align, Axis, BorderSide, ButtonVariant, Justify, NodeStyle, SurfaceBg, TextSize, UiActionReq,
@@ -16,26 +15,25 @@ use nacho_contracts::ui::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use self::runtimes::runtimes_section;
 use crate::chat;
 use crate::host::{Host, HostError, call_json};
 use crate::manifest::{ID, SERVICE};
 use crate::nodes::{self, Action};
 use crate::projects::{self, ProjectsView};
-use crate::runtime;
+
 use crate::state::StudioState;
 
 const INDEX: &str = "__index";
 type Section<'a> = (&'a str, &'a str, &'a str, i32);
 
 const SECTIONS: [Section<'static>; 7] = [
-    ("runtimes", "Runtimes", "cpu", 20),
-    ("accounts", "Accounts", "user", 30),
-    ("devices", "Devices", "monitor-smartphone", 35),
+    ("general", "General", "sliders-horizontal", 10),
+    ("account", "Account & Devices", "user", 20),
+    ("agents", "Agents & Models", "sparkles", 30),
     ("workspaces", "Workspaces", "folder", 40),
-    ("attachments", "Attachments", "paperclip", 45),
-    ("appearance", "Appearance", "monitor", 50),
-    ("permissions", "Permissions", "shield", 60),
+    ("permissions", "Permissions", "shield", 50),
+    ("integrations", "Integrations", "plug", 60),
+    ("system", "Updates & Advanced", "settings-2", 70),
 ];
 
 #[derive(Debug, Clone, Deserialize)]
@@ -48,6 +46,8 @@ struct ExtraSection {
     order: i32,
     #[serde(default)]
     replaces: Vec<String>,
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 fn default_extra_order() -> i32 {
@@ -65,6 +65,7 @@ async fn load_extra_sections<H: Host>(host: &H) -> Vec<ExtraSection> {
         .await
         .map_or_else(|_| Vec::new(), |ext| ext.settings_sections)
         .into_iter()
+        .filter(|s| normalize_settings_tab(&s.id) == s.id)
         .filter(|s| !SECTIONS.iter().any(|(id, _, _, _)| *id == s.id))
         .collect()
 }
@@ -104,10 +105,12 @@ pub(crate) async fn page<H: Host>(
         resolve_tab_with_extras(&studio.settings_tab, &extras)
     };
     let show_navigation = !compact || index;
-    let runtimes = if index || tab == "runtimes" {
-        runtime::list(host).await
+    let accounts = if show_navigation || tab == "account" {
+        call_json(host, services::ACCOUNTS, "list", &Value::Null)
+            .await
+            .unwrap_or_default()
     } else {
-        ListRuntimesRes::default()
+        ListAccountsRes::default()
     };
     let projects = if show_navigation || tab == "workspaces" {
         projects::load(host, None).await
@@ -119,27 +122,38 @@ pub(crate) async fn page<H: Host>(
             .is_some_and(|client| client.form_factor == nacho_contracts::ui::UiFormFactor::Mobile),
         current: &tab,
         studio,
-        runtimes: &runtimes,
+        accounts: &accounts,
         projects: &projects,
         extras: &extras,
     };
-    if index {
-        return compact::page(INDEX, compact::index(&view));
+    let children = if index {
+        compact::index(&view)
+    } else {
+        pane_content(host, &view, client_context).await
+    };
+    let mut stage = if compact {
+        compact::page(&tab, children)
+    } else {
+        wide_page(&view, children)
+    };
+    if let Some(pending) = accounts::load_pending(host).await {
+        stage.push(accounts::confirm_modal(&pending));
     }
-    let children = pane_content(host, &view, client_context).await;
-    if compact {
-        return compact::page(&tab, children);
-    }
+    nodes::stage(stage)
+}
+
+fn wide_page(view: &NavView<'_>, children: Vec<UiNode>) -> Vec<UiNode> {
+    let tab = view.current;
     let split = nodes::boxed(
         NodeStyle {
             axis: Axis::Horizontal,
             flex_grow: Some(1),
             ..NodeStyle::default()
         },
-        vec![settings_nav(&view), scroll(&tab, 24, children)],
+        vec![settings_nav(view), scroll(tab, 24, children)],
     );
-    let label = tab_label(&tab, &extras);
-    nodes::stage(vec![top_bar(&label, studio.sidebar_open), split])
+    let label = tab_label(tab, view.extras);
+    vec![top_bar(&label, view.studio.sidebar_open), split]
 }
 
 fn scroll(tab: &str, padding: u16, children: Vec<UiNode>) -> UiNode {
@@ -177,24 +191,120 @@ async fn pane_content<H: Host>(
                 },
             ));
         }
+        if let Some(parent) = extra.parent.as_deref() {
+            slot.insert(
+                0,
+                Action::new("settings-parent", "service.ui.shell", "set_view")
+                    .icon("arrow-left")
+                    .label(&tab_label(parent, view.extras))
+                    .variant(ButtonVariant::Ghost)
+                    .payload(json!({"view":"settings","tab":parent}))
+                    .build(),
+            );
+        }
         slot
     } else {
-        vec![match view.current {
-            "accounts" => accounts::section(host).await,
-            "devices" => devices::section(host, client_context).await,
-            "workspaces" => workspaces::section(view.projects, view.studio, view.mobile),
-            "appearance" => appearance::section(view.studio, client_context),
-            "attachments" => attachments::section(view.studio),
-            "permissions" => permissions::section(host, view.studio).await,
-            _ => runtimes_section(host, view.runtimes).await,
-        }]
+        match view.current {
+            "account" => vec![
+                accounts::section(view.accounts),
+                devices::section(host, client_context).await,
+            ],
+            "agents" => agents(host, client_context).await,
+            "workspaces" => vec![workspaces::section(view.projects, view.studio, view.mobile)],
+            "permissions" => vec![permissions::section(host).await],
+            "integrations" => integrations(view.extras),
+            "system" => system(host, view, client_context).await,
+            _ => general(host, view, client_context).await,
+        }
     };
-    if view.studio.settings_tab == "agents"
+    if view.current == "agents"
         && let Some(message) = view.studio.status_banner.as_deref()
     {
         children.insert(0, chat::banner(message));
     }
     children
+}
+
+async fn general(
+    host: &impl Host,
+    view: &NavView<'_>,
+    client: Option<&UiClientContext>,
+) -> Vec<UiNode> {
+    let mut rows = vec![appearance::section(view.studio, client)];
+    if !view.mobile {
+        rows.extend(chat::shell_slot(host, "settings:voice", client).await);
+    }
+    rows.extend(chat::shell_slot(host, "settings:thread-titles", client).await);
+    rows.push(attachments::control(view.studio));
+    rows
+}
+
+async fn agents(host: &impl Host, client: Option<&UiClientContext>) -> Vec<UiNode> {
+    let mut rows = chat::shell_slot(host, "settings:agents", client).await;
+    if rows.is_empty() {
+        rows.push(section_title(
+            "Agents & Models",
+            "Agent settings are unavailable.",
+        ));
+    }
+    rows.extend(chat::shell_slot(host, "settings:agents-md", client).await);
+    rows
+}
+
+fn integrations(extras: &[ExtraSection]) -> Vec<UiNode> {
+    let mut children: Vec<_> = extras
+        .iter()
+        .filter(|e| e.parent.as_deref() == Some("integrations"))
+        .collect();
+    children.sort_by_key(|e| e.order);
+    if children.is_empty() {
+        return vec![section_title(
+            "Integrations",
+            "No integrations are available.",
+        )];
+    }
+    let rows = children
+        .into_iter()
+        .map(|e| compact::row(&e.id, &e.label, &e.icon, None))
+        .collect();
+    vec![
+        section_title("Integrations", "Manage connected services."),
+        nodes::boxed(settings_group_style(), rows),
+    ]
+}
+
+async fn system(
+    host: &impl Host,
+    view: &NavView<'_>,
+    client: Option<&UiClientContext>,
+) -> Vec<UiNode> {
+    let mut rows = chat::shell_slot(host, "settings:updates", client).await;
+    let mut advanced = Vec::new();
+    advanced.extend(permissions::devtools_section(host, view.studio, client).await);
+    advanced.extend(chat::shell_slot(host, "settings:compute-advanced", client).await);
+    if !view.mobile {
+        advanced.extend(chat::shell_slot(host, "settings:updates-advanced", client).await);
+    }
+    if !advanced.is_empty() {
+        rows.push(UiNode::Collapsible {
+            id: "settings-advanced".into(),
+            title: "Advanced / Developer".into(),
+            subtitle: None,
+            trailing: None,
+            icon: None,
+            tone: UiTone::Default,
+            default_open: false,
+            live: false,
+            children: advanced,
+        });
+    }
+    if rows.is_empty() {
+        rows.push(section_title(
+            "Updates & Advanced",
+            "No update or advanced settings are available.",
+        ));
+    }
+    rows
 }
 
 pub(crate) async fn action<H: Host>(
@@ -203,9 +313,10 @@ pub(crate) async fn action<H: Host>(
     client_context: Option<UiClientContext>,
 ) -> Result<UiActionRes, HostError> {
     match request.action_id.as_str() {
-        "refresh_devices" | "request_device_revoke" | "cancel_device_revoke" | "confirm_device_revoke" => {
-            devices::apply(host, request, client_context.as_ref()).await
-        }
+        "refresh_devices"
+        | "request_device_revoke"
+        | "cancel_device_revoke"
+        | "confirm_device_revoke" => devices::apply(host, request, client_context.as_ref()).await,
         "set_attachment_retention" => attachments::apply(host, &request.payload).await,
         "submit_workspace_repo" => workspaces::add_repo(host, &request.payload).await,
         "submit_workspace_folder" => workspaces::add(host, &request.payload).await,
@@ -215,9 +326,6 @@ pub(crate) async fn action<H: Host>(
         "toggle_scope" | "reset_overrides" => {
             permissions::apply(host, request, client_context).await
         }
-        "request_runtime_disconnect" | "cancel_runtime_disconnect" | "confirm_runtime_disconnect" => {
-            runtimes::disconnect::apply(host, request, client_context).await
-        }
         "request_account_sign_out" | "cancel_account_sign_out" | "confirm_account_sign_out" => {
             accounts::apply(host, request, client_context).await
         }
@@ -225,12 +333,12 @@ pub(crate) async fn action<H: Host>(
     }
 }
 
-fn sections(extras: &[ExtraSection], mobile: bool) -> Vec<Section<'_>> {
+fn sections(extras: &[ExtraSection]) -> Vec<Section<'_>> {
     let mut entries: Vec<_> = SECTIONS
         .into_iter()
-        .filter(|(id, _, _, _)| !is_replaced(id, extras) && !(mobile && *id == "devices"))
+        .filter(|(id, _, _, _)| !is_replaced(id, extras))
         .collect();
-    entries.extend(extras.iter().map(|extra| {
+    entries.extend(extras.iter().filter(|e| e.parent.is_none()).map(|extra| {
         (
             extra.id.as_str(),
             extra.label.as_str(),
@@ -242,7 +350,18 @@ fn sections(extras: &[ExtraSection], mobile: bool) -> Vec<Section<'_>> {
     entries
 }
 
+pub(crate) fn normalize_settings_tab(tab: &str) -> &str {
+    match tab {
+        "appearance" | "attachments" | "voice" | "thread-titles" => "general",
+        "accounts" | "devices" => "account",
+        "runtimes" | "compute" | "acp-agents" | "sandboxes" | "agents-md" => "agents",
+        "updates" => "system",
+        other => other,
+    }
+}
+
 fn resolve_tab_with_extras(tab: &str, extras: &[ExtraSection]) -> String {
+    let tab = normalize_settings_tab(tab);
     if extras.iter().any(|s| s.id == tab) {
         return tab.to_owned();
     }
@@ -255,26 +374,18 @@ fn resolve_tab_with_extras(tab: &str, extras: &[ExtraSection]) -> String {
     {
         return tab.to_owned();
     }
-    sections(extras, false)
-        .first()
-        .map_or("runtimes", |(id, _, _, _)| *id)
-        .to_owned()
+    "general".into()
 }
 
 fn tab_label(tab: &str, extras: &[ExtraSection]) -> String {
     if let Some(extra) = extras.iter().find(|s| s.id == tab) {
         return extra.label.clone();
     }
-    match tab {
-        "accounts" => "Accounts",
-        "devices" => "Devices",
-        "workspaces" => "Workspaces",
-        "attachments" => "Attachments",
-        "appearance" => "Appearance",
-        "permissions" => "Permissions",
-        _ => "Runtimes",
-    }
-    .to_owned()
+    SECTIONS
+        .iter()
+        .find(|s| s.0 == tab)
+        .map_or("General", |s| s.1)
+        .into()
 }
 
 fn top_bar(label: &str, sidebar_open: bool) -> UiNode {
@@ -299,7 +410,7 @@ struct NavView<'a> {
     mobile: bool,
     current: &'a str,
     studio: &'a StudioState,
-    runtimes: &'a ListRuntimesRes,
+    accounts: &'a ListAccountsRes,
     projects: &'a ProjectsView,
     extras: &'a [ExtraSection],
 }
@@ -313,21 +424,50 @@ fn settings_nav(view: &NavView<'_>) -> UiNode {
         },
         vec![crate::art::display("Settings", 26, false, None)],
     )];
-    for (id, label, icon, _) in sections(view.extras, view.mobile) {
+    let active = view
+        .extras
+        .iter()
+        .find(|e| e.id == view.current)
+        .and_then(|e| e.parent.as_deref())
+        .unwrap_or(view.current);
+    for (id, label, icon, _) in sections(view.extras) {
         items.push(settings_nav_item(
             id,
             label,
             icon,
             builtin_nav_badge(id, view),
-            view.current == id,
+            active == id,
         ));
     }
-    items.push(session_actions(NodeStyle {
+    let footer = NodeStyle {
         axis: Axis::Vertical,
         border: Some(BorderSide::Top),
-        ..NodeStyle::default()
-    }));
-    settings_nav_panel(items)
+        ..Default::default()
+    };
+    let list = nodes::boxed(
+        NodeStyle {
+            axis: Axis::Vertical,
+            flex_grow: Some(1),
+            overflow: Some(nacho_contracts::ui::OverflowMode::ScrollY),
+            gap: Some(2),
+            ..Default::default()
+        },
+        items,
+    );
+    let mut rail = vec![list, session_actions(footer.clone())];
+    if !view.mobile
+        && let Some(account) = accounts::signed_in_workspace(view.accounts)
+        && let Some(button) = accounts::sign_out_button(account, "settings-footer-signout")
+    {
+        rail.push(nodes::boxed(
+            NodeStyle {
+                padding_y: Some(10),
+                ..footer
+            },
+            vec![button],
+        ));
+    }
+    settings_nav_panel(rail)
 }
 
 pub(super) fn session_actions(style: NodeStyle) -> UiNode {
@@ -351,8 +491,8 @@ fn settings_nav_panel(items: Vec<UiNode>) -> UiNode {
                 primary_selection: None,
                 ..Default::default()
             })),
-            width: Some(200),
-            overflow: Some(nacho_contracts::ui::OverflowMode::ScrollY),
+            width: Some(236),
+
             full_height: true,
             padding_x: Some(10),
             padding_y: Some(12),
@@ -368,7 +508,7 @@ fn settings_nav_panel(items: Vec<UiNode>) -> UiNode {
 fn builtin_nav_badge(id: &str, view: &NavView<'_>) -> Option<String> {
     match id {
         "workspaces" => Some(view.projects.projects.len().to_string()),
-        "appearance" => Some(if view.studio.theme_mode == "light" {
+        "general" => Some(if view.studio.theme_mode == "light" {
             "Day".to_owned()
         } else {
             "Night".to_owned()

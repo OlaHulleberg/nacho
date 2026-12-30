@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn page(tab: &str, children: Vec<UiNode>) -> UiNode {
+pub(super) fn page(tab: &str, children: Vec<UiNode>) -> Vec<UiNode> {
     let back = if tab == INDEX {
         let arrow = Action::new("settings-back", "service.ui.shell", "back")
             .icon("arrow-left")
@@ -22,11 +22,11 @@ pub(super) fn page(tab: &str, children: Vec<UiNode>) -> UiNode {
         vec![link]
     };
     let bar = nodes::header::bar(nodes::header::identity(None, back), Vec::new());
-    nodes::stage(vec![bar, scroll(tab, 14, children)])
+    vec![bar, scroll(tab, 14, children)]
 }
 
 pub(super) fn index(view: &NavView<'_>) -> Vec<UiNode> {
-    let mut groups: Vec<UiNode> = sections(view.extras, view.mobile)
+    let mut groups: Vec<UiNode> = sections(view.extras)
         .chunk_by(|a, b| group_name(a.3) == group_name(b.3))
         .map(|entries| group(view, entries))
         .collect();
@@ -36,8 +36,8 @@ pub(super) fn index(view: &NavView<'_>) -> Vec<UiNode> {
 
 fn group_name(order: i32) -> &'static str {
     match order {
-        ..40 => "Connections",
-        40..60 => "Preferences",
+        ..30 => "Account",
+        30..60 => "Workspace",
         _ => "System",
     }
 }
@@ -59,28 +59,16 @@ fn group(view: &NavView<'_>, entries: &[Section<'_>]) -> UiNode {
 
 fn hint(view: &NavView<'_>, id: &str) -> Option<String> {
     match id {
-        "runtimes" => Some(
-            view.runtimes
-                .runtimes
-                .iter()
-                .find(|target| target.id == view.runtimes.default_runtime_id)
-                .map_or_else(
-                    || "Where new threads run".into(),
-                    |target| format!("Default: {}", target.label),
-                ),
-        ),
-        "accounts" => Some("Manage shared sign-ins".into()),
-        "devices" => Some("Pair a phone or revoke access".into()),
+        "account" => Some("Sign-in and paired devices".into()),
+        "agents" => Some("Models, compute and global instructions".into()),
+        "integrations" => Some("Connected services".into()),
+        "system" => Some("Updates and advanced settings".into()),
         "workspaces" => Some(match view.projects.projects.len() {
-            0 => "Add a folder or GitHub repository".into(),
+            0 => "Connect a workspace".into(),
             1 => "1 workspace".into(),
             count => format!("{count} workspaces"),
         }),
-        "attachments" => Some(format!(
-            "Keep assistant files for {} days",
-            attachments::retention_days(view.studio)
-        )),
-        "appearance" => {
+        "general" => {
             let artwork = if crate::art::enabled(view.studio) {
                 "on"
             } else {
@@ -88,12 +76,12 @@ fn hint(view: &NavView<'_>, id: &str) -> Option<String> {
             };
             builtin_nav_badge(id, view).map(|theme| format!("{theme} theme · Artwork {artwork}"))
         }
-        "permissions" => Some("Tool access and recovery".into()),
+        "permissions" => Some("Permission mode and approvals".into()),
         _ => None,
     }
 }
 
-fn row(id: &str, label: &str, icon: &str, hint: Option<String>) -> UiNode {
+pub(super) fn row(id: &str, label: &str, icon: &str, hint: Option<String>) -> UiNode {
     let mut copy = vec![nodes::header::title(label)];
     if let Some(hint) = hint {
         let mut subtitle = nodes::text(hint, TextSize::Xs, UiTone::Muted);

@@ -11,48 +11,29 @@ use nacho_contracts::sandbox::{
 };
 use nacho_contracts::services;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSurface};
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::budget::{self, SelectionInput};
 use crate::clock;
 use crate::cloud;
-use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+use crate::host::{Host, HostError, call_json, decode, encode};
 use crate::manifest::{
     ID, NAMESPACE, POOL_CONFIG_KEY, PROVIDERS_KEY, RR_COUNTER_KEY, SESSIONS_NAMESPACE,
-    SETTINGS_SECTION_ID, SETTINGS_SLOT, UI_SERVICE, UI_SHELL_SERVICE, USAGE_NAMESPACE,
+    UI_SERVICE, USAGE_NAMESPACE,
 };
 use crate::store;
-use crate::ui;
 
 const MAX_FAILOVER_ATTEMPTS: usize = 4;
 
-pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    let section = json!({
-        "id": SETTINGS_SECTION_ID,
-        "plugin_id": ID,
-        "label": "Sandboxes",
-        "icon": "server",
-        "slot": SETTINGS_SLOT,
-        "order": 35
-    });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_settings_section", &section).await;
-    let slot_provider = json!({
-        "id": "nacho.sandbox-registry.settings",
-        "plugin_id": ID,
-        "service": UI_SERVICE,
-        "slot": SETTINGS_SLOT,
-        "priority": 100,
-        "scoped_invalidation": true
-    });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &slot_provider).await;
+pub(crate) async fn mount<H: Host>(_host: &H) -> Result<(), HostError> {
     Ok(())
 }
 
 #[cfg(feature = "native")]
 pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
-    let _ = call_void(
+    let _ = crate::host::call_void(
         host,
         services::TIMER,
         "cancel_owner",
@@ -61,8 +42,6 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
         },
     )
     .await;
-    let req = json!({ "plugin_id": ID });
-    let _ = call_void(host, UI_SHELL_SERVICE, "unregister_plugin", &req).await;
     Ok(())
 }
 
@@ -86,7 +65,6 @@ pub(crate) async fn dispatch<H: Host>(
     if matches!(
         method,
         "list"
-            | "render_ui"
             | "ui_action"
             | "set_strategy"
             | "set_budget"
@@ -146,22 +124,9 @@ async fn dispatch_ui<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
-        "render_ui" => render_ui(host).await,
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(UI_SERVICE, method)),
     }
-}
-
-async fn render_ui<H: Host>(host: &H) -> Result<Value, HostError> {
-    let snapshot = build_snapshot(host, None).await?;
-    let surface = UiSurface {
-        id: "nacho.sandbox-registry.settings".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: UI_SERVICE.to_owned(),
-        priority: 100,
-        root: ui::render_settings_page(&snapshot),
-    };
-    encode(&surface)
 }
 
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
@@ -679,7 +644,7 @@ fn no_eligible_provider_error(views: &[SandboxProviderView], excluded: &[String]
     HostError::new(
         "sandbox_budget_exhausted",
         format!(
-            "No eligible sandbox provider within configured budget ({}). Open Settings -> Sandboxes to check usage or adjust caps.",
+            "No eligible sandbox provider within configured budget ({}). Open Settings → Agents & Models to check usage or adjust caps.",
             reasons.join("; ")
         ),
     )

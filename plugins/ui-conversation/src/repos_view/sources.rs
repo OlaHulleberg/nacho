@@ -30,8 +30,8 @@ pub(super) fn updates_link() -> UiNode {
     let link = Action::new("repos-update-settings", "service.ui.shell", "set_view")
         .plugin_id("nacho.ui.shell")
         .icon("settings")
-        .label("Settings → Updates")
-        .payload(json!({"view":"settings","tab":"updates"}))
+        .label("Settings → Updates & Advanced")
+        .payload(json!({"view":"settings","tab":"system"}))
         .build();
     nodes::boxed(
         group_style(),

@@ -624,16 +624,26 @@ fn append_harness_settings_rows(
         rows.push(text(harness.description.clone(), TextSize::Xs, UiTone::Muted));
         return;
     }
-    rows.push(harness_toggle_row(
-        &format!("compute-mcp-only-{}", harness.id),
-        "Nacho MCP tools only",
-        harness.disable_default_tools,
-        "toggle_mcp_only",
-        json!({
-            "harness_id": harness.id,
-            "disable_default_tools": !harness.disable_default_tools,
-        }),
-    ));
+    rows.push(UiNode::Collapsible {
+        id: format!("compute-advanced-{}", harness.id),
+        title: "Advanced".into(),
+        subtitle: None,
+        trailing: None,
+        icon: None,
+        tone: UiTone::Default,
+        default_open: false,
+        live: false,
+        children: vec![harness_toggle_row(
+            &format!("compute-mcp-only-{}", harness.id),
+            "Nacho MCP tools only",
+            harness.disable_default_tools,
+            "toggle_mcp_only",
+            json!({
+                "harness_id": harness.id,
+                "disable_default_tools": !harness.disable_default_tools,
+            }),
+        )],
+    });
 }
 
 fn harness_auth_control(

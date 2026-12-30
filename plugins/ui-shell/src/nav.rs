@@ -26,12 +26,8 @@ impl From<&StudioState> for NavEntry {
             session_id: (studio.active_view == state::CHAT)
                 .then(|| studio.selected_session_id.clone())
                 .flatten(),
-            settings_tab: (studio.active_view == "settings").then(|| {
-                match studio.settings_tab.as_str() {
-                    "agents" => "runtimes".into(),
-                    tab => tab.into(),
-                }
-            }),
+            settings_tab: (studio.active_view == "settings")
+                .then(|| state::normalize_settings_tab(&studio.settings_tab).to_owned()),
         }
     }
 }
@@ -71,7 +67,10 @@ impl NavHistory {
         } else {
             (&mut self.back, &mut self.forward)
         };
-        while let Some(target) = source.pop() {
+        while let Some(mut target) = source.pop() {
+            if let Some(tab) = &mut target.settings_tab {
+                *tab = state::normalize_settings_tab(tab).to_owned();
+            }
             if self.current.as_ref() == Some(&target) || !valid(host, &target).await? {
                 continue;
             }
@@ -228,4 +227,3 @@ pub(crate) fn back_target(history: &NavHistory) -> Option<UiActionTarget> {
 pub(crate) fn forward_target(history: &NavHistory) -> Option<UiActionTarget> {
     (!history.forward.is_empty()).then(|| target("forward"))
 }
-

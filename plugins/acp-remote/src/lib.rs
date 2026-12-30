@@ -12,7 +12,6 @@ mod semver;
 mod store;
 mod stream;
 mod sync;
-mod ui;
 mod updates;
 mod usage;
 mod usage_delta;

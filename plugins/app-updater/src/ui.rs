@@ -45,12 +45,9 @@ pub(crate) fn render_settings_page(page: Page<'_>) -> UiNode {
         children.push(section);
     }
     if !page.catalog.catalog.is_empty() {
-        children.push(managed::plugins(&page));
+        children.push(managed::plugin_summary(&page));
     }
     children.push(history(st));
-    if !st.is_android() {
-        children.push(render_config_card(st));
-    }
     if let Some(upd) = &st.available
         && let Some(notes) = upd
             .notes
@@ -313,7 +310,7 @@ fn text_line(value: String, tone: UiTone) -> UiNode {
     }
 }
 
-fn render_config_card(st: &UpdaterState) -> UiNode {
+pub(crate) fn render_config_card(st: &UpdaterState) -> UiNode {
     let fields = vec![
         "app_updater_feed_url".to_owned(),
         "app_updater_pubkey".to_owned(),

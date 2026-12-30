@@ -5,7 +5,6 @@ mod cloud;
 mod host;
 mod manifest;
 mod store;
-mod ui;
 
 #[cfg(not(feature = "native"))]
 mod guest;

@@ -230,77 +230,32 @@ fn details(page: &Page, key: &str, name: &str, detail: &str, status: UpdateStatu
     )
 }
 
-pub(super) fn plugins(page: &Page) -> UiNode {
-    let catalog = page.catalog;
-    let rows: Vec<_> = catalog
+pub(super) fn plugin_summary(page: &Page) -> UiNode {
+    let count = page
+        .catalog
         .catalog
         .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let key = p.key();
-            let base = if catalog.updating_plugins.contains(&p.id) {
-                UpdateStatus::Updating
-            } else {
-                match p.status.as_str() {
-                    "update_available" => UpdateStatus::Available,
-                    "installed" => UpdateStatus::Current,
-                    _ => UpdateStatus::Unavailable,
-                }
-            };
-            let status = page.live.status(&key, base);
-            let mut detail = format!("v{}", p.installed_version.as_deref().unwrap_or_default());
-            if p.status == "update_available" {
-                detail.push_str(&format!("  →  v{}", p.version));
-            }
-            let mut children = vec![details(page, &key, p.label(), &detail, status)];
-            if p.status == "update_available"
-                && status != UpdateStatus::Updating
-                && !page.live.queued(&key)
-            {
-                children.push(UiNode::ActionButton {
-                    hold_menu: Vec::new(),
-                    id: format!("app-updater-install-{}", p.id),
-                    label: Some("Update".into()),
-                    icon: Some("download".into()),
-                    tooltip: Some(format!("Update {}", p.label())),
-                    variant: ButtonVariant::Secondary,
-                    service: UI_SERVICE.into(),
-                    plugin_id: ID.into(),
-                    action_id: "update_plugin".into(),
-                    payload: json!({"id":p.id}),
-                    field_ids: vec![],
-                    disabled: false,
-                    loading: false,
-                });
-            }
-            children.push(switch(Some(&key), !page.st.held.contains(&key)));
-            line(children, i + 1 < catalog.catalog.len())
-        })
-        .collect();
-    plugin_section(catalog, rows)
+        .filter(|item| item.status == "update_available")
+        .count();
+    let summary = match count {
+        0 => "No updates available".to_owned(),
+        1 => "1 update available".to_owned(),
+        _ => format!("{count} updates available"),
+    };
+    let button = UiNode::ActionButton {
+        id: "manage-plugin-updates".into(),
+        label: Some("Manage in Customize → Updates".into()),
+        icon: None,
+        tooltip: None,
+        variant: ButtonVariant::Ghost,
+        service: "service.ui.conversation".into(),
+        plugin_id: "nacho.ui.conversation".into(),
+        action_id: "set_plugin_tab".into(),
+        payload: json!({"tab":"updates"}),
+        hold_menu: vec![],
+        field_ids: vec![],
+        disabled: false,
+        loading: false,
+    };
+    card(vec![line(vec![copy("Plugins", &summary), button], false)])
 }
-
-fn plugin_section(catalog: &crate::inventory::Catalog, mut rows: Vec<UiNode>) -> UiNode {
-    let visible = catalog
-        .catalog
-        .iter()
-        .take_while(|p| p.status == "update_available")
-        .count()
-        .max(4);
-    if rows.len() > visible + 2 {
-        let rest = rows.split_off(visible);
-        rows.push(UiNode::Collapsible {
-            id: "app-updater-more-plugins".into(),
-            title: format!("{} more plugins", rest.len()),
-            subtitle: None,
-            trailing: None,
-            icon: None,
-            tone: UiTone::Default,
-            default_open: false,
-            live: false,
-            children: rest,
-        });
-    }
-    section_card("Plugins", rows)
-}
-

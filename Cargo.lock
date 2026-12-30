@@ -2578,7 +2578,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-remote"
-version = "0.1.59"
+version = "0.1.60"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2604,7 +2604,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-app-updater"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -2727,7 +2727,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-github"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64 0.23.1",
  "getrandom 0.4.4",
@@ -3008,7 +3008,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.89"
+version = "0.1.90"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -3074,7 +3074,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-registry"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-thread-titles"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-compute"
-version = "0.1.24"
+version = "0.1.25"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3165,7 +3165,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.94"
+version = "0.1.95"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3210,7 +3210,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-sidebar"
-version = "0.1.37"
+version = "0.1.38"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-workbench"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-voice-local"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "directories",

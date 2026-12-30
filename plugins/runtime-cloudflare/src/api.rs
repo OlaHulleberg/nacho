@@ -357,7 +357,7 @@ async fn sign_in<H: Host>(host: &H) -> Result<UiActionRes, HostError> {
             plugin_id: ID.to_owned(),
             service: UI_SHELL_SERVICE.to_owned(),
             action_id: "set_view".to_owned(),
-            payload: json!({ "view": "settings", "tab": "runtimes" }),
+            payload: json!({ "view": "settings", "tab": "agents" }),
         };
         let _ = call_void(host, UI_SHELL_SERVICE, "ui_action", &open_settings).await;
     }
