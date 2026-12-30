@@ -191,3 +191,30 @@ pub(crate) fn service_unavailable(error: &HostError) -> bool {
         || error.message.contains("service not found")
         || error.message.contains("not found")
 }
+
+pub(crate) async fn narrow(host: &impl Host, parent: &str, child: &str) -> Result<(), HostError> {
+    use nacho_contracts::{
+        permissions::{ROOT_ZONE_ID, ZONES_NAMESPACE},
+        services,
+    };
+    let key = serde_json::json!({"namespace":ZONES_NAMESPACE,"key":parent});
+    let record: nacho_contracts::storage::KvGetRes =
+        call_json(host, services::STORAGE, "kv_get", &key).await?;
+    let parent_zone_id = if record.value.is_some() {
+        parent
+    } else {
+        ROOT_ZONE_ID
+    };
+    let req = serde_json::json!({"zone_id":child,"parent_zone_id":parent_zone_id});
+    match host.call(services::PERMISSIONS, "narrow", req).await {
+        Err(e)
+            if matches!(e.code.as_str(), "unknown_service" | "service_not_found")
+                || e.message
+                    .contains(&format!("service '{}' not found", services::PERMISSIONS)) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+        Ok(_) => Ok(()),
+    }
+}

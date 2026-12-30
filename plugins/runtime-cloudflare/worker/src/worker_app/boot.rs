@@ -206,6 +206,7 @@ impl NachoSessionDo {
             Arc::new(LlmNativePlugin::new()),
             Arc::new(CodeModeNativePlugin::new_deferred()),
             Arc::new(ProjectsNativePlugin::new()),
+            Arc::new(nacho_permissions::PermissionsNativePlugin::new()),
             Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(WebSearchExaNativePlugin::new()),
             Arc::new(WebSearchTavilyNativePlugin::new()),

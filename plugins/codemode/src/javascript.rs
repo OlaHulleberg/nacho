@@ -156,13 +156,18 @@ impl Bridge {
 
     async fn invoke(&self, input: &str) -> Result<Value, KernelError> {
         if let Some(fs) = input.strip_prefix("fs:") {
+            self.authorize("read_file", &mut Value::Null).await?;
             return self.workspace(fs).await;
         }
         if input == "list" {
             self.check().await?;
             let result = self
                 .ctx
-                .call_service(services::TOOLS, "list_defs", Payload::empty())
+                .call_service(
+                    services::TOOLS,
+                    "list_defs",
+                    Payload::json(&json!({"session_id":self.session}))?,
+                )
                 .await?;
             return Ok(json!({"value":result.parse_json::<Value>()?["tools"]}));
         }

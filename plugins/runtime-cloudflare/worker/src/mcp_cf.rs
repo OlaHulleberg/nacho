@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nacho_contracts::agent::ModelNotices;
 use nacho_contracts::exec::{CodeModeRunReq, CodeModeRunRes};
 use nacho_contracts::llm::ToolDef;
-use nacho_contracts::{services, topics};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, ListToolsRes, ToolInvocation};
+use nacho_contracts::{services, topics};
 use nacho_kernel::{Kernel, KernelError, Payload};
 use serde_json::{Value, json};
 use worker::{Request, Response};
@@ -88,7 +88,7 @@ async fn dispatch_mcp(
             "serverInfo": { "name": "nacho-session-mcp", "version": "0.1.0" },
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => list_tools(kernel).await,
+        "tools/list" => list_tools(kernel, session_id).await,
         "tools/call" => call_tool(kernel, session_id, params).await,
         "nacho/decision" => {
             let input = json!({"session_id":session_id,"params":params});
@@ -104,14 +104,19 @@ async fn dispatch_mcp(
     }
 }
 
-async fn list_tools(kernel: &Kernel) -> Result<Value, (i32, String)> {
-    let mut defs: Vec<ToolDef> = kernel
-        .call_service(services::TOOLS, "list_defs", Payload::empty())
-        .await
+async fn list_tools(kernel: &Kernel, session_id: &str) -> Result<Value, (i32, String)> {
+    let input =
+        Payload::json(&json!({"session_id":session_id})).map_err(|e| (-32603, e.to_string()))?;
+    let result = kernel
+        .call_service(services::TOOLS, "list_defs", input)
+        .await;
+    let missing = matches!(&result,Err(nacho_kernel::KernelError::ServiceNotFound(id)) if id==services::TOOLS);
+    let mut defs = result
         .ok()
         .and_then(|out| out.parse_json::<ListToolsRes>().ok())
         .map_or_else(Vec::new, |res| res.tools);
-    if !defs.iter().any(|d| d.name == CODE_EXEC)
+    if missing
+        && code_allowed(kernel, session_id).await
         && let Ok(out) = kernel
             .call_service(services::CODEMODE, "tool_def", Payload::empty())
             .await
@@ -254,6 +259,9 @@ async fn invoke_codemode(
     call_id: &str,
     arguments: Value,
 ) -> Result<(Value, bool, Value), (i32, String)> {
+    if !code_allowed(kernel, session_id).await {
+        return Err((-32603, "permission_denied: code_exec".into()));
+    }
     let mut args = arguments;
     if let Some(obj) = args.as_object_mut() {
         obj.insert("session_id".to_owned(), Value::String(session_id.to_owned()));
@@ -433,6 +441,42 @@ fn bearer_token(req: &Request) -> Option<String> {
         .get("authorization")
         .ok()
         .flatten()
-        .and_then(|header| header.strip_prefix("Bearer ").map(str::trim).map(str::to_owned))
+        .and_then(|header| {
+            header
+                .strip_prefix("Bearer ")
+                .map(str::trim)
+                .map(str::to_owned)
+        })
         .filter(|t| !t.is_empty())
+}
+
+async fn code_allowed(kernel: &Kernel, session: &str) -> bool {
+    let Ok(query) = Payload::json(&json!({"session_id":session,"spec_id":"tools.code_exec"}))
+    else {
+        return false;
+    };
+    match kernel
+        .call_service(services::PERMISSIONS, "evaluate", query)
+        .await
+    {
+        Ok(reply) => reply
+            .parse_json::<Value>()
+            .is_ok_and(|v| v["allowed"] == true),
+        Err(nacho_kernel::KernelError::ServiceNotFound(id)) if id == services::PERMISSIONS => {
+            if session == "root" {
+                return true;
+            }
+            let Ok(key) = Payload::json(
+                &json!({"namespace":nacho_contracts::permissions::ZONES_NAMESPACE,"key":session}),
+            ) else {
+                return false;
+            };
+            kernel
+                .call_service(services::STORAGE, "kv_get", key)
+                .await
+                .and_then(|p| p.parse_json::<Value>())
+                .is_ok_and(|v| v.get("value").is_some_and(Value::is_null))
+        }
+        _ => false,
+    }
 }

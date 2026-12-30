@@ -21,7 +21,17 @@ pub(crate) async fn dispatch<H: Host>(
         return Err(unknown(service, method));
     }
     match method {
-        "list_defs" => list_defs(host).await,
+        "list_defs" => {
+            list_defs(
+                host,
+                if input.is_null() {
+                    Default::default()
+                } else {
+                    decode(input)?
+                },
+            )
+            .await
+        }
         "register_tool" => register_tool(host, decode(input)?).await,
         "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
         "set_disabled_builtins" => set_disabled_builtins(host, decode(input)?).await,
@@ -35,7 +45,10 @@ pub(crate) async fn dispatch<H: Host>(
     }
 }
 
-async fn list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
+async fn list_defs<H: Host>(
+    host: &H,
+    req: nacho_contracts::tools::ListToolsReq,
+) -> Result<Value, HostError> {
     let mut tools = builtin::definitions();
     if !has_shell_service(host).await {
         tools.retain(|tool| tool.name != builtin::RUN_COMMAND);
@@ -45,13 +58,28 @@ async fn list_defs<H: Host>(host: &H) -> Result<Value, HostError> {
     tools.retain(|tool| {
         !(disabled.contains(&tool.name) && registered.iter().any(|r| r.def.name == tool.name))
     });
+    let session = req.session_id.as_deref().unwrap_or_default();
     let mut names: BTreeSet<String> = tools.iter().map(|tool| tool.name.clone()).collect();
-    for stored in registered {
-        if names.insert(stored.def.name.clone()) {
-            tools.push(stored.def);
+    let mut visible = Vec::new();
+    for def in tools {
+        if permission_allowed(host, session, builtin::permission(&def.name).as_ref()).await {
+            visible.push(def)
         }
     }
-    encode(&ListToolsRes { tools })
+    for stored in registered {
+        if names.insert(stored.def.name.clone())
+            && permission_allowed(
+                host,
+                session,
+                builtin::permission(&stored.def.name).as_ref(),
+            )
+            .await
+            && permission_allowed(host, session, stored.required_permission.as_ref()).await
+        {
+            visible.push(stored.def);
+        }
+    }
+    encode(&ListToolsRes { tools: visible })
 }
 
 #[derive(Deserialize)]
@@ -81,6 +109,7 @@ async fn register_tool<H: Host>(host: &H, request: RegisterToolReq) -> Result<Va
         plugin_id: request.plugin_id.clone(),
         service: request.service,
         def: request.def,
+        required_permission: request.required_permission,
     };
     store::put_tool(host, &stored).await?;
     emit_ui(host, "register_tool", Some(&request.plugin_id)).await;
@@ -144,4 +173,35 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+pub(crate) async fn mount(host: &impl Host) {
+    builtin::register(host).await
+}
+
+pub(crate) async fn permission_allowed(
+    host: &impl Host,
+    session: &str,
+    perm: Option<&nacho_contracts::permissions::PermissionReq>,
+) -> bool {
+    let Some(p) = perm else { return true };
+    let query = json!({"session_id":session,"spec_id":p.spec_id,"min_value":p.value,"item":p.item});
+    match host.call(services::PERMISSIONS, "evaluate", query).await {
+        Ok(res) => res["allowed"] == true,
+        Err(e)
+            if matches!(e.code.as_str(), "unknown_service" | "service_not_found")
+                || e.message
+                    .contains(&format!("service '{}' not found", services::PERMISSIONS)) =>
+        {
+            if session.is_empty() || session == "root" {
+                return true;
+            }
+            let key =
+                json!({"namespace":nacho_contracts::permissions::ZONES_NAMESPACE,"key":session});
+            host.call(services::STORAGE, "kv_get", key)
+                .await
+                .is_ok_and(|v| v.get("value").is_some_and(Value::is_null))
+        }
+        Err(_) => false,
+    }
 }

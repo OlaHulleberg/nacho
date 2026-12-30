@@ -131,6 +131,7 @@ async fn create_delegated_task<H: Host>(
     let child_session_id = format!("sub-{tag}-{seq}");
     let title = task_title(request.title.as_deref(), request.role, prompt_body);
     create_child_session(host, &child_session_id, &title, &request.parent_session_id).await?;
+    crate::host::narrow(host, &request.parent_session_id, &child_session_id).await?;
     if request.isolation == WorkspaceIsolation::Sandbox {
         store::bind_self_workspace_root(host, &child_session_id).await?;
     } else {

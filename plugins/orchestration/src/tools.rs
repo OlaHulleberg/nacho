@@ -4,6 +4,7 @@ use nacho_contracts::orchestration::{
     TaskCancelReq, TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq,
     WorkspaceIsolation,
 };
+use nacho_contracts::permissions::{PermissionReq, RegisterPermissionReq};
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, RegisterToolReq};
 use serde::Deserialize;
@@ -16,8 +17,39 @@ use crate::tasks;
 use crate::threads::{self, ListThreadsReq};
 
 pub(crate) async fn register_tools<H: Host>(host: &H) {
+    for (id, label, order) in [
+        ("orchestration.delegate", "Delegate tasks", 0),
+        ("orchestration.threads", "Manage threads", 1),
+        (
+            "orchestration.transfer_file",
+            "Transfer files between threads",
+            2,
+        ),
+    ] {
+        let req = RegisterPermissionReq::tool_gate(
+            crate::manifest::ID,
+            "Orchestration",
+            id,
+            label,
+            order,
+        );
+        let _ = crate::host::call_void(
+            host,
+            nacho_contracts::services::PERMISSIONS,
+            "register",
+            &req,
+        )
+        .await;
+    }
     for def in tool_defs() {
         let req = RegisterToolReq {
+            required_permission: Some(PermissionReq::enabled(match def.name.as_str() {
+                "delegate_task" | "task_cancel" | "task_status" | "orchestrator_capabilities" => {
+                    "orchestration.delegate"
+                }
+                "transfer_thread_file" => "orchestration.transfer_file",
+                _ => "orchestration.threads",
+            })),
             plugin_id: ID.to_owned(),
             service: services::ORCHESTRATION.to_owned(),
             def,

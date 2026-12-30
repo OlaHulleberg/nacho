@@ -481,7 +481,7 @@ async fn model_step<H: Host>(
     let request = CompleteReq {
         config: checkpoint.model_config.clone(),
         messages: hooks::messages_for_model(host, checkpoint).await,
-        tools: tool_definitions(host).await,
+        tools: tool_definitions(host, &checkpoint.session_id).await,
         stream_session_id: stream_session(checkpoint),
         headers: Default::default(),
     };
@@ -521,14 +521,41 @@ fn stream_session(checkpoint: &LoopCheckpoint) -> Option<String> {
     }
 }
 
-async fn tool_definitions<H: Host>(host: &H) -> Vec<ToolDef> {
-    let tools = call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &Value::Null)
-        .await
-        .ok()
-        .map(|response| response.tools)
-        .unwrap_or_default();
-    if !tools.is_empty() {
-        return tools;
+fn missing_service(e: &HostError, id: &str) -> bool {
+    matches!(e.code.as_str(), "unknown_service" | "service_not_found")
+        || e.message.contains(&format!("service '{id}' not found"))
+}
+
+async fn code_allowed(host: &impl Host, session: &str) -> bool {
+    let req = json!({"session_id":session,"spec_id":"tools.code_exec"});
+    match host.call(services::PERMISSIONS, "evaluate", req).await {
+        Ok(v) => v["allowed"] == true,
+        Err(e) if missing_service(&e, services::PERMISSIONS) => {
+            if session == "root" {
+                return true;
+            }
+            let key =
+                json!({"namespace":nacho_contracts::permissions::ZONES_NAMESPACE,"key":session});
+            host.call(services::STORAGE, "kv_get", key)
+                .await
+                .is_ok_and(|v| v.get("value").is_some_and(Value::is_null))
+        }
+        _ => false,
+    }
+}
+
+async fn tool_definitions(host: &impl Host, session: &str) -> Vec<ToolDef> {
+    match call_json::<_, _, ListToolsRes>(
+        host,
+        services::TOOLS,
+        "list_defs",
+        &json!({"session_id":session}),
+    )
+    .await
+    {
+        Ok(res) => return res.tools,
+        Err(e) if missing_service(&e, services::TOOLS) && code_allowed(host, session).await => {}
+        Err(_) => return vec![],
     }
     call_json::<_, _, ToolDef>(host, services::CODEMODE, "tool_def", &Value::Null)
         .await
@@ -688,7 +715,7 @@ async fn exec_step<H: Host>(
     let detail = format!("Running {}...", call.name);
     store::set_detail(host, &checkpoint.session_id, checkpoint.step, &detail).await;
     emit_tool_call(host, checkpoint, &call).await?;
-    let exposed = tools_expose(host, &call.name).await;
+    let exposed = tools_expose(host, &checkpoint.session_id, &call.name).await;
     if store::is_cancelled(host, &checkpoint.session_id).await {
         return cancelled(host, checkpoint).await;
     }
@@ -857,12 +884,15 @@ async fn execute_call<H: Host>(
     host: &H,
     checkpoint: &LoopCheckpoint,
     call: &ExecCall,
-    exposed: bool,
+    exposed: Result<bool, HostError>,
 ) -> Result<Value, HostError> {
-    if exposed {
+    if matches!(exposed, Ok(true)) {
         return invoke_tool(host, checkpoint, call).await;
     }
-    if call.name == CODE_EXEC {
+    if call.name == CODE_EXEC
+        && exposed.is_err_and(|e| missing_service(&e, services::TOOLS))
+        && code_allowed(host, &checkpoint.session_id).await
+    {
         return run_code(host, checkpoint, call).await;
     }
     Err(HostError::new(
@@ -871,11 +901,15 @@ async fn execute_call<H: Host>(
     ))
 }
 
-async fn tools_expose<H: Host>(host: &H, name: &str) -> bool {
-    call_json::<_, _, ListToolsRes>(host, services::TOOLS, "list_defs", &Value::Null)
-        .await
-        .map(|response| response.tools.iter().any(|tool| tool.name == name))
-        .unwrap_or(false)
+async fn tools_expose<H: Host>(host: &H, session: &str, name: &str) -> Result<bool, HostError> {
+    call_json::<_, _, ListToolsRes>(
+        host,
+        services::TOOLS,
+        "list_defs",
+        &json!({"session_id":session}),
+    )
+    .await
+    .map(|response| response.tools.iter().any(|tool| tool.name == name))
 }
 
 async fn invoke_tool<H: Host>(

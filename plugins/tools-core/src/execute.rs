@@ -25,6 +25,18 @@ pub(crate) async fn dispatch_tool<H: Host>(
     host: &H,
     request: &InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
+    if !crate::api::permission_allowed(
+        host,
+        &request.session_id,
+        crate::builtin::permission(&request.tool_name).as_ref(),
+    )
+    .await
+    {
+        return Err(HostError::new(
+            "permission_denied",
+            format!("Permission denied for {}", request.tool_name),
+        ));
+    }
     if store::disabled_builtins(host)
         .await
         .contains(&request.tool_name)
@@ -547,6 +559,14 @@ async fn external_tool<H: Host>(
             format!("tool {} is not registered", request.tool_name),
         ));
     };
+    if !crate::api::permission_allowed(host, &request.session_id, tool.required_permission.as_ref())
+        .await
+    {
+        return Err(HostError::new(
+            "permission_denied",
+            format!("Permission denied for {}", request.tool_name),
+        ));
+    }
     let input = json!({
         "session_id": request.session_id,
         "tool_name": request.tool_name,

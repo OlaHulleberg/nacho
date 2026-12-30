@@ -31,6 +31,7 @@ struct AskUserArgs {
 
 pub(crate) async fn register_tools<H: Host>(host: &H) {
     let req = RegisterToolReq {
+        required_permission: None,
         plugin_id: ID.to_owned(),
         service: services::DECISIONS.to_owned(),
         def: tool_def(),

@@ -91,6 +91,7 @@ impl PluginInstance for ToolsCoreNativePlugin {
             let _ = ctx.provide_service(services::TOOLS)?;
             ctx.subscribe(OUTPUT_CHANGES)?;
             ctx.subscribe(retention::TICK)?;
+            api::mount(&ContextHost { ctx: ctx.clone() }).await;
             retention::arm(&ContextHost { ctx: ctx.clone() }).await;
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = Some(ctx);
             Ok(())

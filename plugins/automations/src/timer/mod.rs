@@ -21,6 +21,8 @@ pub(crate) const KIND: &str = "timer";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Program {
     pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_zone: Option<nacho_contracts::permissions::ZoneGrants>,
     permission_mode: PermissionMode,
     revision: u64,
     lease_until_ms: u64,

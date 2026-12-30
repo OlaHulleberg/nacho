@@ -1,22 +1,86 @@
 use nacho_contracts::llm::ToolDef;
+use nacho_contracts::permissions::{PermissionReq, RegisterPermissionReq};
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, RegisterToolReq};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::docs;
-use crate::host::{Host, HostError, call_void, decode};
-use crate::manifest::{ID, SERVICE};
-use crate::permissions::{self, PermissionPolicy, PermissionScope};
 use crate::scaffold::{self, ScaffoldArgs};
 use crate::tools_plugin::{self, ok_res};
 use crate::tools_ui;
+use crate::host::{Host, HostError, call_void, decode};
+use crate::manifest::{ID, SERVICE};
 
-pub(crate) async fn sync_tools<H: Host>(host: &H) {
-    let policy = permissions::load(host).await;
-    unregister_tools(host).await;
-    for def in enabled_tool_defs(&policy) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermissionScope {
+    Inspect,
+    LiveUi,
+    PluginToggle,
+    PluginInstall,
+}
+
+impl PermissionScope {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Inspect,
+        Self::LiveUi,
+        Self::PluginToggle,
+        Self::PluginInstall,
+    ];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::LiveUi => "live_ui",
+            Self::PluginToggle => "plugin_toggle",
+            Self::PluginInstall => "plugin_install",
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Inspect => "Inspect & Docs",
+            Self::LiveUi => "Live UI & Themes",
+            Self::PluginToggle => "Toggle & Revert Plugins",
+            Self::PluginInstall => "Build, Load & Install Plugins",
+        }
+    }
+
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Inspect => "Read plugin status, UI tree, repos, and Nacho plugin documentation.",
+            Self::LiveUi => {
+                "Apply live themes, layouts, and declarative UI surfaces without restarting."
+            }
+            Self::PluginToggle => "Enable, disable, or revert installed plugins at runtime.",
+            Self::PluginInstall => "Scaffold, hot-load, reload, unload, and install WASM plugins.",
+        }
+    }
+}
+
+
+pub(crate) async fn register_tools<H: Host>(host: &H) {
+    for (order, scope) in PermissionScope::ALL.into_iter().enumerate() {
+        let mut req = RegisterPermissionReq::tool_gate(
+            ID,
+            "Devtools",
+            &format!("devtools.{}", scope.id()),
+            scope.label(),
+            order as i32,
+        );
+        req.spec.description = scope.description().into();
+        let _ = crate::host::call_void(
+            host,
+            nacho_contracts::services::PERMISSIONS,
+            "register",
+            &req,
+        )
+        .await;
+    }
+    for def in tool_defs() {
+        let Some(scope) = tool_scope(&def.name) else { continue };
         let req = RegisterToolReq {
+            required_permission: Some(PermissionReq::enabled(&format!("devtools.{}", scope.id()))),
             plugin_id: ID.to_owned(),
             service: SERVICE.to_owned(),
             def,
@@ -45,17 +109,6 @@ pub(crate) async fn invoke_tool<H: Host>(
             format!("plugin-devtools does not provide tool {}", request.tool_name),
         )
     })?;
-    let policy = permissions::load(host).await;
-    if !policy.allows(scope) {
-        return Err(HostError::new(
-            "permission_denied",
-            format!(
-                "tool '{}' is disabled by devtools permission scope '{}'",
-                request.tool_name,
-                scope.id()
-            ),
-        ));
-    }
     dispatch_by_scope(host, scope, request).await
 }
 
@@ -164,9 +217,7 @@ fn tool_scope(name: &str) -> Option<PermissionScope> {
         "ui_set_theme" | "ui_set_layout" | "ui_register_surface" | "ui_remove_surface" => {
             Some(PermissionScope::LiveUi)
         }
-        "plugin_enable" | "plugin_disable" | "plugin_revert" => {
-            Some(PermissionScope::PluginToggle)
-        }
+        "plugin_enable" | "plugin_disable" | "plugin_revert" => Some(PermissionScope::PluginToggle),
         "plugin_load_file"
         | "plugin_load_wasm"
         | "plugin_unload"
@@ -178,21 +229,14 @@ fn tool_scope(name: &str) -> Option<PermissionScope> {
     }
 }
 
-pub(crate) fn enabled_tool_defs(policy: &PermissionPolicy) -> Vec<ToolDef> {
-    let mut defs = Vec::new();
-    if policy.allows(PermissionScope::Inspect) {
-        defs.extend(inspect_defs());
-    }
-    if policy.allows(PermissionScope::LiveUi) {
-        defs.extend(live_ui_defs());
-    }
-    if policy.allows(PermissionScope::PluginToggle) {
-        defs.extend(toggle_defs());
-    }
-    if policy.allows(PermissionScope::PluginInstall) {
-        defs.extend(install_defs());
-    }
-    defs
+fn tool_defs() -> Vec<ToolDef> {
+    [
+        inspect_defs(),
+        live_ui_defs(),
+        toggle_defs(),
+        install_defs(),
+    ]
+    .concat()
 }
 
 fn tool(name: &str, description: &str, parameters: Value) -> ToolDef {

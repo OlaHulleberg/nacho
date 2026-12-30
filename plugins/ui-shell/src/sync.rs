@@ -8,7 +8,8 @@ use serde_json::Value;
 use crate::cache::SlotCache;
 use crate::host::{Host, call_json, call_void, encode};
 
-pub(crate) const SUBSCRIBED_TOPICS: [&str; 16] = [
+pub(crate) const SUBSCRIBED_TOPICS: [&str; 17] = [
+    topics::PERMISSIONS_UPDATED,
     topics::UI_UPDATED,
     topics::UI_SLOT_UPDATED,
     topics::UI_PATCH,
@@ -84,7 +85,12 @@ pub(crate) fn classify_event(topic: &str, body: &[u8]) -> Option<SyncOp> {
         | topics::AGENT_TOOL_CALL
         | topics::AGENT_TOOL_RESULT
         | topics::ORCHESTRATION_UPDATED => Some(SyncOp::CenterStage),
-        topics::UI_UPDATED => Some(SyncOp::UiUpdated(serde_json::from_slice::<Value>(body).ok())),
+        topics::PERMISSIONS_UPDATED => Some(SyncOp::UiUpdated(Some(
+            serde_json::json!({"kind":"permissions"}),
+        ))),
+        topics::UI_UPDATED => Some(SyncOp::UiUpdated(
+            serde_json::from_slice::<Value>(body).ok(),
+        )),
         topics::PLUGIN_DEACTIVATED => Some(SyncOp::All),
         _ => Some(SyncOp::AllSlots),
     }

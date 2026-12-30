@@ -2,14 +2,6 @@ use super::*;
 use nacho_contracts::decision::{DecisionRecord, DecisionStatus, GetDecisionRes};
 use nacho_contracts::exec::ExecResult;
 
-fn requires_approval(mode: PermissionMode, name: &str) -> bool {
-    match name {
-        "write_file" | "edit_file" | "workspace_commit" => mode == PermissionMode::Supervised,
-        "run_command" | "code_exec" | "transfer_thread_file" => mode != PermissionMode::FullAccess,
-        _ => false,
-    }
-}
-
 fn inherit(mode: PermissionMode, args: &mut Value) -> Result<(), KernelError> {
     if !args.is_object() {
         return Err(denied("Expected tool arguments"));
@@ -31,14 +23,58 @@ fn denied(message: &str) -> KernelError {
 }
 
 impl Bridge {
-    pub(super) async fn authorize(&self, name: &str, args: &mut Value) -> Result<(), KernelError> {
-        let Some(mode) = self.check().await? else {
-            return Ok(());
+    async fn evaluate_permission(
+        &self,
+        name: &str,
+        mode: Option<PermissionMode>,
+    ) -> Result<bool, KernelError> {
+        let spec_id = match name {
+            "write_file" | "edit_file" | "workspace_commit" => "tools.fs_write",
+            "read_file" => "tools.fs_read",
+            "run_command" => "tools.shell",
+            "code_exec" => "tools.code_exec",
+            "transfer_thread_file" => "orchestration.transfer_file",
+            _ => return Ok(false),
         };
-        if matches!(name, "launch_thread" | "delegate_task") {
+        let query = json!({"session_id":self.session,"spec_id":spec_id,"permission_mode":mode});
+        let response = self
+            .ctx
+            .call_service(services::PERMISSIONS, "evaluate", Payload::json(&query)?)
+            .await;
+        let payload = match response {
+            Err(KernelError::ServiceNotFound(id)) if id == services::PERMISSIONS => {
+                let key = json!({"namespace":nacho_contracts::permissions::ZONES_NAMESPACE,"key":self.session});
+                let res = self
+                    .ctx
+                    .call_service(services::STORAGE, "kv_get", Payload::json(&key)?)
+                    .await?;
+                if !res
+                    .parse_json::<Value>()?
+                    .get("value")
+                    .is_some_and(Value::is_null)
+                {
+                    return Err(denied("Cannot verify zone"));
+                }
+                return Ok(mode.is_some_and(|m| m != PermissionMode::FullAccess)
+                    && spec_id != "tools.fs_read");
+            }
+            other => other?,
+        };
+        let result = payload.parse_json::<nacho_contracts::permissions::EvaluatePermissionRes>()?;
+        if !result.allowed {
+            return Err(denied("Permission denied"));
+        }
+        Ok(result.requires_approval)
+    }
+
+    pub(super) async fn authorize(&self, name: &str, args: &mut Value) -> Result<(), KernelError> {
+        let mode = self.check().await?;
+        if matches!(name, "launch_thread" | "delegate_task")
+            && let Some(mode) = mode
+        {
             inherit(mode, args)?;
         }
-        if requires_approval(mode, name) {
+        if self.evaluate_permission(name, mode).await? {
             self.review(name, args).await?;
             self.check().await?;
         }

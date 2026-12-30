@@ -56,6 +56,7 @@ impl NachoPlugin for ToolsCorePlugin {
         let _ = ctx.provide_service(services::TOOLS)?;
         ctx.subscribe(OUTPUT_CHANGES)?;
         ctx.subscribe(retention::TICK)?;
+        poll_once(api::mount(&WasmHost { ctx }))?;
         poll_once(retention::arm(&WasmHost { ctx }))?;
         Ok(())
     }

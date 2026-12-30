@@ -1,8 +1,9 @@
 [package]
 name = "nacho-plugin-devtools"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/OlaHulleberg/nacho"
 description = "Live plugin authoring, UI customization, documentation, and scoped self-management tools for Nacho."
 
 [lib]

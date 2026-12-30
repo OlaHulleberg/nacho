@@ -242,8 +242,8 @@ impl SlotCache {
                 self.mark_slot_names(&["center_stage", "left_rail", "right_drawer"]);
             }
             Some(
-                "providers" | "runtimes" | "sandboxes" | "acp_remote" | "accounts"
-                | "voice" | "thread_titles" | "devtools_permissions" | "sync_pull",
+                "providers" | "runtimes" | "sandboxes" | "acp_remote" | "accounts" | "voice"
+                | "thread_titles" | "permissions" | "sync_pull",
             ) => self.dirty_domain_settings_slots(),
             Some("action") => self.route_action_ui_updated(plugin_id, action_id),
             Some("state") => self.mark_all_slots_dirty(),
@@ -556,7 +556,8 @@ fn is_center_only_action(action_id: Option<&str>) -> bool {
                 | "set_default_runtime"
                 | "open_file"
                 | "stop_turn"
-                | "toggle_scope"
+                | "set_permission_grant"
+                | "clear_remembered_approvals"
                 | "reset_overrides"
                 | "load_older_history"
                 | "retry_history"

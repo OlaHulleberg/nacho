@@ -56,6 +56,8 @@ struct Listener {
     target_session_id: String,
     config: filter::Config,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_zone: Option<nacho_contracts::permissions::ZoneGrants>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     permission_mode: Option<PermissionMode>,
     enabled: bool,
     #[serde(default)]

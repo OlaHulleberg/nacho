@@ -14,7 +14,8 @@ use crate::manifest::{ID, PROVIDES, REQUIRES, SERVICE, VERSION};
 use crate::render;
 
 const SLOT_ID: &str = "center_stage";
-const SUBSCRIBED_TOPICS: [&str; 16] = [
+const SUBSCRIBED_TOPICS: [&str; 17] = [
+    topics::PERMISSIONS_UPDATED,
     chat::clock::TICK,
     topics::AGENT_DELTA,
     topics::EXEC_OUTPUT,
@@ -96,6 +97,10 @@ impl ConversationNativePlugin {
                 }
                 _ => StreamEventOutcome::NoOp,
             },
+            topics::PERMISSIONS_UPDATED => {
+                cache.invalidate_full();
+                StreamEventOutcome::NoOp
+            }
             topics::UI_UPDATED => cache.on_ui_updated(parsed.as_ref()),
             topics::UI_SLOT_UPDATED
                 if parsed

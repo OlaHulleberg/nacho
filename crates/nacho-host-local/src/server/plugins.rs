@@ -9,6 +9,7 @@ pub(super) fn standard(_desktop: bool, gate: tokio::sync::watch::Receiver<bool>)
         Arc::new(llm::LlmNativePlugin::new()),
         Arc::new(nacho_codemode::CodeModeNativePlugin::new()),
         Arc::new(nacho_projects::ProjectsNativePlugin::new()),
+        Arc::new(nacho_permissions::PermissionsNativePlugin::new()),
         Arc::new(nacho_tools_core::ToolsCoreNativePlugin::new()),
         Arc::new(nacho_web_search_exa::WebSearchExaNativePlugin::new()),
         Arc::new(nacho_web_search_tavily::WebSearchTavilyNativePlugin::new()),

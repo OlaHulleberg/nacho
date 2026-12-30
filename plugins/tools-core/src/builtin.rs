@@ -1,5 +1,6 @@
 use nacho_contracts::exec::{ComputeTier, ExecBackendHint};
 use nacho_contracts::llm::ToolDef;
+use nacho_contracts::permissions::{PermissionReq, RegisterPermissionReq};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -257,4 +258,33 @@ pub(crate) fn diff_counts(old_text: &str, new_text: &str) -> (u32, u32) {
         new_lines.len() as u32 - common,
         old_lines.len() as u32 - common,
     )
+}
+
+pub async fn register(host: &impl crate::host::Host) {
+    for (id, label, order) in [
+        ("tools.fs_read", "Read files", 0),
+        ("tools.fs_write", "Write and edit files", 1),
+        ("tools.shell", "Run shell commands", 2),
+        ("tools.code_exec", "Execute code", 3),
+        ("tools.attach_file", "Attach files", 4),
+    ] {
+        let req = RegisterPermissionReq::tool_gate(crate::manifest::ID, "Tools", id, label, order);
+        let _ = crate::host::call_void(
+            host,
+            nacho_contracts::services::PERMISSIONS,
+            "register",
+            &req,
+        )
+        .await;
+    }
+}
+pub fn permission(name: &str) -> Option<PermissionReq> {
+    Some(PermissionReq::enabled(match name {
+        READ_FILE => "tools.fs_read",
+        WRITE_FILE | EDIT_FILE => "tools.fs_write",
+        RUN_COMMAND => "tools.shell",
+        CODE_EXEC => "tools.code_exec",
+        ATTACH_FILE => "tools.attach_file",
+        _ => return None,
+    }))
 }

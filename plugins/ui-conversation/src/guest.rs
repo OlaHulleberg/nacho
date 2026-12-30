@@ -173,6 +173,7 @@ impl NachoPlugin for ConversationPlugin {
 
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         let _ = ctx.provide_service(SERVICE)?;
+        ctx.subscribe(topics::PERMISSIONS_UPDATED)?;
         ctx.subscribe(topics::UI_UPDATED)?;
         ctx.subscribe(chat::clock::TICK)?;
         self.lock_cache().invalidate_full();
@@ -191,7 +192,10 @@ impl NachoPlugin for ConversationPlugin {
     fn on_event(&self, ctx: PluginCtx, topic: &str, data: Payload) -> Result<(), PluginError> {
         if topic == chat::clock::TICK {
             poll_once(chat::clock::tick(&WasmHost { ctx }))?;
-        } else if topic == topics::UI_UPDATED && poll_once(frame_updated(&WasmHost { ctx }, &data.body))? {
+        } else if topic == topics::PERMISSIONS_UPDATED
+            || topic == topics::UI_UPDATED
+                && poll_once(frame_updated(&WasmHost { ctx }, &data.body))?
+        {
             self.lock_cache().invalidate_full();
         }
         Ok(())

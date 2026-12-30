@@ -182,6 +182,7 @@ async fn build(
         }
         program.revoke();
         program.permission_mode = mode;
+        program.approved_zone = program::snapshot_zone(host, session).await?;
         return Ok(item);
     }
     let trigger = input
@@ -193,6 +194,7 @@ async fn build(
     let action = Action::Program(Program {
         code,
         permission_mode: mode,
+        approved_zone: program::snapshot_zone(host, session).await?,
         revision: 1,
         lease_until_ms: 0,
     });

@@ -107,13 +107,19 @@ pub(crate) async fn resolve(host: &impl Host, input: Value) -> Result<Value, Hos
 }
 
 async fn apply(host: &impl Host, plan: Plan) -> Result<InvokeToolRes, HostError> {
-    let item = plan.next;
-    let Action::Program(program) = &item.action else {
+    let mut item = plan.next;
+    let Action::Program(program) = &mut item.action else {
         return Err(invalid("Not a timer"));
     };
     if owner_mode(host, &item.target_session_id).await? != program.permission_mode {
         return Err(invalid("Thread permissions changed; resubmit the timer"));
     }
+    program.approved_zone = crate::program::verify_zone_at_most(
+        host,
+        &item.target_session_id,
+        program.approved_zone.as_ref(),
+    )
+    .await?;
     if !store::compare_save(host, plan.previous.as_ref(), &item).await? {
         return Err(HostError::new(
             "conflict",

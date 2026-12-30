@@ -33,6 +33,12 @@ pub(crate) async fn authorize_run(
     {
         return Ok(None);
     }
+    crate::program::verify_zone_at_most(
+        host,
+        &item.target_session_id,
+        timer.approved_zone.as_ref(),
+    )
+    .await?;
     let current = program::mode(host, &item.target_session_id).await?;
     Ok((current <= timer.permission_mode).then_some(current))
 }
@@ -131,6 +137,12 @@ async fn execute(
     let Action::Program(timer) = &item.action else {
         return Err(invalid("Not a timer"));
     };
+    crate::program::verify_zone_at_most(
+        host,
+        &item.target_session_id,
+        timer.approved_zone.as_ref(),
+    )
+    .await?;
     if program::mode(host, &item.target_session_id).await? > timer.permission_mode {
         return Err(invalid(
             "Thread permission increased; reauthorize with timer_update",
