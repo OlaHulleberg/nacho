@@ -211,7 +211,7 @@ impl ZoneEditorCtx<'_> {
     fn key(&self) -> String {
         self.source_zone_id.map_or_else(
             || self.zone.zone_id.clone(),
-            |src| format!("{}-from-{src}", self.zone.zone_id),
+            |src| format!("{}::from::{src}", self.zone.zone_id),
         )
     }
     fn value(&self, s: &PermissionSpec) -> PermissionValue {
