@@ -1,7 +1,7 @@
 use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::permissions::{
-    GetZoneGrantsRes, ListPermissionSpecsRes, ROOT_ZONE_ID, ZoneGrants, is_grants_at_most,
+    GetZoneGrantsRes, ListPermissionSpecsRes, ZoneGrants, is_grants_at_most,
 };
 use nacho_contracts::services;
 use serde_json::{Value, json};
@@ -78,12 +78,6 @@ pub(crate) async fn snapshot_zone(
     .await
     {
         Ok(res) => Ok(Some(res.zone)),
-        Err(e)
-            if zone == ROOT_ZONE_ID
-                && matches!(e.code.as_str(), "service_not_found" | "unknown_service") =>
-        {
-            Ok(None)
-        }
         Err(e) => Err(e),
     }
 }

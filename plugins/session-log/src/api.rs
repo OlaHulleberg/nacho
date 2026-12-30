@@ -15,11 +15,7 @@ use crate::codec::{self, CHECKPOINTS, SESSIONS};
 use crate::fault::Fault;
 use crate::store::Store;
 
-pub async fn handle<S: Store + Sync>(
-    store: &S,
-    method: &str,
-    body: &[u8],
-) -> Result<Value, Fault> {
+pub async fn handle<S: Store + Sync>(store: &S, method: &str, body: &[u8]) -> Result<Value, Fault> {
     match method {
         "create_session" => create_session(store, codec::decode(body)?).await,
         "create_child_session" => create_child_session(store, codec::decode(body)?).await,
@@ -85,11 +81,12 @@ async fn create_child_session<S: Store + Sync>(
     store: &S,
     request: CreateChildSessionReq,
 ) -> Result<Value, Fault> {
-    let zone_id = inherited(store, &request.parent_session_id).await?;
-    if request.zone_id.is_some_and(|id| id != zone_id) {
+    let parent = inherited(store, &request.parent_session_id).await?;
+    let zone_id = request.zone_id.unwrap_or_else(|| parent.clone());
+    if zone_id!=parent && (!nacho_contracts::permissions::valid_zone_id(&zone_id)||!store.allowed(serde_json::json!({"session_id":request.parent_session_id,"target_zone_id":zone_id,"spec_id":"orchestration.delegate"})).await?){
         return Err(Fault::new(
             "zone_forbidden",
-            "Child must inherit parent zone",
+            "Cannot delegate into target zone",
         ));
     }
     let now = codec::next_timestamp_ms();
@@ -109,10 +106,7 @@ async fn create_child_session<S: Store + Sync>(
     codec::encode(&meta)
 }
 
-async fn get_session<S: Store + Sync>(
-    store: &S,
-    request: GetSessionReq,
-) -> Result<Value, Fault> {
+async fn get_session<S: Store + Sync>(store: &S, request: GetSessionReq) -> Result<Value, Fault> {
     let session = store
         .kv_get(SESSIONS, &request.id)
         .await?
@@ -227,10 +221,7 @@ async fn append_frame_once<S: Store + Sync>(
     }
 }
 
-async fn get_events<S: Store + Sync>(
-    store: &S,
-    query: GetEventsQuery,
-) -> Result<Value, Fault> {
+async fn get_events<S: Store + Sync>(store: &S, query: GetEventsQuery) -> Result<Value, Fault> {
     let request = query.req;
     let stream = codec::stream(&request.session_id);
     let entries = if let Some(before_seq) = query.before_seq {
@@ -336,7 +327,10 @@ async fn inherited<S: Store + Sync>(store: &S, id: &str) -> Result<String, Fault
     Ok(serde_json::from_value::<SessionMeta>(value)?.zone_id)
 }
 
-async fn push_event<S: Store + Sync>(store: &S, request: &AppendEventReq) -> Result<SessionEvent, Fault> {
+async fn push_event<S: Store + Sync>(
+    store: &S,
+    request: &AppendEventReq,
+) -> Result<SessionEvent, Fault> {
     let record = codec::event_record(&request.kind, &request.payload);
     let seq = store
         .log_append(&codec::stream(&request.session_id), record)

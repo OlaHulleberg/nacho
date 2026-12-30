@@ -132,6 +132,7 @@ impl Db {
 
 #[derive(Default)]
 pub(crate) struct Publication {
+    pub previous: Option<SessionMeta>,
     pub deleted: bool,
     pub running: Option<bool>,
     pub fallback_title: Option<String>,
@@ -192,9 +193,12 @@ pub(crate) async fn fetch_provider_config(env: &worker::Env) -> Option<serde_jso
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) async fn heartbeat(env: &worker::Env, id: &str) {
+pub(crate) async fn heartbeat(env: &worker::Env, caller: Option<&SessionMeta>) {
+    let Some(id) = caller.map(|m| &m.id) else {
+        return;
+    };
     let body = serde_json::json!({"session_id": id});
-    let send = super::edge::internal(env, "/internal/threads/heartbeat", None, &body);
+    let send = super::edge::scoped(env, "/internal/threads/heartbeat", None, &body, caller);
     let _ = crate::deadline::within(5000, send).await;
 }
 
@@ -226,7 +230,12 @@ pub(crate) async fn get_thread(env: &worker::Env, id: &str) -> Option<serde_json
 #[cfg(target_arch="wasm32")]
 pub(crate) async fn scoped_thread(env:&worker::Env,id:&str,caller:Option<&SessionMeta>)->Option<serde_json::Value>{
     let body = serde_json::json!({ "session_id": id });
-    let send = super::edge::scoped(env, "/internal/threads/get", None, &body,caller);
+    let path = if caller.is_some() {
+        "/internal/threads/get"
+    } else {
+        "/internal/thread-routing"
+    };
+    let send = super::edge::scoped(env, path, None, &body, caller);
     crate::deadline::within(3000, send)
         .await
         .and_then(|result| result.ok())
@@ -253,7 +262,8 @@ pub(crate) async fn try_publish(
 ) -> std::result::Result<(), nacho_kernel::KernelError> {
     use nacho_kernel::KernelError;
 
-    let caller=crate::worker_app::turns::session_meta(&sql,&id);
+    let caller =
+        crate::worker_app::turns::session_meta(&sql, &id).or_else(|| publication.previous.clone());
     let mut update = Db(sql)
         .snapshot(&id, publication.deleted, super::edge::now())
         .map_err(|_| KernelError::plugin("account", "Cannot read thread snapshot"))?;
@@ -262,6 +272,9 @@ pub(crate) async fn try_publish(
     } else {
         5000
     };
+    if let Some(meta) = &caller {
+        update.thread.zone_id.clone_from(&meta.zone_id);
+    }
     update.prepare(publication);
     let body = serde_json::json!(update);
     let send = super::edge::scoped(&env, "/internal/threads/upsert", None, &body,caller.as_ref());

@@ -84,7 +84,7 @@ pub fn admin(role: ChannelRole) -> bool {
 }
 pub async fn channel(h: &impl Host, a: &crate::actor::Actor, id: &str) -> Result<Channel> {
     let c: Channel = get(h, META, id).await?.ok_or_else(missing)?;
-    if c.zone_id != a.target || !can_access_zone(&a.zone, &c.zone_id) {
+    if c.zone_id != a.target {
         return Err(missing());
     }
     Ok(c)

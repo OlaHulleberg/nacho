@@ -49,6 +49,8 @@ pub struct PermissionOption {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PermissionSpec {
+    #[serde(default)]
+    pub scope: PermissionScope,
     pub id: String,
     pub plugin_id: String,
     pub group: String,
@@ -75,6 +77,8 @@ pub struct PermissionReq {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZoneGrants {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inbound_grants: BTreeMap<String, Grants>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -117,6 +121,8 @@ pub struct GetZoneGrantsRes {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetZoneGrantReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_zone_id: Option<String>,
     #[serde(default)]
     pub zone_id: String,
     pub spec_id: String,
@@ -130,6 +136,8 @@ pub struct ResetZoneReq {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvaluatePermissionReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_zone_id: Option<String>,
     #[serde(default)]
     pub zone_id: String,
     pub session_id: Option<String>,
@@ -173,10 +181,15 @@ impl PermissionReq {
 }
 
 impl RegisterPermissionReq {
+    pub fn with_scope(mut self, scope: PermissionScope) -> Self {
+        self.spec.scope = scope;
+        self
+    }
     pub fn tool_gate(plugin: &str, group: &str, id: &str, label: &str, order: i32) -> Self {
         Self {
             plugin_id: plugin.into(),
             spec: PermissionSpec {
+                scope: PermissionScope::Local,
                 id: id.into(),
                 plugin_id: plugin.into(),
                 group: group.into(),
@@ -317,6 +330,8 @@ pub struct ListZonesRes {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateZoneReq {
+    #[serde(default = "default_true")]
+    pub grant_parent_inbound: bool,
     pub zone_id: String,
     pub label: String,
     #[serde(default)]
@@ -367,5 +382,95 @@ pub fn prefix_allowlist_allows(list: &AllowlistValue, item: &str) -> bool {
     match list {
         AllowlistValue::Unrestricted => true,
         AllowlistValue::List(items) => items.iter().any(|v| !v.is_empty() && item.starts_with(v)),
+    }
+}
+pub fn minimum_value(s: &PermissionSpec) -> PermissionValue {
+    match s.kind {
+        PermissionKind::Bool => PermissionValue::Bool(false),
+        PermissionKind::Enum => PermissionValue::Enum(
+            s.options
+                .first()
+                .map(|v| v.value.clone())
+                .unwrap_or_default(),
+        ),
+        PermissionKind::Allowlist => {
+            PermissionValue::Allowlist(AllowlistValue::List(Default::default()))
+        }
+        PermissionKind::Denylist => s
+            .isolated_default
+            .clone()
+            .unwrap_or_else(|| s.default_value.clone()),
+    }
+}
+
+pub const ANY_SOURCE_ZONE: &str = "*";
+pub fn valid_source_zone_id(id: &str) -> bool {
+    id == ANY_SOURCE_ZONE || valid_zone_id(id)
+}
+fn default_true() -> bool {
+    true
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionScope {
+    #[default]
+    Local,
+    CrossZone,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoveInboundZoneReq {
+    pub zone_id: String,
+    pub source_zone_id: String,
+    pub expected_revision: Option<u64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessibleZonesReq {
+    #[serde(default)]
+    pub zone_id: String,
+    pub session_id: Option<String>,
+    pub spec_id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessibleZonesRes {
+    pub zones: Vec<String>,
+}
+
+pub fn evaluate_inbound(
+    spec: &PermissionSpec,
+    caller_effective: &PermissionValue,
+    target_zone: &ZoneGrants,
+    named_caller: &str,
+    req: &PermissionReq,
+) -> EvaluatePermissionRes {
+    let denied = |reason: &str| EvaluatePermissionRes {
+        allowed: false,
+        requires_approval: false,
+        effective: Some(minimum_value(spec)),
+        enforcement: Some(spec.enforcement),
+        revision: target_zone.revision,
+        reason: Some(reason.into()),
+    };
+    if spec.scope != PermissionScope::CrossZone {
+        return denied("scope_not_cross_zone");
+    }
+    let Some(value) = target_zone
+        .inbound_grants
+        .get(named_caller)
+        .or_else(|| target_zone.inbound_grants.get(ANY_SOURCE_ZONE))
+        .and_then(|g| g.get(&spec.id))
+    else {
+        return denied("inbound_zone_denied");
+    };
+    let Ok(effective) = meet(spec, caller_effective, value) else {
+        return denied("invalid_grant");
+    };
+    let allowed = evaluate_value(spec, &effective, req);
+    EvaluatePermissionRes {
+        allowed,
+        requires_approval: false,
+        effective: Some(effective),
+        enforcement: Some(spec.enforcement),
+        revision: target_zone.revision,
+        reason: (!allowed).then(|| "permission_denied".into()),
     }
 }

@@ -32,6 +32,7 @@ pub(crate) async fn dispatch<H: Host>(
     if service != services::ORCHESTRATION {
         return Err(unknown(service, method));
     }
+
     match method {
         "orchestrator_capabilities"
         | "delegate_task"
@@ -50,18 +51,17 @@ pub(crate) async fn dispatch<H: Host>(
         | "set_thread_archived"
         | "send_to_thread"
         | "wait_thread" => dispatch_threads(host, method, input).await,
-        "_notify_channel_wake"=>mailbox::notify(host,input["session_id"].as_str().unwrap_or_default()).await,
+        "_notify_channel_wake" => {
+            mailbox::notify(host, input["session_id"].as_str().unwrap_or_default()).await
+        }
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
         _ => Err(unknown(service, method)),
     }
 }
 
-async fn dispatch_tasks<H: Host>(
-    host: &H,
-    method: &str,
-    input: Value,
-) -> Result<Value, HostError> {
+async fn dispatch_tasks<H: Host>(host: &H, method: &str, input: Value) -> Result<Value, HostError> {
+    let caller = input["caller_session_id"].as_str().map(str::to_owned);
     match method {
         "orchestrator_capabilities" => {
             let req: OrchestratorCapabilitiesReq =
@@ -73,16 +73,17 @@ async fn dispatch_tasks<H: Host>(
             let req: tasks::ExecuteTaskReq = decode(input)?;
             encode(&tasks::execute_task(host, &req.task_id).await?)
         }
-        "task_status" => encode(&tasks::task_status(host, decode(input)?, None).await?),
-        "task_cancel" => encode(&tasks::task_cancel(host, decode(input)?).await?),
-        "list_tasks" => {
-            let req: ListTasksReq = serde_json::from_value(input).unwrap_or_default();
-            encode(&tasks::list_tasks(host, req).await?)
+        "task_status" => {
+            encode(&tasks::task_status(host, decode(input)?, caller.as_deref()).await?)
         }
-        "list_task_views" => {
-            let req: ListTaskViewsReq = serde_json::from_value(input).unwrap_or_default();
-            encode(&tasks::list_task_views(host, req).await?)
+        "task_cancel" => {
+            let req: TaskCancelReq = decode(input)?;
+            if let Some(id) = caller {
+                tasks::authorize_cancel(host, &id, &req.task_id).await?;
+            }
+            encode(&tasks::task_cancel(host, req).await?)
         }
+        "list_tasks" | "list_task_views" => task_list(host, method, input, caller.as_deref()).await,
         "recover_pending" => tasks::recover_pending(host).await,
         "_wake_parent" => {
             let parent: String = decode(input)?;
@@ -98,14 +99,59 @@ async fn dispatch_tasks<H: Host>(
     }
 }
 
+async fn task_list(
+    host: &impl Host,
+    method: &str,
+    input: Value,
+    caller: Option<&str>,
+) -> Result<Value, HostError> {
+    let mut data = if method == "list_tasks" {
+        let req: ListTasksReq = serde_json::from_value(input).unwrap_or_default();
+        encode(&tasks::list_tasks(host, req).await?)?
+    } else {
+        let req: ListTaskViewsReq = serde_json::from_value(input).unwrap_or_default();
+        encode(&tasks::list_task_views(host, req).await?)?
+    };
+    if let Some(id) = caller
+        && let Some(tasks) = data["tasks"].as_array_mut()
+    {
+        let zones = threads::accessible(host, id).await?;
+        for task in std::mem::take(tasks) {
+            if let Some(child) = task["child_session_id"].as_str()
+                && threads::zone(host, child)
+                    .await
+                    .is_ok_and(|z| zones.contains(&z))
+            {
+                tasks.push(task);
+            }
+        }
+    }
+    Ok(data)
+}
+
 async fn dispatch_threads<H: Host>(
     host: &H,
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
-    let caller=input["caller_session_id"].as_str().map(str::to_owned);
-    if let Some(id)=caller.as_deref() && matches!(method,"read_thread"|"set_thread_archived"|"send_to_thread"|"wait_thread"){
-        threads::visible(host,id,input["thread_id"].as_str().unwrap_or_default()).await?;
+    let caller = input["caller_session_id"].as_str().map(str::to_owned);
+    if let Some(id) = caller.as_deref()
+        && matches!(
+            method,
+            "read_thread" | "set_thread_archived" | "send_to_thread" | "wait_thread"
+        )
+    {
+        threads::visible_for(
+            host,
+            id,
+            input["thread_id"].as_str().unwrap_or_default(),
+            match method {
+                "send_to_thread" => "orchestration.send",
+                "set_thread_archived" => "orchestration.archive",
+                _ => "orchestration.read",
+            },
+        )
+        .await?;
     }
     match method {
         "launch_thread" => encode(&threads::launch_thread(host, decode(input)?).await?),
@@ -115,10 +161,11 @@ async fn dispatch_threads<H: Host>(
         }
         "list_threads" => {
             let req = serde_json::from_value(input).unwrap_or_default();
-            let mut list=threads::list_threads(host,req).await?;
-            if let Some(id)=caller{
-                let zone=threads::zone(host,&id).await?;
-                list.threads.retain(|entry|zone=="root"||entry.session.zone_id==zone);
+            let mut list = threads::list_threads(host, req).await?;
+            if let Some(id) = caller {
+                let zones = threads::accessible(host, &id).await?;
+                list.threads
+                    .retain(|entry| zones.contains(&entry.session.zone_id));
             }
             encode(&list)
         }
@@ -178,12 +225,15 @@ fn unknown(service: &str, method: &str) -> HostError {
     )
 }
 
-pub(crate) fn authorized(caller:Option<&str>,method:&str)->bool{
- let Some(id)=caller else{return true};
- match method{
- "invoke_tool"=>id=="nacho.tools.core",
- "_notify_channel_wake"=>id=="nacho.channels",
- "send_to_thread"=>matches!(id,"nacho.decisions"|"nacho.automations"|"nacho.orchestration"),
- _=>true
-}
+pub(crate) fn authorized(caller: Option<&str>, method: &str) -> bool {
+    let Some(id) = caller else { return true };
+    match method {
+        "invoke_tool" => id == "nacho.tools.core",
+        "_notify_channel_wake" => id == "nacho.channels",
+        "send_to_thread" => matches!(
+            id,
+            "nacho.decisions" | "nacho.automations" | "nacho.orchestration"
+        ),
+        _ => true,
+    }
 }

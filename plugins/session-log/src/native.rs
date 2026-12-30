@@ -32,13 +32,18 @@ impl<'a> NativeStore<'a> {
         request: &Req,
     ) -> Result<Res, Fault> {
         let input = Payload::json(request)?;
-        let output = self.ctx.call_service(services::STORAGE, method, input).await?;
+        let output = self
+            .ctx
+            .call_service(services::STORAGE, method, input)
+            .await?;
         Ok(output.parse_json()?)
     }
 
     async fn send<Req: Serialize>(&self, method: &str, request: &Req) -> Result<(), Fault> {
         let input = Payload::json(request)?;
-        self.ctx.call_service(services::STORAGE, method, input).await?;
+        self.ctx
+            .call_service(services::STORAGE, method, input)
+            .await?;
         Ok(())
     }
 
@@ -53,6 +58,14 @@ impl<'a> NativeStore<'a> {
 }
 
 impl Store for NativeStore<'_> {
+    async fn allowed(&self, query: Value) -> Result<bool, Fault> {
+        let value: Value = self
+            .ctx
+            .call_service(services::PERMISSIONS, "evaluate", Payload::json(&query)?)
+            .await?
+            .parse_json()?;
+        Ok(value["allowed"] == true)
+    }
     async fn kv_get(&self, namespace: &str, key: &str) -> Result<Option<Value>, Fault> {
         let request = KvGetReq {
             namespace: namespace.to_owned(),
@@ -219,7 +232,9 @@ impl SessionLogNativePlugin {
                 .log_read_before(&stream, req.after_seq, before_seq, req.limit.unwrap_or(100))
                 .await?
         } else {
-            store.log_read_all(&stream, req.after_seq, req.limit).await?
+            store
+                .log_read_all(&stream, req.after_seq, req.limit)
+                .await?
         };
         let last_seq = entries.last().map_or(0, |entry| entry.seq);
         let events = entries

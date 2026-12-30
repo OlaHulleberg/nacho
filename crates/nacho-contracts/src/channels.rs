@@ -244,6 +244,12 @@ pub enum ChannelManageAction {
         notify_mode: NotifyMode,
     },
 }
-pub fn can_access_zone(caller_zone: &str, target_zone: &str) -> bool {
-    caller_zone == crate::session::ROOT_ZONE_ID || caller_zone == target_zone
+pub fn channel_permission(method: &str) -> &'static str {
+    match method {
+        "dm" => "channels.dm",
+        "post" | "import_swarm" => "channels.post",
+        "create" => "channels.create",
+        "invite" | "manage" => "channels.manage",
+        _ => "channels.read",
+    }
 }

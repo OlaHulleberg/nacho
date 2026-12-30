@@ -141,7 +141,10 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
     match caller.plugin_id() {
         Some("nacho.channels") => lower.starts_with("channels_")||lower=="orchestration_mailbox",
         Some("nacho.permissions") => {
-            matches!(lower.as_str(), "permissions_specs" | "permissions_zones")
+            matches!(
+                lower.as_str(),
+                "permissions_meta" | "permissions_specs" | "permissions_zones"
+            )
         }
         Some("nacho.orchestration") => lower == "orchestration_launchers",
         Some("nacho.tools.core") => matches!(

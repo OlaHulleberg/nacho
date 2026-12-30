@@ -19,7 +19,11 @@ pub async fn dispatch(
     if service != services::PERMISSIONS {
         return Err(invalid(service));
     }
+    inbound::prepare(host,method).await?;
     let result = match method {
+        "accessible_zones" => return encode(&inbound::accessible(host, decode(input)?).await?),
+        "add_inbound_zone" => inbound::add(host, decode(input)?).await?,
+        "remove_inbound_zone" => inbound::remove(host, decode(input)?).await?,
         "register" => register(host, decode(input)?).await?,
         "unregister_plugin" => unregister(host, decode(input)?).await?,
         "list_specs" => {
@@ -45,13 +49,7 @@ pub async fn dispatch(
             let mode = decode(input["permission_mode"].clone())?;
             return encode(&evaluate(host, decode(input)?, mode).await?);
         }
-        "narrow" => {
-            let mut r: NarrowGrantsReq = decode(input.clone())?;
-            if let Some(parent) = input["parent_session_id"].as_str() {
-                r.parent_zone_id = zones::parent(host, parent, &r.zone_id).await?;
-            }
-            narrow(host, r).await?
-        }
+        "narrow" => narrow(host, input).await?,
         "reset_zone" => zones::reset(host, decode(input)?).await?,
         "clear_remembered" => Value::Null,
         _ => return Err(HostError::new("unknown_method", method)),
@@ -114,6 +112,7 @@ async fn unregister(
 
 async fn active(host: &impl Host) -> Result<Vec<PermissionSpec>, HostError> {
     let mut specs = store::specs(host).await?;
+    specs.retain(|s| s.id != "orchestration.threads");
     match host
         .call(services::KERNEL_CONTROL, "status", Value::Null)
         .await
@@ -150,6 +149,7 @@ fn normalize(id: &str) -> &str {
 fn root() -> ZoneGrants {
     ZoneGrants {
         named: true,
+        inbound_grants: Default::default(),
         label: "Root".into(),
         zone_id: ROOT_ZONE_ID.into(),
         parent_zone_id: None,
@@ -193,6 +193,7 @@ async fn resolve(
         .collect();
     let mut parent_effective = None;
     for mut child in chain.into_iter().rev() {
+        inbound::split_threads(&mut child.grants);
         if child.named {
             for s in specs {
                 child.grants.entry(s.id.clone()).or_insert_with(|| {
@@ -249,6 +250,9 @@ async fn set(
         .find(|s| s.id == r.spec_id)
         .ok_or_else(|| invalid("unknown_permission_spec"))?;
     let id = normalize(&r.zone_id);
+    if r.source_zone_id.is_some() {
+        return inbound::set(host, s, r, revision).await;
+    }
     let parent = resolve(host, &specs, id).await?.parent_effective;
     let limit = parent
         .as_ref()
@@ -271,7 +275,11 @@ async fn set(
     encode(&zone)
 }
 
-async fn narrow(host: &impl Host, r: NarrowGrantsReq) -> Result<Value, HostError> {
+async fn narrow(host: &impl Host, input: Value) -> Result<Value, HostError> {
+    let mut r: NarrowGrantsReq = decode(input.clone())?;
+    if let Some(parent) = input["parent_session_id"].as_str() {
+        r.parent_zone_id = zones::parent(host, parent, &r.zone_id).await?;
+    }
     let parent = normalize(&r.parent_zone_id);
     if normalize(&r.zone_id) == ROOT_ZONE_ID || parent == r.zone_id {
         return Err(invalid("invalid child zone"));
@@ -291,6 +299,7 @@ async fn narrow(host: &impl Host, r: NarrowGrantsReq) -> Result<Value, HostError
     }
     let mut zone = ZoneGrants {
         named: false,
+        inbound_grants: Default::default(),
         label: String::new(),
         zone_id: r.zone_id,
         parent_zone_id: Some(parent.into()),
@@ -317,7 +326,7 @@ async fn evaluate(
             reason: Some("unknown_permission_spec".into()),
         });
     };
-    let id = zones::evaluation_zone(host, &r).await?;
+    let (named, id) = zones::caller_zones(host, &r).await?;
     let zone = match resolve(host, &specs, &id).await {
         Ok(result) => result.zone,
         Err(_) if id != ROOT_ZONE_ID => return Ok(zones::denied(spec)),
@@ -327,15 +336,28 @@ async fn evaluate(
         .grants
         .get(&spec.id)
         .ok_or_else(|| invalid("missing grant"))?;
-    let allowed = evaluate_value(
-        spec,
-        effective,
-        &PermissionReq {
-            spec_id: r.spec_id,
-            item: r.item,
-            value: r.min_value,
-        },
-    );
+    let req = PermissionReq {
+        spec_id: r.spec_id,
+        item: r.item,
+        value: r.min_value,
+    };
+    if let Some(target) = r
+        .target_zone_id
+        .as_deref()
+        .map(normalize)
+        .filter(|z| *z != named)
+    {
+        let Ok(target) = raw(host, target).await else {
+            return Ok(zones::denied(spec));
+        };
+        if !inbound::named(&target) {
+            return Ok(zones::denied(spec));
+        }
+        let mut res = evaluate_inbound(spec, effective, &target, &named, &req);
+        res.requires_approval = res.allowed && review(&spec.id, mode);
+        return Ok(res);
+    }
+    let allowed = evaluate_value(spec, effective, &req);
     Ok(EvaluatePermissionRes {
         allowed,
         requires_approval: allowed && review(&spec.id, mode),
@@ -359,4 +381,5 @@ fn review(id: &str, mode: Option<nacho_contracts::llm::PermissionMode>) -> bool 
     }
 }
 
+mod inbound;
 mod zones;

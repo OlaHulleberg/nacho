@@ -38,6 +38,7 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
             | "channels_dm_index"
             | "channels_delivery"
             | "channels_migrated"
+            | "permissions_meta"
             | "permissions_specs"
             | "permissions_zones"
             | "github"
@@ -70,7 +71,12 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
             !pool
                 && !matches!(
                     method,
-                    "list_specs" | "list_zones" | "get_zone" | "effective_grants" | "evaluate"
+                    "list_specs"
+                        | "list_zones"
+                        | "get_zone"
+                        | "effective_grants"
+                        | "evaluate"
+                        | "accessible_zones"
                 )
         }
         services::GITHUB_AUTHORITY | services::WORKSPACE_GIT | services::FILE_STORE => true,

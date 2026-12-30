@@ -5,7 +5,9 @@ use nacho_contracts::orchestration::{
     SetThreadArchivedRes, WaitThreadReq, WaitThreadRes,
 };
 use nacho_contracts::{services, topics};
-use nacho_kernel::{BoxFuture, Context, InterceptOutcome, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{
+    BoxFuture, Context, InterceptOutcome, KernelError, Manifest, Payload, PluginInstance,
+};
 use serde_json::Value;
 
 use crate::api;
@@ -33,15 +35,32 @@ pub trait BackgroundExecutor: Send + Sync + 'static {
 }
 
 pub trait PeerThreads: Send + Sync + 'static {
-    fn launch_thread(&self, req: PeerLaunchReq) -> BoxFuture<'static, Result<LaunchThreadRes, KernelError>>;
-    fn list_threads(&self, req: ListThreadsReq) -> BoxFuture<'static, Result<ListThreadsRes, KernelError>>;
-    fn read_thread(&self, req: ReadThreadReq) -> BoxFuture<'static, Result<ReadThreadRes, KernelError>>;
+    fn scoped(&self, id: &str) -> Result<Arc<dyn PeerThreads>, KernelError>;
+    fn zone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<String>>;
+    fn launch_thread(
+        &self,
+        req: PeerLaunchReq,
+    ) -> BoxFuture<'static, Result<LaunchThreadRes, KernelError>>;
+    fn list_threads(
+        &self,
+        req: ListThreadsReq,
+    ) -> BoxFuture<'static, Result<ListThreadsRes, KernelError>>;
+    fn read_thread(
+        &self,
+        req: ReadThreadReq,
+    ) -> BoxFuture<'static, Result<ReadThreadRes, KernelError>>;
     fn set_thread_archived(
         &self,
         req: SetThreadArchivedReq,
     ) -> BoxFuture<'static, Result<SetThreadArchivedRes, KernelError>>;
-    fn send_to_thread(&self, req: PeerSendReq) -> BoxFuture<'static, Result<SendThreadRes, KernelError>>;
-    fn wait_thread(&self, req: WaitThreadReq) -> BoxFuture<'static, Result<WaitThreadRes, KernelError>>;
+    fn send_to_thread(
+        &self,
+        req: PeerSendReq,
+    ) -> BoxFuture<'static, Result<SendThreadRes, KernelError>>;
+    fn wait_thread(
+        &self,
+        req: WaitThreadReq,
+    ) -> BoxFuture<'static, Result<WaitThreadRes, KernelError>>;
 }
 
 pub struct OrchestrationNativePlugin {
@@ -115,8 +134,14 @@ struct ScheduledTurn {
 
 impl ScheduledTurn {
     fn register(turns: &Arc<Mutex<Vec<String>>>, id: &str) -> Self {
-        turns.lock().unwrap_or_else(|e| e.into_inner()).push(id.to_owned());
-        Self { turns: turns.clone(), id: id.to_owned() }
+        turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id.to_owned());
+        Self {
+            turns: turns.clone(),
+            id: id.to_owned(),
+        }
     }
 }
 
@@ -130,11 +155,19 @@ impl Drop for ScheduledTurn {
 }
 
 impl ContextHost {
-    fn spawn_future(&self, service: String, method: String, input: Value) -> Option<BoxFuture<'static, ()>> {
+    fn spawn_future(
+        &self,
+        service: String,
+        method: String,
+        input: Value,
+    ) -> Option<BoxFuture<'static, ()>> {
         let payload = Payload::json(&input).ok()?;
         let ctx = self.ctx.clone();
         let scheduled = if method == "_execute_thread_turn" {
-            Some(ScheduledTurn::register(&self.scheduled, input["thread_id"].as_str()?))
+            Some(ScheduledTurn::register(
+                &self.scheduled,
+                input["thread_id"].as_str()?,
+            ))
         } else {
             None
         };
@@ -270,6 +303,9 @@ impl Host for ContextHost {
         }
     }
 
+    fn peer_zone<'a>(&'a self, id: &'a str) -> HostFuture<'a, Option<String>> {
+        Box::pin(async move { self.peers.as_ref()?.zone(id).await })
+    }
     fn has_peer_threads(&self) -> bool {
         self.peers.is_some()
     }
@@ -402,6 +438,15 @@ impl PluginInstance for OrchestrationNativePlugin {
                 ));
             }
             let value = request_json(&input)?;
+            let mut host = host;
+            let caller = if method == "invoke_tool" {
+                &value["session_id"]
+            } else {
+                &value["caller_session_id"]
+            };
+            if let (Some(peers), Some(id)) = (&host.peers, caller.as_str()) {
+                host.peers = Some(peers.scoped(id)?);
+            }
             let output = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;

@@ -9,12 +9,17 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, VERSION};
 
 pub struct PermissionsNativePlugin {
+    authority: bool,
     ctx: Mutex<Option<Context>>,
 }
 
 impl PermissionsNativePlugin {
     pub fn new() -> Self {
+        Self::with_authority(true)
+    }
+    pub fn with_authority(authority: bool) -> Self {
         Self {
+            authority,
             ctx: Mutex::new(None),
         }
     }
@@ -35,10 +40,14 @@ impl Default for PermissionsNativePlugin {
 }
 
 struct ContextHost {
+    authority: bool,
     ctx: Context,
 }
 
 impl Host for ContextHost {
+    fn authority(&self) -> bool {
+        self.authority
+    }
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -108,7 +117,10 @@ impl PluginInstance for PermissionsNativePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                ctx,
+                authority: self.authority,
+            };
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await
@@ -124,7 +136,10 @@ impl PluginInstance for PermissionsNativePlugin {
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
             let ctx = self.context()?;
-            let host = ContextHost { ctx };
+            let host = ContextHost {
+                ctx,
+                authority: self.authority,
+            };
             let value = request_json(&data)?;
             api::on_event(&host, topic, value).await;
             Ok(())

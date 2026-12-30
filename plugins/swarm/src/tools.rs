@@ -1,5 +1,5 @@
 use nacho_contracts::llm::ToolDef;
-use nacho_contracts::permissions::{PermissionReq, RegisterPermissionReq};
+use nacho_contracts::permissions::{PermissionReq, PermissionScope, RegisterPermissionReq};
 use nacho_contracts::services;
 use nacho_contracts::swarm::{
     SwarmAddReq, SwarmKillReq, SwarmPostReq, SwarmReadReq, SwarmStatusReq, SwarmTitleReq,
@@ -14,10 +14,12 @@ use crate::manifest::ID;
 
 pub(crate) async fn register_tools<H: Host>(host: &H) {
     for (id, label, order) in [
+        ("swarm.read", "Read swarm boards", 2),
         ("swarm.spawn", "Manage swarm workers", 0),
         ("swarm.post", "Post to swarm", 1),
     ] {
-        let req = RegisterPermissionReq::tool_gate(crate::manifest::ID, "Swarm", id, label, order);
+        let req = RegisterPermissionReq::tool_gate(crate::manifest::ID, "Swarm", id, label, order)
+            .with_scope(PermissionScope::CrossZone);
         let _ = crate::host::call_void(
             host,
             nacho_contracts::services::PERMISSIONS,
@@ -29,7 +31,9 @@ pub(crate) async fn register_tools<H: Host>(host: &H) {
     for def in tool_defs() {
         let req = RegisterToolReq {
             required_permission: match def.name.as_str() {
-                "swarm_read" | "swarm_status" => None,
+                "swarm_read" | "swarm_status" | "list_boards" => {
+                    Some(PermissionReq::enabled("swarm.read"))
+                }
                 "swarm_post" | "swarm_title" => Some(PermissionReq::enabled("swarm.post")),
                 _ => Some(PermissionReq::enabled("swarm.spawn")),
             },
@@ -258,7 +262,8 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
 fn title_def() -> ToolDef {
     ToolDef {
         name: "swarm_title".to_owned(),
-        description: "Initialize or rename the swarm shared message board for this session.".to_owned(),
+        description: "Initialize or rename the swarm shared message board for this session."
+            .to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {

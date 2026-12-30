@@ -71,6 +71,8 @@ mod followup_queue;
 #[cfg(target_arch = "wasm32")]
 mod followups;
 #[cfg(target_arch = "wasm32")]
+pub(crate) mod inbound;
+#[cfg(target_arch = "wasm32")]
 pub(crate) mod turns;
 #[cfg(target_arch = "wasm32")]
 mod webhooks;
@@ -519,7 +521,12 @@ impl NachoSessionDo {
         json_response(&value, 200)
     }
 
-    fn index_thread(&self, id: &str, deleted: bool) {
+    fn index_thread(
+        &self,
+        id: &str,
+        deleted: bool,
+        previous: Option<nacho_contracts::session::SessionMeta>,
+    ) {
         if self.role == Role::Session {
             let env = self.env.clone();
             let sql = self.state.storage().sql();
@@ -531,6 +538,7 @@ impl NachoSessionDo {
                     id.clone(),
                     account::Publication {
                         deleted,
+                        previous,
                         ..Default::default()
                     },
                 )
@@ -558,6 +566,9 @@ impl NachoSessionDo {
                     value["session_id"] = json!(meta.id);
                 } else if service == services::ORCHESTRATION {
                     value["caller_session_id"] = json!(meta.id);
+                    if method == "delegate_task" {
+                        value["parent_session_id"] = json!(meta.id)
+                    }
                 } else if !value["session_id"].as_str().is_some_and(|id| {
                     turns::session_meta(&self.state.storage().sql(), id).is_some()
                 }) {
@@ -565,9 +576,23 @@ impl NachoSessionDo {
                 }
             }
         }
-        if service==services::PERMISSIONS && method=="delete_zone" {
-            let result=account::edge::internal(&self.env,"/internal/zone-in-use",None,value).await.map_err(worker_failure)?;
-            if result["in_use"]!=false{return json_response(&json!({"code":"zone_in_use"}),409).map(Some)}
+        if self.role == Role::Session
+            && service == services::PERMISSIONS
+            && matches!(method, "evaluate" | "accessible_zones")
+        {
+            let meta = crate::peer_threads::authority(&self.state, &self.env)?;
+            if !value.is_object() {
+                return json_response(&json!({"code":"invalid_request"}), 400).map(Some);
+            }
+            value["session_id"] = json!(meta.id);
+        }
+        if service == services::PERMISSIONS && method == "delete_zone" {
+            let result = account::edge::internal(&self.env, "/internal/zone-in-use", None, value)
+                .await
+                .map_err(worker_failure)?;
+            if result["in_use"] != false {
+                return json_response(&json!({"code":"zone_in_use"}), 409).map(Some);
+            }
         }
         Ok(None)
     }
@@ -617,7 +642,10 @@ impl NachoSessionDo {
             _ => None,
         };
         let id = target.and_then(|key| value[key].as_str().map(str::to_owned));
-        drop(value);
+        let previous = id
+            .as_deref()
+            .filter(|_| method == "delete_session")
+            .and_then(|id| turns::session_meta(&self.state.storage().sql(), id));
         let output = kernel.call_service(service, method, input).await?;
         if let Some(id) = id
             && self.owns_name(&id)
@@ -630,7 +658,7 @@ impl NachoSessionDo {
                 )
                 .await?;
             }
-            self.index_thread(&id, method == "delete_session");
+            self.index_thread(&id, method == "delete_session", previous);
         }
         payload_response(output)
     }
@@ -1333,27 +1361,30 @@ impl NachoSessionDo {
         }
         self.remember_origin(req);
         let kernel = self.kernel().await?;
-        if !matches!(
-            path,
-            "/internal/orchestration/launch" | "/internal/orchestration/channel-wake"
-        ) {
-            let zone = req
-                .headers()
-                .get(CALLER_ZONE_HEADER)
-                .map_err(worker_failure)?;
-            if zone.as_deref() != Some("root")
-                && !crate::peer_threads::authority(&self.state, &self.env)
-                    .is_ok_and(|m| Some(m.zone_id) == zone)
-            {
-                return json_response(&json!({"code":"thread_not_found"}), 404);
-            }
-        }
         if path == "/internal/orchestration/file" {
             let exec = self
                 .exec
                 .get()
                 .ok_or_else(|| KernelError::plugin("unavailable", "No workspace"))?;
-            return match exec.receive_file(body_payload(req).await?).await {
+            let mut body: Value = read_json(req).await?;
+            let target = crate::peer_threads::authority(&self.state, &self.env)?;
+            if !inbound::allowed(
+                &self.state,
+                &self.env,
+                req,
+                &target.zone_id,
+                "orchestration.transfer_file",
+            )
+            .await
+            {
+                return json_response(&json!({"code":"thread_not_found"}), 404);
+            }
+            body["caller"] = json!(
+                req.headers()
+                    .get(CALLER_SESSION_HEADER)
+                    .map_err(worker_failure)?
+            );
+            return match exec.receive_file(Payload::json(&body)?).await {
                 Ok(value) => json_response(&value, 200),
                 Err(error) => crate::peer_threads::error_json(error),
             };
@@ -1416,17 +1447,8 @@ impl NachoSessionDo {
         if path.starts_with("/internal/git/") {
             return self.git_route(&path, req).await;
         }
-        if path == "/internal/named-zones" && self.role == Role::Ui {
-            let kernel = self.kernel().await?;
-            let value: Value = kernel
-                .call_service(
-                    services::PERMISSIONS,
-                    "list_zones",
-                    Payload::json(&json!({}))?,
-                )
-                .await?
-                .parse_json()?;
-            return json_response(&value, 200);
+        if inbound::handles(self.role, &path) {
+            return inbound::serve(&self.kernel().await?, req).await;
         }
         if path.starts_with("/internal/github/") {
             return self.github(&path, req).await;

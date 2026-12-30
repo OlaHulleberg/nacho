@@ -4740,7 +4740,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-automations"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -4780,7 +4780,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-channels"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5009,7 +5009,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.29"
+version = "0.1.30"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -5022,7 +5022,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-permissions"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5183,7 +5183,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.92"
+version = "0.1.93"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -5269,7 +5269,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-swarm"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5329,7 +5329,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.98"
+version = "0.1.99"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -7829,7 +7829,7 @@ dependencies = [
 
 [[package]]
 name = "session-log"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "js-sys",
  "nacho-contracts",

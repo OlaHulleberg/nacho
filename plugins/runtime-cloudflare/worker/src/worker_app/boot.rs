@@ -209,7 +209,9 @@ impl NachoSessionDo {
             Arc::new(LlmNativePlugin::new()),
             Arc::new(CodeModeNativePlugin::new_deferred()),
             Arc::new(ProjectsNativePlugin::new()),
-            Arc::new(nacho_permissions::PermissionsNativePlugin::new()),
+            Arc::new(nacho_permissions::PermissionsNativePlugin::with_authority(
+                self.role == Role::Ui,
+            )),
             Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(WebSearchExaNativePlugin::new()),
             Arc::new(WebSearchTavilyNativePlugin::new()),
@@ -321,6 +323,9 @@ impl NachoSessionDo {
     }
 
     fn ui_role_plugins(&self, plugins: &mut Plugins, sql: worker::SqlStorage) {
+        plugins.push(Arc::new(
+            nacho_automations::AutomationsNativePlugin::permissions_only(),
+        ));
         plugins.extend(ui_plugins());
         plugins.push(Arc::new(DecisionsNativePlugin::new()));
         plugins.push(Arc::new(

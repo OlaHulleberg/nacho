@@ -273,10 +273,32 @@ impl Route<'_> {
         Ok(json!({"in_use":!rows.is_empty()}))
     }
 
+    async fn threads(&mut self, path: &str) -> Result<Value> {
+        let zones =
+            crate::worker_app::inbound::accessible(self.env, self.req, "orchestration.read")
+                .await
+                .map_err(|_| DENIED)?;
+        let input: Value = body(self.req, 4096).await?;
+        if path.ends_with("/get") {
+            return self
+                .db
+                .get_thread(input["session_id"].as_str().ok_or(INVALID)?, Some(&zones));
+        }
+        let limit = input["limit"].as_u64().map_or(
+            nacho_orchestration::limits::LIST_THREADS_DEFAULT_LIMIT,
+            |n| n as usize,
+        );
+        self.db.list_threads(
+            input["query"].as_str(),
+            limit,
+            input["include_subagents"] == true,
+            Some(&zones),
+        )
+    }
     async fn heartbeat(&mut self, zone: &str) -> Result<Value> {
         let input: Value = body(self.req, 4096).await?;
         let id = input["session_id"].as_str().ok_or(INVALID)?;
-        if zone != "root" && self.db.get_thread(id, zone)?["thread"].is_null() {
+        if self.db.get_thread(id, Some(&[zone.to_owned()]))?["thread"].is_null() {
             return Err(INVALID);
         }
         self.db.renew_active(id, edge::now())?;
@@ -289,7 +311,7 @@ impl Route<'_> {
             .get(crate::worker_app::CALLER_ZONE_HEADER)
             .ok()
             .flatten()
-            .unwrap_or_else(nacho_contracts::session::default_zone_id)
+            .unwrap_or_default()
     }
     async fn internal(&mut self, method: &str, path: &str) -> Option<Result<Value>> {
         if let Some(value) = internal_notify(self.state, method, path) {
@@ -304,27 +326,30 @@ impl Route<'_> {
                 db.verify(&edge::bearer(self.req).unwrap_or_default(), edge::now()),
             ),
             ("POST", "/internal/threads/upsert") => {
-                Some(body(self.req, 65_536).await.and_then(|input:Update| {
-                    if zone!="root" && input.thread.zone_id!=zone{return Err(INVALID)}
-                    upsert(self.state,input)
+                Some(body(self.req, 65_536).await.and_then(|input: Update| {
+                    if input.thread.zone_id != zone
+                        || self
+                            .req
+                            .headers()
+                            .get(crate::worker_app::CALLER_SESSION_HEADER)
+                            .map_err(|_| INVALID)?
+                            .as_deref()
+                            != Some(&input.thread.session_id)
+                    {
+                        return Err(INVALID);
+                    }
+                    upsert(self.state, input)
                 }))
             }
-            ("POST", crate::storage_overlay::AGENTS_MD_PATH) => Some(agents_md(self.state, self.req).await),
-            ("POST", "/internal/threads/list") => {
-                Some(body(self.req, 4096).await.and_then(|input: Value| {
-                    let query = input["query"].as_str();
-                    let limit = input["limit"].as_u64().map_or(
-                        nacho_orchestration::limits::LIST_THREADS_DEFAULT_LIMIT,
-                        |n| n as usize,
-                    );
-                    let include_subagents = input["include_subagents"] == true;
-                    db.list_threads(query, limit, include_subagents, &zone)
-                }))
+            ("POST", crate::storage_overlay::AGENTS_MD_PATH) => {
+                Some(agents_md(self.state, self.req).await)
             }
-            ("POST", "/internal/threads/get") => {
+            ("POST", "/internal/threads/list" | "/internal/threads/get") => {
+                Some(self.threads(path).await)
+            }
+            ("POST", "/internal/thread-routing") => {
                 Some(body(self.req, 4096).await.and_then(|input: Value| {
-                    let id = input["session_id"].as_str().ok_or(INVALID)?;
-                    db.get_thread(id, &zone)
+                    db.routing(input["session_id"].as_str().ok_or(INVALID)?)
                 }))
             }
             ("POST", "/internal/threads/heartbeat") => Some(self.heartbeat(&zone).await),
@@ -359,14 +384,14 @@ impl Route<'_> {
                 let limit = query(self.req, "limit")?
                     .map(|value| value.parse::<usize>().map_err(|_| INVALID))
                     .transpose()?;
-                db.decision_roots_page(&after, limit, &self.zone())
+                db.decision_roots_page(&after, limit, None)
             }
             ("GET", "/sync/changes") => {
                 let after = query(self.req, "after_rev")?
                     .unwrap_or_else(|| "0".into())
                     .parse()
                     .map_err(|_| INVALID)?;
-                let changes = db.changes(after, &device, edge::now(), &self.zone())?;
+                let changes = db.changes(after, &device, edge::now(), None)?;
                 if full_sync(after) {
                     summary(self.env, db, changes).await
                 } else {
@@ -383,9 +408,7 @@ impl Route<'_> {
                 watch::revoke(self.state, id);
                 Ok(result)
             }
-            ("GET", "/sync/search") => {
-                db.search(&query(self.req, "q")?.unwrap_or_default(), &self.zone())
-            }
+            ("GET", "/sync/search") => db.search(&query(self.req, "q")?.unwrap_or_default(), None),
             _ => Err(Failure(404, "not_found")),
         }
     }

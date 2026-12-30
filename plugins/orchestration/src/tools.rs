@@ -1,10 +1,9 @@
 use nacho_contracts::llm::{PermissionMode, ReasoningEffort, ToolDef};
 use nacho_contracts::orchestration::{
     DelegateTaskReq, LaunchThreadReq, OrchestratorCapabilitiesReq, ReadThreadReq, SendThreadReq,
-    TaskCancelReq, TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq,
-    WorkspaceIsolation,
+    TaskCancelReq, TaskRole, TaskStatusReq, ThreadSendMode, WaitThreadReq, WorkspaceIsolation,
 };
-use nacho_contracts::permissions::{PermissionReq, RegisterPermissionReq};
+use nacho_contracts::permissions::{PermissionReq, PermissionScope, RegisterPermissionReq};
 use nacho_contracts::services;
 use nacho_contracts::tools::{InvokeToolReq, InvokeToolRes, RegisterToolReq};
 use serde::Deserialize;
@@ -19,7 +18,10 @@ use crate::threads::{self, ListThreadsReq};
 pub(crate) async fn register_tools<H: Host>(host: &H) {
     for (id, label, order) in [
         ("orchestration.delegate", "Delegate tasks", 0),
-        ("orchestration.threads", "Manage threads", 1),
+        ("orchestration.read", "Read threads", 3),
+        ("orchestration.launch", "Launch threads", 4),
+        ("orchestration.send", "Send messages to threads", 5),
+        ("orchestration.archive", "Archive threads", 6),
         (
             "orchestration.transfer_file",
             "Transfer files between threads",
@@ -32,7 +34,8 @@ pub(crate) async fn register_tools<H: Host>(host: &H) {
             id,
             label,
             order,
-        );
+        )
+        .with_scope(PermissionScope::CrossZone);
         let _ = crate::host::call_void(
             host,
             nacho_contracts::services::PERMISSIONS,
@@ -43,13 +46,18 @@ pub(crate) async fn register_tools<H: Host>(host: &H) {
     }
     for def in tool_defs() {
         let req = RegisterToolReq {
-            required_permission: Some(PermissionReq::enabled(match def.name.as_str() {
-                "delegate_task" | "task_cancel" | "task_status" | "orchestrator_capabilities" => {
-                    "orchestration.delegate"
-                }
-                "transfer_thread_file" => "orchestration.transfer_file",
-                _ => "orchestration.threads",
-            })),
+            required_permission: (def.name != "read_mailbox").then(|| {
+                PermissionReq::enabled(match def.name.as_str() {
+                    "delegate_task" | "task_cancel" | "orchestrator_capabilities" => {
+                        "orchestration.delegate"
+                    }
+                    "transfer_thread_file" => "orchestration.transfer_file",
+                    "launch_thread" => "orchestration.launch",
+                    "send_to_thread" => "orchestration.send",
+                    "set_thread_archived" => "orchestration.archive",
+                    _ => "orchestration.read",
+                })
+            }),
             plugin_id: ID.to_owned(),
             service: services::ORCHESTRATION.to_owned(),
             def,
@@ -87,8 +95,12 @@ pub(crate) async fn invoke_tool<H: Host>(
         }
         "send_to_thread" => run_send_thread(host, &request.session_id, request.arguments).await,
         "transfer_thread_file" => {
-            let receipt = crate::transfer::run(host, &request.session_id, request.arguments).await?;
-            Ok(ok_json(format!("Transferred {} bytes", receipt["size_bytes"]), &receipt))
+            let receipt =
+                crate::transfer::run(host, &request.session_id, request.arguments).await?;
+            Ok(ok_json(
+                format!("Transferred {} bytes", receipt["size_bytes"]),
+                &receipt,
+            ))
         }
         "read_mailbox" => {
             let res =
@@ -242,12 +254,7 @@ async fn run_cancel<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let req: TaskCancelReq = decode(arguments)?;
-    if threads::zone(host, caller).await? != "root" {
-        let task = crate::store::load_task(host, &req.task_id)
-            .await?
-            .ok_or_else(|| HostError::new("thread_not_found", "Thread not found"))?;
-        threads::visible(host, caller, &task.child_session_id).await?;
-    }
+    tasks::authorize_cancel(host, caller, &req.task_id).await?;
     let res = tasks::task_cancel(host, req).await?;
     tasks::acknowledge_result(host, caller, &res.task).await;
     let summary = format!(
@@ -275,10 +282,10 @@ async fn run_list_threads<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let req: ListThreadsReq = serde_json::from_value(arguments).unwrap_or_default();
-    let zone = threads::zone(host, caller).await?;
+    let zones = threads::accessible(host, caller).await?;
     let mut res = threads::list_threads(host, req).await?;
     res.threads
-        .retain(|entry| zone == "root" || entry.session.zone_id == zone);
+        .retain(|entry| zones.contains(&entry.session.zone_id));
     let summary = format!("Listed {} threads", res.threads.len());
     Ok(ok_json(summary, &res))
 }
@@ -289,7 +296,7 @@ async fn run_read_thread<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let req: ReadThreadReq = decode(arguments)?;
-    threads::visible(host, caller, &req.thread_id).await?;
+    threads::visible_for(host, caller, &req.thread_id, "orchestration.read").await?;
     let res = threads::read_thread(host, req).await?;
     let page = &res.page;
     let mut summary = format!("Read {} events", page.returned);
@@ -310,10 +317,11 @@ async fn run_set_thread_archived<H: Host>(
     caller: &str,
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
-    threads::visible(
+    threads::visible_for(
         host,
         caller,
         arguments["thread_id"].as_str().unwrap_or_default(),
+        "orchestration.archive",
     )
     .await?;
     let res = threads::set_thread_archived(host, decode(arguments)?).await?;
@@ -333,7 +341,13 @@ async fn run_send_thread<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let args: SendToolArgs = decode(arguments)?;
-    threads::visible(host, caller_session_id, &args.thread_id).await?;
+    threads::visible_for(
+        host,
+        caller_session_id,
+        &args.thread_id,
+        "orchestration.send",
+    )
+    .await?;
     let res = threads::send_to_thread(
         host,
         SendThreadReq {
@@ -355,7 +369,7 @@ async fn run_wait_thread<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let req: WaitThreadReq = decode(arguments)?;
-    threads::visible(host, caller, &req.thread_id).await?;
+    threads::visible_for(host, caller, &req.thread_id, "orchestration.read").await?;
     let (full, max_chars) = (req.full, req.max_chars);
     let mut res = threads::wait_thread(host, req).await?;
     let summary = if res.settled {
@@ -434,7 +448,7 @@ fn delegate_tool_def() -> ToolDef {
         parameters: json!({
             "type": "object",
             "properties": {
-                "task": { "type": "string", "description": "Clear, self-contained task prompt for the subagent (no parent conversation history is included)." },
+                "zone_id":{"type":"string"},"task": { "type": "string", "description": "Clear, self-contained task prompt for the subagent (no parent conversation history is included)." },
                 "title": { "type": "string", "description": "Optional short label for the subagent thread." },
                 "role": { "type": "string", "enum": ["implementation", "research", "review", "design", "test", "general"] },
                 "isolation": { "type": "string", "enum": ["shared", "worktree", "sandbox"], "description": "'shared' (default) uses parent workspace and runtime; 'worktree' creates an isolated Git worktree checkout and branch; 'sandbox' starts a clean cloud clone without uncommitted parent edits." },
@@ -468,7 +482,8 @@ fn task_status_def() -> ToolDef {
 fn task_cancel_def() -> ToolDef {
     ToolDef {
         name: "task_cancel".to_owned(),
-        description: "Cancel a delegated subagent and recursively stop its active child subagents.".to_owned(),
+        description: "Cancel a delegated subagent and recursively stop its active child subagents."
+            .to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {

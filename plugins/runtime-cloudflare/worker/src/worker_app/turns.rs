@@ -339,7 +339,9 @@ impl TurnHost {
         let sql = self.sql();
         let meta = session_meta(&sql, &session_id);
         let kind: Option<SessionKind> = meta.as_ref().map(|meta| meta.kind);
-        let parent_session_id = meta.and_then(|meta| meta.parent_session_id);
+        let parent_session_id = meta
+            .as_ref()
+            .and_then(|meta| meta.parent_session_id.clone());
         let gate = match self.admission(&session_id, &root_id).await {
             Ok(Some(body)) => body,
             result => {
@@ -349,7 +351,7 @@ impl TurnHost {
                 return;
             }
         };
-        let heartbeat = crate::busy::heartbeat(&self.env, session_id.clone(), gate);
+        let heartbeat = crate::busy::heartbeat(&self.env, meta, gate);
         let start = account::Publication {
             running: Some(true),
             fallback_title,

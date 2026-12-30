@@ -63,7 +63,7 @@ impl Db {
         &self,
         after: &str,
         limit: Option<usize>,
-        zone: &str,
+        allowed_zones: Option<&[String]>,
     ) -> Result<Value> {
         if !after.is_empty() && !valid_key(after) {
             return Err(INVALID);
@@ -71,8 +71,8 @@ impl Db {
         let limit = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
         let rows = self.rows(
             "SELECT zone_id,root_session_id,revision,has_pending,updated_at_ms
-             FROM decision_roots WHERE root_session_id>? AND (?='root' OR zone_id=?) ORDER BY root_session_id LIMIT ?",
-            vec![after.into(),zone.into(),zone.into(), ((limit + 1) as i64).into()],
+             FROM decision_roots WHERE root_session_id>? AND (? OR zone_id IN (SELECT value FROM json_each(?))) ORDER BY root_session_id LIMIT ?",
+            vec![after.into(),i32::from(allowed_zones.is_none()).into(),serde_json::json!(allowed_zones).to_string().into(), ((limit + 1) as i64).into()],
         )?;
         let has_more = rows.len() > limit;
         let roots: Vec<Value> = rows

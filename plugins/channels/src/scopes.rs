@@ -1,34 +1,34 @@
 use crate::{actor::Actor, api::single, host::*, store::*};
-use nacho_contracts::{channels::*, services, session::ROOT_ZONE_ID};
+use nacho_contracts::{channels::*, services};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 pub async fn route(h: &impl Host, mut a: Actor, op: &str, input: Value) -> Result<Value> {
-    if a.zone != ROOT_ZONE_ID {
-        return single(h, &a, op, input).await;
-    }
-    let prefix = format!("scope:{}:", a.id.replace('%', "%25").replace(':', "%3A"));
-    if a.target != a.zone && matches!(op, "dm" | "join" | "create") {
-        let out = single(h, &a, op, input).await?;
-        cas(
-            h,
-            DELIVERY,
-            &format!("{prefix}{}", a.target),
-            None,
-            &a.target,
-        )
-        .await?;
-        return Ok(out);
-    }
     let aggregate = matches!(op, "inbox" | "list") && input["zone_id"].is_null();
     let wake = h.proxy() && matches!(op, "pending" | "claim" | "rearm" | "complete");
     if !aggregate && !wake {
         return single(h, &a, op, input).await;
     }
-    let mut zones = vec![a.zone.clone()];
-    zones.extend(list::<String>(h, DELIVERY, &prefix).await?);
-    if zones.len() == 1 {
-        return single(h, &a, op, input).await;
-    }
+    let zones = if a.id == "user" {
+        let rows = h
+            .call(services::PERMISSIONS, "list_zones", json!({}))
+            .await?;
+        rows["zones"]
+            .as_array()
+            .ok_or_else(missing)?
+            .iter()
+            .filter_map(|v| v["zone_id"].as_str().map(String::from))
+            .collect()
+    } else {
+        let sid = (!a.id.starts_with("ext:")).then_some(&a.id);
+        let res = h
+            .call(
+                services::PERMISSIONS,
+                "accessible_zones",
+                json!({"session_id":sid,"zone_id":a.zone,"spec_id":"channels.read"}),
+            )
+            .await?;
+        decode::<nacho_contracts::permissions::AccessibleZonesRes>(res)?.zones
+    };
     match op {
         "inbox" => inbox(h, &mut a, &zones, decode(input)?).await,
         "list" => {
@@ -55,6 +55,9 @@ async fn wake_route(
         a.target = get(h, DELIVERY, &key)
             .await?
             .unwrap_or_else(|| a.zone.clone());
+        if !zones.contains(&a.target) {
+            return Err(missing());
+        }
         return single(h, a, op, input).await;
     }
     for zone in zones {
