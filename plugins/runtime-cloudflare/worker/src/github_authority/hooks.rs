@@ -19,6 +19,8 @@ struct Change {
     events: Vec<String>,
     active: bool,
     delete: bool,
+    #[serde(default)]
+    action: String,
     expected_generation: u64,
     expected_policy_revision: u64,
     origin: String,
@@ -94,7 +96,9 @@ fn validate(db: &Db, change: &Change) -> Result<()> {
     {
         return Err(conflict());
     }
-    if service::effective_policy(db, owner, repo)?.access == GithubCloudWritePolicy::ReadOnly {
+    if !change.cleanup()
+        && service::effective_policy(db, owner, repo)?.access == GithubCloudWritePolicy::ReadOnly
+    {
         return Err(AuthorityError::new(
             403,
             "read_only",
@@ -102,6 +106,12 @@ fn validate(db: &Db, change: &Change) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+impl Change {
+    fn cleanup(&self) -> bool {
+        self.delete || (self.action == "listener_pause" && !self.active)
+    }
 }
 
 impl Hook {
@@ -164,7 +174,7 @@ impl Hook {
 }
 
 async fn authorize_change(host: &impl AuthorityHost, change: &Change) -> Result<()> {
-    if change.active && !change.delete {
+    if !change.cleanup() {
         let grants = service::authorize(host, change.repository.split_once('/'), true).await?;
         if grants.get("github.webhooks")
             != Some(&nacho_contracts::permissions::PermissionValue::Bool(true))
@@ -200,7 +210,7 @@ pub(crate) async fn sync(
             hook
         }
         Some(_) => return Err(conflict()),
-        None if change.delete || !change.active => return Ok(json!({"deleted":true})),
+        None if change.cleanup() => return Ok(json!({"deleted":true})),
         None => Hook::new(&change, device)?,
     };
     hook.busy_until = service::now_ms() + 60_000;

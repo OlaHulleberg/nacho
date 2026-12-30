@@ -267,6 +267,7 @@ impl NachoSessionDo {
                 self.origin.clone(),
                 kernel.clone(),
                 self.turns.clone(),
+                self.role == Role::Ui,
             );
             plugins.push(Arc::new(bridge));
             plugins.extend(self.session_plugins(kernel));

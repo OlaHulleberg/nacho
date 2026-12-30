@@ -180,11 +180,23 @@ pub(super) async fn for_op<H: Host>(
     session: &str,
 ) -> Result<Access, HostError> {
     let view = matching_view(host, cfg).await?;
+    if matches!(op, WriteOp::Listener { plan, .. } if crate::tools::listener_cleanup(plan)) {
+        return Ok(Access {
+            policy: GithubCloudWritePolicy::FullAccess,
+            revision: view.policy_revision,
+        });
+    }
     let (target, branch) = super::op_scope(op);
     let mut access = access(&view, target, branch)?;
     let grants = crate::tools::grants(host, session).await?;
     crate::policy_rules::require_access(&grants, target, true)
         .map_err(|code| HostError::new(code, code))?;
+    if matches!(op, WriteOp::Listener { .. })
+        && grants.get("github.webhooks")
+            != Some(&nacho_contracts::permissions::PermissionValue::Bool(true))
+    {
+        return Err(HostError::new("github_disabled", "Webhooks disabled"));
+    }
     if let Some(branch) = branch {
         crate::policy_rules::require_ref(&grants, &format!("refs/heads/{branch}"), false)
             .map_err(|code| HostError::new(code, code))?

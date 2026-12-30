@@ -163,6 +163,13 @@ pub(crate) async fn grants(
     Ok(data.zone.grants)
 }
 
+pub(crate) fn listener_cleanup(plan: &serde_json::Value) -> bool {
+    matches!(
+        plan["action"].as_str(),
+        Some("listener_delete" | "listener_pause")
+    )
+}
+
 pub(crate) async fn check(
     host: &impl Host,
     id: &str,
@@ -171,6 +178,9 @@ pub(crate) async fn check(
     write: bool,
 ) -> Result<bool, HostError> {
     use nacho_contracts::permissions::PermissionValue as V;
+    if name == "github_listener" && listener_cleanup(args) {
+        return Ok(false);
+    }
     let grants = grants(host, id).await?;
     let repo = match name {
         "github_create_repo" | "github_whoami" | "create_repo" | "whoami" => None,

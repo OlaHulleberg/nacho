@@ -32,7 +32,7 @@ impl<H: AuthorityHost> Client<'_, H> {
             expected_generation: Some(change.expected_generation),
             expected_policy_revision: Some(change.expected_policy_revision),
         };
-        let res = if change.active && !change.delete {
+        let res = if !change.cleanup() {
             service::api_request(self.host, self.db, req).await
         } else {
             service::authorized_request(self.host, self.db, req).await
@@ -108,7 +108,7 @@ pub(super) async fn sync(
         }
         return Ok(None);
     }
-    if !change.active {
+    if change.cleanup() {
         if let Some(id) = id {
             client
                 .request("PATCH", &format!("/{id}"), Some(json!({"active":false})))

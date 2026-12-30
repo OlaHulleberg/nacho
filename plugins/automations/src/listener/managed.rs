@@ -136,7 +136,7 @@ pub(crate) async fn apply(host: &impl Host, input: Value) -> Result<Value, HostE
         .collect();
     let sync = json!({
         "session": item.target_session_id, "id": item.id, "repository": plan.config.repository,
-        "events":events, "active":active, "delete":plan.action == "listener_delete",
+        "action":plan.action, "events":events, "active":active, "delete":plan.action == "listener_delete",
         "expected_generation": input["expected_generation"],
         "expected_policy_revision": input["expected_policy_revision"],
         "origin":host.public_origin(),
@@ -149,6 +149,9 @@ pub(crate) async fn apply(host: &impl Host, input: Value) -> Result<Value, HostE
                 return (result["deleted"] == true)
                     .then_some(None)
                     .ok_or_else(|| invalid("GitHub webhook removal was not confirmed"));
+            }
+            if plan.action == "listener_pause" && result["deleted"] == true {
+                return Ok(None);
             }
             let hook_id = result["hook_id"]
                 .as_u64()
@@ -176,7 +179,13 @@ async fn finish(
         let mut next = item.clone();
         next.changing_until = 0;
         match &outcome {
-            Ok(None) => return remove(host, &item.id).await,
+            Ok(None) if plan.action == "listener_delete" => return remove(host, &item.id).await,
+            Ok(None) => {
+                next.hook_id = None;
+                next.enabled = false;
+                next.last_error = None;
+                next.last_status = Some("synced".into());
+            }
             Ok(Some((id, local))) => {
                 next.hook_id = Some(*id);
                 next.local = *local;

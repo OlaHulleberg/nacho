@@ -5,7 +5,9 @@ use nacho_contracts::github::{
     GithubCloudEffectivePolicy, GithubCloudWritePolicy,
 };
 
-use super::gh_policy::{api_write, gh_path_valid, gh_repo_from_path, is_repo_path, ref_write};
+use super::gh_policy::{
+    api_write, collaboration_write, gh_path_valid, gh_repo_from_path, is_repo_path,
+};
 use nacho_contracts::services;
 use nacho_contracts::workspace_git::{WorkspaceGitProofCommit, WorkspaceGitProofRes};
 use nacho_github::policy_rules::github_branch_push_allowed;
@@ -991,7 +993,7 @@ async fn handle_gh(server: &ServerContext<'_>, input: Value) -> Result<HandlerOu
         return Err(GitError::bad_request("Invalid GitHub API path."));
     }
     let path_repo = gh_repo_from_path(&req.path).unwrap_or_default();
-    check_path(server, &server.caller.zone_id, &req.path, false)?;
+    check_path(server, &server.caller.zone_id, &req.path, None)?;
     let ctx = refresh_capability(
         server,
         &ScopeCheck {
@@ -1023,7 +1025,12 @@ async fn handle_gh(server: &ServerContext<'_>, input: Value) -> Result<HandlerOu
         None => None,
     };
     let write = api_write(&method, &req.path, body.as_ref());
-    check_path(server, &ctx.inv.zone_id, &req.path, write)?;
+    check_path(
+        server,
+        &ctx.inv.zone_id,
+        &req.path,
+        write.then_some(method.as_str()),
+    )?;
     if write {
         require_gh_write_policy(server, &req.path).await?;
     }
@@ -1126,17 +1133,23 @@ fn check_path(
     server: &ServerContext<'_>,
     zone: &str,
     path: &str,
-    write: bool,
+    write_method: Option<&str>,
 ) -> Result<(), GitError> {
+    let write = write_method.is_some();
     let repo = gh_repo_from_path(path);
     let pair = repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str()));
     let grants = server.db.authorize_repo(zone, pair, write)?;
-    if write
+    if let Some(method) = write_method
         && zone != nacho_contracts::permissions::ROOT_ZONE_ID
         && (super::gh_policy::graphql_path(path)
-            || (ref_write(path) && !nacho_github::policy_rules::refs_unrestricted(&grants)))
+            || (!nacho_github::policy_rules::refs_unrestricted(&grants)
+                && !collaboration_write(method, path)))
     {
-        return Err(GitError::denied("Zone policy denies this GitHub write"));
+        return Err(GitError::new(
+            403,
+            "github_ref_write_denied",
+            "Zone policy denies this GitHub write",
+        ));
     }
     if write
         && grants.get("github.access")

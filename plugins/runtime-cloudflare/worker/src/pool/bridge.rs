@@ -58,6 +58,7 @@ pub(crate) async fn grant(runtime: &Runtime<'_>, input: Value) -> Result<Respons
 }
 
 pub(crate) struct Bridge {
+    is_ui: bool,
     env: Env,
     origin: Arc<OnceLock<String>>,
     kernel: Kernel,
@@ -70,8 +71,10 @@ impl Bridge {
         origin: Arc<OnceLock<String>>,
         kernel: Kernel,
         turns: crate::worker_app::turns::TurnHost,
+        is_ui: bool,
     ) -> Self {
         Self {
+            is_ui,
             env,
             origin,
             kernel,
@@ -159,19 +162,25 @@ impl Bridge {
 
     async fn grant_request(&self, input: &Value) -> Result<Value, KernelError> {
         let mut stamped = input.clone();
-        let id = input["session_id"].as_str().unwrap_or_default();
-        let meta = if id.is_empty() {
-            crate::peer_threads::authority(self.turns.state(), &self.env)?
-        } else {
-            crate::worker_app::turns::session_meta(&self.turns.sql(), id)
-                .ok_or_else(|| KernelError::plugin("thread_not_found", "Missing grant session"))?
+        let session_id = match &input["session_id"] {
+            Value::Null => "",
+            Value::String(id) => id.as_str(),
+            _ => return Err(KernelError::plugin("invalid_request", "Invalid session_id")),
         };
-        stamped["zone_id"] = json!(meta.zone_id);
+        let zone = if session_id.is_empty() && self.is_ui {
+            nacho_contracts::permissions::ROOT_ZONE_ID.to_owned()
+        } else if session_id.is_empty() {
+            crate::peer_threads::authority(self.turns.state(), &self.env)?.zone_id
+        } else {
+            crate::worker_app::turns::session_meta(&self.turns.sql(), session_id)
+                .ok_or_else(|| KernelError::plugin("thread_not_found", "Missing grant session"))?
+                .zone_id
+        };
+        stamped["zone_id"] = json!(zone);
         let mut grant = self.request("/internal/acp-grant", &stamped).await?;
         if grant["mcp_public_base_url"].is_null() {
             grant["mcp_public_base_url"] = json!(self.origin.get());
         }
-        let session_id = input["session_id"].as_str().unwrap_or_default();
         if !session_id.is_empty() {
             let root = crate::worker_app::turns::session_root(&self.turns.sql(), session_id);
             super::session_runtime::augment_acp_grant(&mut grant, session_id, &root);

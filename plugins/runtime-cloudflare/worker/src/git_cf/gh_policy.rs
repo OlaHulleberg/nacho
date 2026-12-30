@@ -84,33 +84,39 @@ pub(crate) fn api_write(method: &str, path: &str, body: Option<&Value>) -> bool 
     !matches!(method.trim().to_ascii_uppercase().as_str(), "GET" | "HEAD")
 }
 
-pub(super) fn ref_write(path: &str) -> bool {
+pub(super) fn collaboration_write(method: &str, path: &str) -> bool {
     let raw = path.split('?').next().unwrap_or_default();
-    let Some(decoded) = percent_decode(raw) else {
-        return true;
+    let parts: Vec<_> = raw.split('/').collect();
+    let ["", "repos", _, _, tail @ ..] = parts.as_slice() else {
+        return false;
     };
-    let lower = decoded.to_ascii_lowercase();
-    let parts: Vec<_> = lower.split('/').filter(|s| !s.is_empty()).collect();
-    matches!(
-        parts.as_slice(),
-        ["repos", _, _]
-            | [
-                "repos",
-                _,
-                _,
-                "git"
-                    | "contents"
-                    | "merges"
-                    | "releases"
-                    | "branches"
-                    | "tags"
-                    | "rulesets"
-                    | "merge-upstream",
-                ..
-            ]
-            | ["repos", _, _, "pulls", _, "merge", ..]
-            | ["repositories", ..]
-    )
+    if gh_repo_from_path(raw).is_none() {
+        return false;
+    }
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match tail {
+        ["issues" | "labels" | "milestones" | "reactions"] => true,
+        ["labels", name] | ["issues", _, "labels", name] => {
+            (tail.len() == 2 || numeric(tail[1]))
+                && percent_decode(name)
+                    .is_some_and(|s| !s.is_empty() && !s.contains(['/', '\\', '%']))
+        }
+        ["pulls"] => method == "POST",
+        ["pulls", n] => method == "PATCH" && numeric(n),
+        ["issues" | "milestones", n]
+        | [
+            "issues",
+            n,
+            "comments" | "labels" | "assignees" | "reactions",
+        ]
+        | ["issues" | "pulls", "comments", n]
+        | ["issues" | "pulls", "comments", n, "reactions"]
+        | ["pulls", n, "reviews" | "comments" | "requested_reviewers"] => numeric(n),
+        ["pulls", n, "reviews", id]
+        | ["pulls", n, "reviews", id, "events" | "dismissals"]
+        | ["pulls", n, "comments", id, "replies"] => numeric(n) && numeric(id),
+        _ => false,
+    }
 }
 
 pub(super) fn is_repo_path(path: &str) -> bool {
