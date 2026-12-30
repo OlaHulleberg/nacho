@@ -267,6 +267,7 @@ impl NachoSessionDo {
                 self.origin.clone(),
                 kernel.clone(),
                 self.turns.clone(),
+                self.role == Role::Ui,
             );
             plugins.push(Arc::new(bridge));
             plugins.extend(self.session_plugins(kernel));
@@ -296,7 +297,7 @@ impl NachoSessionDo {
         )));
         plugins.push(Arc::new(
             crate::github_authority::plugin::GithubAuthorityPlugin::session(
-                sql,
+                self.state.clone(),
                 self.env.clone(),
             ),
         ));

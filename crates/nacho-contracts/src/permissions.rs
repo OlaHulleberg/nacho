@@ -58,6 +58,8 @@ pub struct PermissionSpec {
     pub kind: PermissionKind,
     #[serde(default)]
     pub options: Vec<PermissionOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_default: Option<PermissionValue>,
     pub default_value: PermissionValue,
     pub enforcement: PermissionEnforcement,
     #[serde(default)]
@@ -73,6 +75,10 @@ pub struct PermissionReq {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ZoneGrants {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
     pub zone_id: String,
     pub parent_zone_id: Option<String>,
     #[serde(default)]
@@ -178,6 +184,7 @@ impl RegisterPermissionReq {
                 description: String::new(),
                 kind: PermissionKind::Bool,
                 options: vec![],
+                isolated_default: None,
                 default_value: PermissionValue::Bool(true),
                 enforcement: PermissionEnforcement::ToolGate,
                 order,
@@ -267,9 +274,8 @@ pub fn meet_grants(
 pub fn is_grants_at_most(specs: &[PermissionSpec], current: &Grants, approved: &Grants) -> bool {
     current.keys().all(|id| specs.iter().any(|s| s.id == *id))
         && specs.iter().all(|s| {
-            approved.get(&s.id).is_some_and(|limit| {
-                is_at_most(s, current.get(&s.id).unwrap_or(&s.default_value), limit)
-            })
+            let limit = approved.get(&s.id).unwrap_or(&s.default_value);
+            is_at_most(s, current.get(&s.id).unwrap_or(&s.default_value), limit)
         })
 }
 
@@ -301,5 +307,65 @@ pub fn evaluate_value(
             .map_or(items.is_empty() || req.value.is_some(), |i| {
                 !items.contains(i)
             }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListZonesRes {
+    pub zones: Vec<ZoneGrants>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateZoneReq {
+    pub zone_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub parent_zone_id: String,
+    #[serde(default)]
+    pub grants: Grants,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateZoneReq {
+    pub zone_id: String,
+    pub label: String,
+    pub grants: Grants,
+    pub expected_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteZoneReq {
+    pub zone_id: String,
+    pub expected_revision: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectiveGrantsRes {
+    pub grants: Grants,
+    pub revision: u64,
+}
+
+pub type EffectiveGrantsReq = GetZoneGrantsReq;
+
+pub fn valid_zone_id(id: &str) -> bool {
+    (1..=32).contains(&id.len())
+        && id.bytes().enumerate().all(|(i, b)| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || (i > 0 && matches!(b, b'-' | b'_'))
+        })
+}
+
+pub fn allowlist_contains_ci(list: &AllowlistValue, item: &str) -> bool {
+    match list {
+        AllowlistValue::Unrestricted => true,
+        AllowlistValue::List(items) => items.iter().any(|v| v.eq_ignore_ascii_case(item)),
+    }
+}
+pub fn denylist_contains_ci(list: &BTreeSet<String>, item: &str) -> bool {
+    list.iter().any(|v| v.eq_ignore_ascii_case(item))
+}
+pub fn prefix_allowlist_allows(list: &AllowlistValue, item: &str) -> bool {
+    match list {
+        AllowlistValue::Unrestricted => true,
+        AllowlistValue::List(items) => items.iter().any(|v| !v.is_empty() && item.starts_with(v)),
     }
 }

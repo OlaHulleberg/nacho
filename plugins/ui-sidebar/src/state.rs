@@ -18,6 +18,8 @@ pub(crate) const CHAT: &str = "chat";
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SidebarUiState {
+    #[serde(default)]
+    pub zone_filter: Option<String>,
     pub pinned_threads: Vec<String>,
     pub thread_order: Vec<String>,
     pub archived_open: bool,

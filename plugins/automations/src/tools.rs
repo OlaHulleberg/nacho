@@ -56,16 +56,22 @@ pub(crate) async fn invoke_tool<H: Host>(
     match action {
         "create" => run_create(host, &request.session_id, family, request.arguments).await,
         "list" => run_list(host, family, &request.session_id, request.arguments).await,
-        "update" => run_update(host, family, request.arguments).await,
+        "update" => run_update(host, &request.session_id, family, request.arguments).await,
         _ => {
             let id = id_from_args(&request.arguments)?;
             timer::check_access(host, &request.session_id, family, &id).await?;
-            manage(host, action, &id).await
+            manage(host, &request.session_id, action, &id).await
         }
     }
 }
 
-async fn manage(host: &impl Host, action: &str, id: &str) -> Result<InvokeToolRes, HostError> {
+async fn manage(
+    host: &impl Host,
+    session: &str,
+    action: &str,
+    id: &str,
+) -> Result<InvokeToolRes, HostError> {
+    api::owned(host, session, id).await?;
     let (verb, item) = match action {
         "delete" => {
             api::delete(host, id).await?;
@@ -171,6 +177,16 @@ async fn run_create<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let args: CreateArgs = decode(arguments)?;
+    if args
+        .target_session_id
+        .as_deref()
+        .is_some_and(|s| s != session_id)
+    {
+        return Err(HostError::new(
+            "zone_forbidden",
+            "Cannot retarget automation",
+        ));
+    }
     let now = host.now_ms();
     let trigger = trigger_from_create(&args, now)?;
     let prompt = args.prompt.or(args.message);
@@ -307,11 +323,12 @@ async fn run_list<H: Host>(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let zone = api::session_zone(host, session).await?;
     let items: Vec<Value> = api::list_all(host)
         .await?
         .into_iter()
         .filter(|item| item.kind == family)
-        .filter(|item| family != timer::KIND || item.target_session_id == session)
+        .filter(|item| item.zone_id == zone && item.target_session_id == session)
         .filter(|item| include_done || item.status != Status::Done)
         .filter(|item| session_filter.is_none_or(|session| item.target_session_id == session))
         .map(|item| public_view(&item))
@@ -360,6 +377,7 @@ struct UpdateArgs {
 
 async fn run_update<H: Host>(
     host: &H,
+    session: &str,
     family: &str,
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
@@ -370,6 +388,17 @@ async fn run_update<H: Host>(
         .or_else(|| args.automation_id.clone())
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| HostError::new("missing_id", "id is required"))?;
+    api::owned(host, session, &id).await?;
+    if args
+        .target_session_id
+        .as_deref()
+        .is_some_and(|s| s != session)
+    {
+        return Err(HostError::new(
+            "zone_forbidden",
+            "Cannot retarget automation",
+        ));
+    }
     if id.starts_with("timer-") {
         return Err(HostError::new(
             "wrong_automation_kind",

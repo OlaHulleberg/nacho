@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS git_binding (
     updated_at_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS git_invocation (
+    zone_id TEXT NOT NULL DEFAULT 'root',
     invocation_id TEXT PRIMARY KEY,
     handle_digest TEXT UNIQUE,
     capability_digest TEXT UNIQUE,

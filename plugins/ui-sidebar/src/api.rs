@@ -87,7 +87,7 @@ async fn ui_action<H: Host>(
     let request = action.request;
     let response = match request.action_id.as_str() {
         "new_thread" => new_thread(host, &request.payload).await?,
-        "open_search" | "close_modal" | "rename_thread" | "save_title" | "pick_thread" => {
+        "set_zone_filter" | "open_search" | "close_modal" | "rename_thread" | "save_title" | "pick_thread" => {
             navigation(host, &request).await?
         }
         "archive_session" | "unarchive_session" | "undo_archive" => {
@@ -118,6 +118,9 @@ async fn ui_action<H: Host>(
 }
 
 async fn navigation<H: Host>(host: &H, req: &UiActionReq) -> Result<UiActionRes, HostError> {
+    if req.action_id == "set_zone_filter" {
+        return set_zone_filter(host, &req.payload).await;
+    }
     let mut ui = state::load_sidebar_ui(host).await;
     let mut studio = state::load(host).await?;
     let was_open = ui.search_open;
@@ -308,4 +311,12 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+async fn set_zone_filter(host: &impl Host, payload: &Value) -> Result<UiActionRes, HostError> {
+    let mut ui = state::load_sidebar_ui(host).await;
+    ui.zone_filter = state::payload_string(payload, "zone_id").filter(|v| !v.is_empty());
+    state::save_sidebar_ui(host, &ui).await?;
+    state::emit_rail_updated(host).await?;
+    Ok(done(Value::Null))
 }

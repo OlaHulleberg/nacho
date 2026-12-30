@@ -5,10 +5,12 @@ use nacho_contracts::github::{
     GithubCloudAccountView, GithubCloudEffectivePolicy, GithubCloudWritePolicy,
 };
 
-use super::gh_policy::{gh_graphql_is_mutation, gh_path_valid, gh_repo_from_path, is_repo_path};
-use crate::github_policy::github_branch_push_allowed;
+use super::gh_policy::{
+    api_write, collaboration_write, gh_path_valid, gh_repo_from_path, is_repo_path,
+};
 use nacho_contracts::services;
 use nacho_contracts::workspace_git::{WorkspaceGitProofCommit, WorkspaceGitProofRes};
+use nacho_github::policy_rules::github_branch_push_allowed;
 use nacho_kernel::{Kernel, KernelError, Payload};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -150,10 +152,10 @@ enum ScopeKind {
 }
 
 impl ScopeKind {
-    fn flags(self) -> (bool, bool, bool) {
+    fn flags(self) -> (bool, bool) {
         match self {
-            Self::Read | Self::Claim => (true, false, true),
-            Self::Intent => (true, true, true),
+            Self::Read | Self::Claim => (true, false),
+            Self::Intent => (true, true),
         }
     }
 }
@@ -166,6 +168,7 @@ struct ScopeCheck<'a> {
 }
 
 struct ServerContext<'a> {
+    caller: nacho_contracts::session::SessionMeta,
     env: &'a Env,
     db: Db,
     now: i64,
@@ -220,8 +223,8 @@ fn map_ui_error(status: u16, value: &Value) -> GitError {
     }
 }
 
-async fn ui_json(env: &Env, path: &str, body: Value) -> Result<Value, GitError> {
-    let response = ui_call(env, path, body)
+async fn ui_json(server: &ServerContext<'_>, path: &str, body: Value) -> Result<Value, GitError> {
+    let response = ui_call(server.env, Some(&server.caller), path, body)
         .await
         .map_err(|error| GitError::new(error.status, "git_authority_unavailable", error.message))?;
     if response.status >= 400 {
@@ -284,8 +287,17 @@ fn encode_branch_path(branch: &str) -> String {
         .join("/")
 }
 
-async fn fetch_upstream(env: &Env) -> Result<UpstreamAuthInfo, GitError> {
-    let value = ui_json(env, "/internal/github/upstream", json!({})).await?;
+async fn fetch_upstream(
+    server: &ServerContext<'_>,
+    owner: &str,
+    repo: &str,
+) -> Result<UpstreamAuthInfo, GitError> {
+    let value = ui_json(
+        server,
+        "/internal/github/upstream",
+        json!({"owner":owner,"repo":repo}),
+    )
+    .await?;
     serde_json::from_value(value).map_err(|_| {
         GitError::new(
             502,
@@ -300,18 +312,11 @@ async fn refresh_capability(
     check: &ScopeCheck<'_>,
 ) -> Result<CapabilityContext, GitError> {
     let (inv, binding) = server.db.verify_capability(check.capability, server.now)?;
-    let (require_read, require_intent, allow_other_repo) = check.kind.flags();
-    if (require_read && !inv.scope.read) || (require_intent && !inv.scope.intent) {
-        return Err(GitError::denied(
-            "Cloud Git capability lacks the required scope.",
-        ));
+    if server.caller.zone_id != inv.zone_id {
+        return Err(GitError::denied("Zone mismatch"));
     }
-    if !allow_other_repo && (inv.owner != check.owner || inv.repo != check.repo) {
-        return Err(GitError::denied(
-            "Cloud Git capability does not match this repository.",
-        ));
-    }
-    let upstream = fetch_upstream(server.env).await?;
+    check_scope(server, check, &inv)?;
+    let upstream = fetch_upstream(server, check.owner, check.repo).await?;
     let updated = match binding {
         Some(binding) => {
             let (updated, bumped) = server.db.ensure_binding_account_generation(
@@ -395,6 +400,19 @@ async fn handle_authorize(
         kind: ScopeKind::Read,
     };
     let ctx = refresh_capability(server, &check).await?;
+    if endpoint == "git-receive-pack" || service.as_deref() == Some("git-receive-pack") {
+        server
+            .db
+            .authorize_repo(&ctx.inv.zone_id, Some((&req.owner, &req.repo)), true)?;
+        if !matches!(
+            fetch_effective_policy(server, &req.owner, &req.repo)
+                .await?
+                .access,
+            GithubCloudWritePolicy::Ask | GithubCloudWritePolicy::FullAccess
+        ) {
+            return Err(GitError::denied("Read-only repository"));
+        }
+    }
     let suffix = match service {
         Some(service) => format!("{endpoint}?service={service}"),
         None => endpoint,
@@ -464,7 +482,7 @@ async fn handle_mint(server: &ServerContext<'_>, input: Value) -> Result<Handler
     let (handle, row) = match binding.as_ref() {
         Some(binding) => server.db.create_pending_invocation(pending, binding)?,
         None => {
-            let auth = fetch_upstream(server.env).await?;
+            let auth = fetch_upstream(server, "", "").await?;
             server.db.create_unbound_invocation(
                 pending,
                 (auth.credential_generation, auth.policy_revision),
@@ -515,7 +533,7 @@ async fn fetch_effective_policy(
     repo: &str,
 ) -> Result<GithubCloudEffectivePolicy, GitError> {
     let value = ui_json(
-        server.env,
+        server,
         "/internal/github/effective-policy",
         json!({"owner": owner, "repo": repo}),
     )
@@ -531,7 +549,7 @@ async fn verify_repo_identity(
     expected_id: Option<u64>,
 ) -> Result<(), GitError> {
     let value = ui_json(
-        server.env,
+        server,
         "/internal/github/repo-identity",
         json!({"owner": owner, "repo": repo}),
     )
@@ -597,7 +615,7 @@ async fn verify_remote_ref(
         expected_policy_revision: Some(ctx.upstream.policy_revision),
     };
     let value = ui_json(
-        server.env,
+        server,
         "/internal/github/api-request",
         serde_json::to_value(&api_req)
             .map_err(|_| GitError::bad_request("Invalid API request."))?,
@@ -639,7 +657,17 @@ async fn verify_remote_ref(
     Ok(())
 }
 
-fn push_policy_allows(policy: &GithubCloudEffectivePolicy, ref_name: &str) -> Result<(), GitError> {
+fn push_policy_allows(
+    policy: &GithubCloudEffectivePolicy,
+    ref_name: &str,
+    new_oid: &str,
+) -> Result<(), GitError> {
+    if new_oid == ZERO_OID && !policy.allow_delete {
+        return Err(GitError::new(403, "ref_delete_denied", "Deletion denied"));
+    }
+    if ref_name.starts_with("refs/tags/") && !policy.allow_tags {
+        return Err(GitError::new(403, "tag_push_denied", "Tag push denied"));
+    }
     let Some(branch) = ref_name.strip_prefix("refs/heads/") else {
         return Ok(());
     };
@@ -798,6 +826,9 @@ async fn handle_intent(
             "Connect GitHub in Cloud settings before pushing.",
         ));
     }
+    check_ref(server, &ctx, &ref_name, &req.new_oid)?;
+    let policy = fetch_effective_policy(server, &req.owner, &req.repo).await?;
+    push_policy_allows(&policy, &ref_name, &req.new_oid)?;
     let intent = build_intent_request(&req, &ref_name, &proof, &ctx);
     let response = call_push_intent(kernel, &intent).await?;
     if response.status == "pending" {
@@ -851,7 +882,8 @@ async fn authorize_claim(
     })?;
     let policy = fetch_effective_policy(server, &req.owner, &req.repo).await?;
     super::permits::check_authorization(&permit.authorization, policy.access)?;
-    push_policy_allows(&policy, &req.ref_name)?;
+    check_ref(server, ctx, &req.ref_name, &req.new_oid)?;
+    push_policy_allows(&policy, &req.ref_name, &req.new_oid)?;
     verify_repo_identity(
         server,
         ctx.binding.as_ref(),
@@ -920,7 +952,7 @@ async fn require_gh_write_policy(server: &ServerContext<'_>, path: &str) -> Resu
             return Err(GitError::bad_request("Invalid GitHub API repository path."));
         };
         let value = ui_json(
-            server.env,
+            server,
             "/internal/github/effective-policy",
             json!({"owner": owner, "repo": repo}),
         )
@@ -932,7 +964,7 @@ async fn require_gh_write_policy(server: &ServerContext<'_>, path: &str) -> Resu
             Err(denied())
         };
     }
-    let value = ui_json(server.env, "/internal/github/account-status", json!({})).await?;
+    let value = ui_json(server, "/internal/github/account-status", json!({})).await?;
     let view: GithubCloudAccountView = decode(value)?;
     if view.policy == GithubCloudWritePolicy::FullAccess {
         Ok(())
@@ -966,17 +998,19 @@ async fn handle_gh(server: &ServerContext<'_>, input: Value) -> Result<HandlerOu
     if !gh_path_valid(&req.path) {
         return Err(GitError::bad_request("Invalid GitHub API path."));
     }
-    let upstream = refresh_capability(
+    let path_repo = gh_repo_from_path(&req.path).unwrap_or_default();
+    check_path(server, &server.caller.zone_id, &req.path, None)?;
+    let ctx = refresh_capability(
         server,
         &ScopeCheck {
             capability: &req.capability,
-            owner: "",
-            repo: "",
+            owner: &path_repo.0,
+            repo: &path_repo.1,
             kind: ScopeKind::Read,
         },
     )
-    .await?
-    .upstream;
+    .await?;
+    let upstream = ctx.upstream;
     if upstream.anonymous {
         return Err(GitError::denied(
             "Connect GitHub in Cloud settings before using gh.",
@@ -996,22 +1030,20 @@ async fn handle_gh(server: &ServerContext<'_>, input: Value) -> Result<HandlerOu
         ),
         None => None,
     };
-    let path_only = req.path.split('?').next().unwrap_or(&req.path);
-    let graphql = path_only == "/graphql";
-    let write = if matches!(method.as_str(), "GET" | "HEAD") {
-        false
-    } else if graphql {
-        gh_graphql_is_mutation(body.as_ref())
-    } else {
-        true
-    };
+    let write = api_write(&method, &req.path, body.as_ref());
+    check_path(
+        server,
+        &ctx.inv.zone_id,
+        &req.path,
+        write.then_some(method.as_str()),
+    )?;
     if write {
         require_gh_write_policy(server, &req.path).await?;
     }
     let api_req = gh_authority_request(req, method, upstream, body);
     let payload = serde_json::to_value(&api_req)
         .map_err(|_| GitError::bad_request("Invalid GitHub API request."))?;
-    let value = ui_json(server.env, "/internal/github/api-request", payload).await?;
+    let value = ui_json(server, "/internal/github/api-request", payload).await?;
     let response: GithubAuthorityApiRes = decode(value)?;
     let value = serde_json::to_value(response)
         .map_err(|_| GitError::new(502, "github_api_failed", "Invalid GitHub API response."))?;
@@ -1067,9 +1099,101 @@ pub(crate) async fn dispatch_internal(
     };
     let now = js_sys::Date::now().max(0.0) as i64;
     let _ = db.purge_expired(now);
-    let server = ServerContext { env, db, now };
+    let Ok(caller) = crate::peer_threads::authority(state, env) else {
+        return error_response(GitError::new(403, "github_disabled", "Missing session"));
+    };
+    if crate::storage_do::refresh_zones(env, &db.sql)
+        .await
+        .is_err()
+    {
+        return error_response(GitError::new(
+            403,
+            "github_disabled",
+            "Permissions unavailable",
+        ));
+    }
+    let server = ServerContext {
+        env,
+        db,
+        now,
+        caller,
+    };
     match run_path(&server, kernel, path, input).await {
         Ok(output) => json_response(&output.value, output.status),
         Err(error) => error_response(error),
     }
+}
+
+fn check_ref(
+    server: &ServerContext<'_>,
+    ctx: &CapabilityContext,
+    name: &str,
+    oid: &str,
+) -> Result<(), GitError> {
+    let grants = server.db.zone_grants(&ctx.inv.zone_id)?;
+    nacho_github::policy_rules::require_ref(&grants, name, oid == ZERO_OID)
+        .map_err(|code| GitError::new(403, code, code))
+}
+
+fn check_path(
+    server: &ServerContext<'_>,
+    zone: &str,
+    path: &str,
+    write_method: Option<&str>,
+) -> Result<(), GitError> {
+    let write = write_method.is_some();
+    let repo = gh_repo_from_path(path);
+    let pair = repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str()));
+    let grants = server.db.authorize_repo(zone, pair, write)?;
+    if let Some(method) = write_method
+        && ((zone != nacho_contracts::permissions::ROOT_ZONE_ID
+            && super::gh_policy::graphql_path(path))
+            || (!nacho_github::policy_rules::refs_unrestricted(&grants)
+                && (super::gh_policy::graphql_path(path) || !collaboration_write(method, path))))
+    {
+        return Err(GitError::new(
+            403,
+            "github_ref_write_denied",
+            "Zone policy denies this GitHub write",
+        ));
+    }
+    if write
+        && grants.get("github.access")
+            != Some(&nacho_contracts::permissions::PermissionValue::Enum(
+                "full_access".into(),
+            ))
+    {
+        return Err(GitError::denied("Approval required"));
+    }
+    Ok(())
+}
+
+fn check_scope(
+    server: &ServerContext<'_>,
+    check: &ScopeCheck<'_>,
+    inv: &InvocationRow,
+) -> Result<(), GitError> {
+    let (require_read, require_intent) = check.kind.flags();
+    if (require_read && !inv.scope.read) || (require_intent && !inv.scope.intent) {
+        return Err(GitError::denied(
+            "Cloud Git capability lacks the required scope.",
+        ));
+    }
+    if !check.owner.is_empty() {
+        server.db.authorize_repo(
+            &inv.zone_id,
+            Some((check.owner, check.repo)),
+            !matches!(check.kind, ScopeKind::Read),
+        )?;
+    }
+    if !check.owner.is_empty()
+        && !inv.owner.is_empty()
+        && (!inv.owner.eq_ignore_ascii_case(check.owner)
+            || !inv.repo.eq_ignore_ascii_case(check.repo))
+    {
+        return Err(GitError::denied(
+            "Cloud Git capability does not match this repository.",
+        ));
+    }
+    Ok(())
 }

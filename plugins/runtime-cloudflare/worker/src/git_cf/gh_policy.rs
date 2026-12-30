@@ -40,7 +40,16 @@ fn repo_segment_valid(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
-pub(super) fn gh_path_valid(path: &str) -> bool {
+pub(crate) fn gh_path_valid(path: &str) -> bool {
+    let raw = path.split('?').next().unwrap_or_default();
+    if raw.split('/').skip(1).enumerate().any(|(i, s)| {
+        let lower = s.to_ascii_lowercase();
+        lower.split("%2f").any(|part| matches!(part, "." | ".."))
+            || (i < 3 && (s.contains('%') || (s.is_empty() && is_repo_path(raw))))
+            || ["%2e", "%5c", "%00"].iter().any(|v| lower.contains(v))
+    }) {
+        return false;
+    }
     path.starts_with('/')
         && path.len() <= 2048
         && !path.starts_with("//")
@@ -49,22 +58,65 @@ pub(super) fn gh_path_valid(path: &str) -> bool {
         && !path.contains("://")
 }
 
-pub(super) fn gh_graphql_is_mutation(body: Option<&Value>) -> bool {
+pub(crate) fn gh_graphql_is_mutation(body: Option<&Value>) -> bool {
     let Some(query) = body
         .and_then(|value| value.get("query"))
         .and_then(Value::as_str)
     else {
         return true;
     };
-    let trimmed = query.trim_start();
-    let without_comments = trimmed
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    without_comments
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '{' | '(' | '$'))
-        .any(|token| token == "mutation")
+    query.trim().is_empty()
+        || query
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|token| token == "mutation")
+}
+
+pub(crate) fn graphql_path(path: &str) -> bool {
+    path.split('?')
+        .next()
+        .is_some_and(|p| p.trim_end_matches('/').eq_ignore_ascii_case("/graphql"))
+}
+
+pub(crate) fn api_write(method: &str, path: &str, body: Option<&Value>) -> bool {
+    if graphql_path(path) {
+        return gh_graphql_is_mutation(body);
+    }
+    !matches!(method.trim().to_ascii_uppercase().as_str(), "GET" | "HEAD")
+}
+
+pub(super) fn collaboration_write(method: &str, path: &str) -> bool {
+    let raw = path.split('?').next().unwrap_or_default();
+    let parts: Vec<_> = raw.split('/').collect();
+    let ["", "repos", _, _, tail @ ..] = parts.as_slice() else {
+        return false;
+    };
+    if gh_repo_from_path(raw).is_none() {
+        return false;
+    }
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match tail {
+        ["issues" | "labels" | "milestones" | "reactions"] => true,
+        ["labels", name] | ["issues", _, "labels", name] => {
+            (tail.len() == 2 || numeric(tail[1]))
+                && percent_decode(name)
+                    .is_some_and(|s| !s.is_empty() && !s.contains(['/', '\\', '%']))
+        }
+        ["pulls"] => method == "POST",
+        ["pulls", n] => method == "PATCH" && numeric(n),
+        ["issues" | "milestones", n]
+        | [
+            "issues",
+            n,
+            "comments" | "labels" | "assignees" | "reactions",
+        ]
+        | ["issues" | "pulls", "comments", n]
+        | ["issues" | "pulls", "comments", n, "reactions"]
+        | ["pulls", n, "reviews" | "comments" | "requested_reviewers"] => numeric(n),
+        ["pulls", n, "reviews", id]
+        | ["pulls", n, "reviews", id, "events" | "dismissals"]
+        | ["pulls", n, "comments", id, "replies"] => numeric(n) && numeric(id),
+        _ => false,
+    }
 }
 
 pub(super) fn is_repo_path(path: &str) -> bool {
@@ -75,7 +127,7 @@ pub(super) fn is_repo_path(path: &str) -> bool {
         .is_some_and(|segment| segment.eq_ignore_ascii_case("repos"))
 }
 
-pub(super) fn gh_repo_from_path(path: &str) -> Option<(String, String)> {
+pub(crate) fn gh_repo_from_path(path: &str) -> Option<(String, String)> {
     let path_only = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path_only
         .split('/')

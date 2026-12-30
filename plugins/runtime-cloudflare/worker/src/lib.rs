@@ -32,8 +32,6 @@ mod git_cf;
 #[cfg(target_arch = "wasm32")]
 mod github_authority;
 #[cfg(target_arch = "wasm32")]
-mod github_policy;
-#[cfg(target_arch = "wasm32")]
 mod kernel_control_cf;
 #[cfg(target_arch = "wasm32")]
 mod mcp_cf;

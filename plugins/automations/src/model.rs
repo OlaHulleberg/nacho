@@ -37,6 +37,8 @@ fn default_language() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Automation {
+    #[serde(default = "nacho_contracts::session::default_zone_id")]
+    pub zone_id: String,
     pub id: String,
     pub kind: String,
     pub name: String,
@@ -109,6 +111,7 @@ impl CreateInput {
             Status::Paused
         };
         Ok(Automation {
+            zone_id: nacho_contracts::session::default_zone_id(),
             id,
             kind: self.kind,
             name,

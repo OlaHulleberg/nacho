@@ -52,10 +52,12 @@ pub(super) fn full_sync(after: i64) -> bool {
 }
 
 impl Db {
-    pub fn active_sessions(&self, now: i64) -> Result<Vec<String>> {
+    pub fn active_sessions(&self, now: i64, zone: &str) -> Result<Vec<String>> {
         self.rows(
-            "SELECT session_id FROM active_runs WHERE expires_at_ms > ? ORDER BY session_id",
-            vec![now.into()],
+            "SELECT session_id FROM active_runs WHERE expires_at_ms > ?
+            AND (?='root' OR session_id IN (SELECT session_id FROM threads WHERE zone_id=? AND deleted=0))
+            ORDER BY session_id",
+            vec![now.into(), zone.into(), zone.into()],
         )?
         .into_iter()
         .map(|row| {
@@ -173,7 +175,7 @@ impl Db {
         Ok(json!({"rev":self.rev()?,"entries":entries}))
     }
 
-    pub fn changes(&self, after: i64, device: &str, now: i64) -> Result<Value> {
+    pub fn changes(&self, after: i64, device: &str, now: i64, zone: &str) -> Result<Value> {
         if !(0..=MAX_INT).contains(&after) {
             return Err(INVALID);
         }
@@ -182,8 +184,8 @@ impl Db {
             vec![after.into()],
         )?;
         let mut threads = self.rows(
-            "SELECT * FROM threads WHERE rev>? ORDER BY rev",
-            vec![after.into()],
+            "SELECT * FROM threads WHERE rev>? AND (?='root' OR zone_id=?) ORDER BY rev",
+            vec![after.into(),zone.into(),zone.into()],
         )?;
         for thread in &mut threads {
             flag(thread, "archived");
@@ -195,7 +197,7 @@ impl Db {
                 vec![now.into(),device.into()])?;
         }
         Ok(
-            json!({"rev":rev,"config_items":config,"threads":threads,"active_sessions":self.active_sessions(now)?}),
+            json!({"rev":rev,"config_items":config,"threads":threads,"active_sessions":self.active_sessions(now, zone)?}),
         )
     }
 

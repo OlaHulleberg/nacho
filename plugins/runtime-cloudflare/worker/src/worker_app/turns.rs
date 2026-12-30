@@ -61,7 +61,7 @@ impl TurnHost {
         }
     }
 
-    fn state(&self) -> &State {
+    pub(crate) fn state(&self) -> &State {
         self.state.0.as_ref()
     }
 
@@ -475,6 +475,7 @@ async fn ensure_session_meta(kernel: &Kernel, session_id: &str, title: Option<&s
         return;
     }
     let create = CreateSessionReq {
+        zone_id: None,
         id: session_id.to_owned(),
         title: title
             .map(str::trim)

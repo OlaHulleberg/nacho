@@ -43,7 +43,7 @@ pub(crate) async fn dispatch<H: Host>(
             encode(&board::status(host, req).await?)
         }
         "kill" => encode(&board::kill_member(host, decode(input)?).await?),
-        "list_boards" => encode(&board::list_boards(host).await?),
+        "list_boards" => encode(&board::list_boards(host, input["session_id"].as_str()).await?),
         "_wake_member" => {
             board::wake_member(host, decode(input)?).await?;
             Ok(Value::Null)

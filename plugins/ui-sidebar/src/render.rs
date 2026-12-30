@@ -37,6 +37,7 @@ use crate::state::{self, SidebarUiState, StudioState};
 pub(crate) const SURFACE_ID: &str = "nacho.ui.sidebar.left-rail";
 
 struct ThreadMeta<'a> {
+    show_zones: bool,
     studio: &'a StudioState,
     now: u64,
     runtimes: &'a RuntimeView,
@@ -50,6 +51,7 @@ struct ThreadMeta<'a> {
 }
 
 struct ThreadListInput<'a> {
+    zones: &'a [nacho_contracts::permissions::ZoneGrants],
     drawer: bool,
     now: u64,
     studio: &'a StudioState,
@@ -121,10 +123,7 @@ pub(crate) fn uses_drawer(client: Option<&UiClientContext>) -> bool {
 
 pub(crate) async fn surface<H: Host>(host: &H, input: Value) -> Result<UiSurface, HostError> {
     let ((studio, (runtimes, accounts)), (extensions, sidebar_ui)) = join2(
-        join2(
-            state::load(host),
-            join2(runtime::load(host), load_accounts(host)),
-        ),
+        join2(state::load(host), join2(runtime::load(host), load_accounts(host))),
         join2(load_shell_views(host), state::load_sidebar_ui(host)),
     )
     .await;
@@ -136,11 +135,12 @@ pub(crate) async fn surface<H: Host>(host: &H, input: Value) -> Result<UiSurface
     let drawer = uses_drawer(slots.client_context.as_ref());
     let expanded = drawer || studio.sidebar_open;
     let needs_data = expanded || sidebar_ui.search_open || sidebar_ui.rename.is_some();
-    let (sessions, projects) = if needs_data {
+    let (mut sessions, projects) = if needs_data {
         join2(load_sessions(host), projects::load(host)).await
     } else {
         Default::default()
     };
+    let zones = filter_zones(host, &sidebar_ui, &mut sessions).await;
     let mut root = if expanded {
         let ((icons, (can_regenerate_title, activity)), (updates, running_ids)) = join2(
             join2(ThreadIcons::load(host, drawer), load_titles(host)),
@@ -151,6 +151,7 @@ pub(crate) async fn surface<H: Host>(host: &H, input: Value) -> Result<UiSurface
         )
         .await;
         let list_input = ThreadListInput {
+            zones: &zones,
             drawer,
             now: host.now_ms(),
             studio: &studio,
@@ -225,6 +226,7 @@ async fn expanded_rail<H: Host>(
     let child_counts = count_running_subagents(input.sessions, &by_id, input.running_ids);
     let effective_running = expand_running_to_roots(&by_id, input.running_ids);
     let meta = build_thread_meta(input, &by_id, &child_counts, &effective_running);
+    children.extend(zone_filter(input));
     children.push(threads(input, &meta));
     if let Some(archived) = archived_dock(input, &meta) {
         children.push(archived);
@@ -505,6 +507,7 @@ fn build_thread_meta<'a>(
         .as_deref()
         .map(|id| root_ancestor(id, by_id));
     ThreadMeta {
+        show_zones: input.zones.len() > 1,
         studio: input.studio,
         now: input.now,
         runtimes: input.runtimes,
@@ -847,7 +850,17 @@ fn thread_card_top(
             ..NodeStyle::default()
         },
         vec![
-            navigation::thread_heading(&session.id, title, text_motion),
+            if meta.show_zones && session.zone_id != "root" {
+                nodes::row(
+                    4,
+                    vec![
+                        navigation::thread_heading(&session.id, title, text_motion),
+                        nodes::label(&session.zone_id, TextSize::Xs, UiTone::Muted, false),
+                    ],
+                )
+            } else {
+                navigation::thread_heading(&session.id, title, text_motion)
+            },
             thread_actions(session, group_id, pinned),
         ],
     )
@@ -1143,4 +1156,43 @@ fn copy_id(session: &SessionMeta) -> DropdownItem {
         payload: json!({ "text": &session.id }),
         pin: None,
     }
+}
+
+async fn filter_zones(
+    host: &impl Host,
+    ui: &SidebarUiState,
+    sessions: &mut Vec<SessionMeta>,
+) -> Vec<nacho_contracts::permissions::ZoneGrants> {
+    let result: Result<nacho_contracts::permissions::ListZonesRes, _> =
+        call_json(host, services::PERMISSIONS, "list_zones", &Value::Null).await;
+    let Ok(list) = result else { return Vec::new() };
+    if list.zones.len() > 1
+        && let Some(id) = ui.zone_filter.as_ref()
+        && list.zones.iter().any(|z| z.zone_id == *id)
+    {
+        sessions.retain(|s| s.zone_id == *id)
+    }
+    list.zones
+}
+
+fn zone_filter(input: &ThreadListInput<'_>) -> Option<UiNode> {
+    if input.zones.len() < 2 {
+        return None;
+    }
+    let chip = |id: &str, label: &str| {
+        Action::new(&format!("zone-{id}"), SERVICE, "set_zone_filter")
+            .label(label)
+            .variant(
+                if input.sidebar_ui.zone_filter.as_deref().unwrap_or_default() == id {
+                    ButtonVariant::Secondary
+                } else {
+                    ButtonVariant::Ghost
+                },
+            )
+            .payload(json!({"zone_id":id}))
+            .build()
+    };
+    let mut chips = vec![chip("", "All")];
+    chips.extend(input.zones.iter().map(|z| chip(&z.zone_id, &z.label)));
+    Some(nodes::row(4, chips))
 }

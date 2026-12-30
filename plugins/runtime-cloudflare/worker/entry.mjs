@@ -26,15 +26,17 @@ export class SandboxContainer extends DurableObject {
     this.inFlight = 0;
     this.bootId = null;
     this.sessionId = null;
+    this.zoneId = null;
     const container = ctx.container;
     ctx.blockConcurrencyWhile(async () => {
-      try {
-        this.owner = await ctx.storage.get("workspace-owner");
-        const stored = await ctx.storage.get(SESSION_ID_KEY);
-        if (typeof stored === "string" && stored.length > 0) {
-          this.sessionId = stored;
-        }
-      } catch (_) {}
+      this.owner = await ctx.storage.get("workspace-owner");
+      const stored = await ctx.storage.get(SESSION_ID_KEY);
+      if (typeof stored === "string" && stored.length > 0) {
+        this.sessionId = stored;
+        const zone = await ctx.storage.get("zone_id");
+        this.zoneId = zone ?? "root";
+        if (!zone) await ctx.storage.put("zone_id", this.zoneId);
+      }
       if (container && container.running && typeof container.setInactivityTimeout === "function") {
         try {
           await container.setInactivityTimeout(CONTAINER_INACTIVITY_MS);
@@ -64,17 +66,23 @@ export class SandboxContainer extends DurableObject {
     return this.sessionKey("tmp.tar.zst");
   }
 
+  cargoCacheKey() {
+    return this.zoneId === "root" ? CARGO_CACHE_KEY : `cache/zones/${sanitizeKeyPart(this.zoneId)}/cargo-registry-v1.tar.zst`;
+  }
+
   async rememberSession(request) {
+    const zone = request.headers.get("x-nacho-zone-id");
+    if (!zone || !/^[a-z0-9][a-z0-9_-]{0,31}$/.test(zone) || (this.zoneId && this.zoneId !== zone)) throw new Error("zone identity mismatch");
     const raw = request.headers.get("x-nacho-session-id");
     const clean = raw?.trim();
     if (clean && this.sessionId && clean !== this.sessionId && sanitizeKeyPart(clean) !== this.sessionId) throw new Error("workspace identity mismatch");
-    if (!clean || clean === this.sessionId) {
+    if (!clean) throw new Error("workspace identity mismatch");
+    if (clean === this.sessionId) {
       return;
     }
+    this.zoneId = zone;
     this.sessionId = clean;
-    try {
-      await this.ctx.storage.put(SESSION_ID_KEY, clean);
-    } catch (_) {}
+    await this.ctx.storage.put({[SESSION_ID_KEY]: clean, zone_id: zone});
   }
 
   async renewTimeout(container) {
@@ -162,7 +170,7 @@ export class SandboxContainer extends DurableObject {
       return;
     }
     const port = container.getTcpPort(SANDBOX_PORT);
-    await this.restoreScope(port, CARGO_CACHE_KEY, "cargo");
+    await this.restoreScope(port, this.cargoCacheKey(), "cargo");
     await this.restoreScope(port, this.persistKey(), "persist");
     await this.restoreScope(port, this.tmpKey(), "tmp");
   }
@@ -174,7 +182,7 @@ export class SandboxContainer extends DurableObject {
     const port = container.getTcpPort(SANDBOX_PORT);
     await this.snapshotScope(port, this.persistKey(), "persist", false);
     await this.snapshotScope(port, this.tmpKey(), "tmp", false);
-    await this.snapshotScope(port, CARGO_CACHE_KEY, "cargo", true);
+    if (this.zoneId === "root") await this.snapshotScope(port, this.cargoCacheKey(), "cargo", true);
   }
 
   async ensureRunning() {

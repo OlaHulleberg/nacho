@@ -288,6 +288,8 @@ pub struct UnregisterAcpHarnessReq {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnsureAcpEndpointReq {
+    #[serde(default = "crate::session::default_zone_id")]
+    pub zone_id: String,
     pub session_id: String,
     #[serde(default = "default_idle_timeout")]
     pub idle_timeout_secs: u64,

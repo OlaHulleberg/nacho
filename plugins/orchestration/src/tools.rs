@@ -80,9 +80,11 @@ pub(crate) async fn invoke_tool<H: Host>(
         "task_status" => run_status(host, &request.session_id, request.arguments).await,
         "task_cancel" => run_cancel(host, &request.session_id, request.arguments).await,
         "launch_thread" => run_launch(host, &request.session_id, request.arguments).await,
-        "list_threads" => run_list_threads(host, request.arguments).await,
-        "read_thread" => run_read_thread(host, request.arguments).await,
-        "set_thread_archived" => run_set_thread_archived(host, request.arguments).await,
+        "list_threads" => run_list_threads(host, &request.session_id, request.arguments).await,
+        "read_thread" => run_read_thread(host, &request.session_id, request.arguments).await,
+        "set_thread_archived" => {
+            run_set_thread_archived(host, &request.session_id, request.arguments).await
+        }
         "send_to_thread" => run_send_thread(host, &request.session_id, request.arguments).await,
         "transfer_thread_file" => {
             let receipt = crate::transfer::run(host, &request.session_id, request.arguments).await?;
@@ -141,6 +143,7 @@ async fn run_capabilities<H: Host>(
 
 #[derive(Debug, Deserialize)]
 struct DelegateToolArgs {
+    zone_id: Option<String>,
     task: String,
     #[serde(default)]
     title: Option<String>,
@@ -171,6 +174,7 @@ async fn run_delegate<H: Host>(
     let res = tasks::delegate_task(
         host,
         DelegateTaskReq {
+            zone_id: args.zone_id,
             parent_session_id: parent_session_id.to_owned(),
             task: args.task,
             title: args.title,
@@ -238,6 +242,12 @@ async fn run_cancel<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let req: TaskCancelReq = decode(arguments)?;
+    if threads::zone(host, caller).await? != "root" {
+        let task = crate::store::load_task(host, &req.task_id)
+            .await?
+            .ok_or_else(|| HostError::new("thread_not_found", "Thread not found"))?;
+        threads::visible(host, caller, &task.child_session_id).await?;
+    }
     let res = tasks::task_cancel(host, req).await?;
     tasks::acknowledge_result(host, caller, &res.task).await;
     let summary = format!(
@@ -259,15 +269,27 @@ async fn run_launch<H: Host>(
     Ok(ok_json(summary, &res))
 }
 
-async fn run_list_threads<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
+async fn run_list_threads<H: Host>(
+    host: &H,
+    caller: &str,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
     let req: ListThreadsReq = serde_json::from_value(arguments).unwrap_or_default();
-    let res = threads::list_threads(host, req).await?;
+    let zone = threads::zone(host, caller).await?;
+    let mut res = threads::list_threads(host, req).await?;
+    res.threads
+        .retain(|entry| zone == "root" || entry.session.zone_id == zone);
     let summary = format!("Listed {} threads", res.threads.len());
     Ok(ok_json(summary, &res))
 }
 
-async fn run_read_thread<H: Host>(host: &H, arguments: Value) -> Result<InvokeToolRes, HostError> {
+async fn run_read_thread<H: Host>(
+    host: &H,
+    caller: &str,
+    arguments: Value,
+) -> Result<InvokeToolRes, HostError> {
     let req: ReadThreadReq = decode(arguments)?;
+    threads::visible(host, caller, &req.thread_id).await?;
     let res = threads::read_thread(host, req).await?;
     let page = &res.page;
     let mut summary = format!("Read {} events", page.returned);
@@ -285,8 +307,15 @@ async fn run_read_thread<H: Host>(host: &H, arguments: Value) -> Result<InvokeTo
 
 async fn run_set_thread_archived<H: Host>(
     host: &H,
+    caller: &str,
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
+    threads::visible(
+        host,
+        caller,
+        arguments["thread_id"].as_str().unwrap_or_default(),
+    )
+    .await?;
     let res = threads::set_thread_archived(host, decode(arguments)?).await?;
     let action = if res.archived { "Archived" } else { "Restored" };
     Ok(ok_json(format!("{action} thread {}", res.thread_id), &res))
@@ -304,6 +333,7 @@ async fn run_send_thread<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let args: SendToolArgs = decode(arguments)?;
+    threads::visible(host, caller_session_id, &args.thread_id).await?;
     let res = threads::send_to_thread(
         host,
         SendThreadReq {
@@ -325,6 +355,7 @@ async fn run_wait_thread<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let req: WaitThreadReq = decode(arguments)?;
+    threads::visible(host, caller, &req.thread_id).await?;
     let (full, max_chars) = (req.full, req.max_chars);
     let mut res = threads::wait_thread(host, req).await?;
     let summary = if res.settled {
@@ -463,7 +494,7 @@ fn launch_thread_def() -> ToolDef {
                 "reasoning_effort": { "type": "string", "enum": ["off", "low", "medium", "high", "extra"] },
                 "permission_mode": { "type": "string", "enum": ["supervised", "auto_accept_edits", "auto", "full_access"] },
                 "runtime_id": { "type": "string" },
-                "project_id": { "type": "string" }
+                "zone_id":{"type":"string"}, "project_id": { "type": "string" }
             },
             "required": ["title"]
         }),

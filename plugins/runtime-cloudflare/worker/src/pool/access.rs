@@ -30,7 +30,9 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
     let lower = namespace.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "github"
+        "permissions_specs"
+            | "permissions_zones"
+            | "github"
             | "automation_listeners"
             | "tool_outputs_v1"
             | "peer_launcher"
@@ -56,6 +58,13 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
 
 pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) -> bool {
     match service {
+        services::PERMISSIONS => {
+            !pool
+                && !matches!(
+                    method,
+                    "list_specs" | "list_zones" | "get_zone" | "effective_grants" | "evaluate"
+                )
+        }
         services::GITHUB_AUTHORITY | services::WORKSPACE_GIT | services::FILE_STORE => true,
         services::GITHUB => matches!(
             method,
@@ -69,6 +78,7 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
                 | "cloud_git_account"
         ),
         services::STORAGE => {
+            input["namespace"]=="sessions" || input["write"]["namespace"]=="sessions" ||
             matches!(method, "providers_overlay_refresh" | "log_compare_append")
                 || matches!(
                     input["namespace"].as_str(),

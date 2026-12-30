@@ -132,6 +132,9 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
         );
     }
     match caller.plugin_id() {
+        Some("nacho.permissions") => {
+            matches!(lower.as_str(), "permissions_specs" | "permissions_zones")
+        }
         Some("nacho.orchestration") => lower == "orchestration_launchers",
         Some("nacho.tools.core") => matches!(
             lower.as_str(),
@@ -794,6 +797,20 @@ impl DoSqliteStoragePlugin {
         req: storage::KvGetReq,
     ) -> Result<storage::KvGetRes, KernelError> {
         check_namespace(caller, &req.namespace)?;
+        if self.session
+            && req.namespace == nacho_contracts::permissions::ZONES_NAMESPACE
+            && nacho_contracts::permissions::valid_zone_id(&req.key)
+        {
+            let stored = self.kv_get_sync(caller, req.clone())?;
+            if stored
+                .value
+                .as_ref()
+                .is_some_and(|v| v["named"] != true && req.key != "root")
+            {
+                return Ok(stored);
+            }
+            refresh_zones(&self.env, &self.sql).await?;
+        }
         if let Some(path) = crate::storage_overlay::account_path(&req.namespace, &req.key) {
             let result = self.account_kv(path, json!({})).await?;
             return serde_json::from_value(result).map_err(json_failure);
@@ -900,9 +917,31 @@ impl DoSqliteStoragePlugin {
         if self.session && is_overlay_namespace(&req.write.namespace) {
             return self.provider_compare_put(caller, req).await;
         }
+        let shared_zone = !self.session && !self.pool
+            && req.write.namespace == nacho_contracts::permissions::ZONES_NAMESPACE;
+        if shared_zone && req.write.key != "root" && req.write.value["named"] == false
+            && req.write.value["parent_zone_id"].is_null()
+        {
+            let body = json!({"zone_id":req.write.key});
+            let result = crate::account::edge::internal(&self.env, "/internal/zone-in-use", None, &body)
+                .await.map_err(storage_failure)?;
+            if result["in_use"] != false {
+                return Err(KernelError::plugin("zone_in_use", "Zone has active threads"));
+            }
+        }
         let current = read_kv(&self.sql, &req.write.namespace, &req.write.key)?;
         if current != req.expected {
             return Ok(false);
+        }
+        if shared_zone && !self.rows::<Value>(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='github_cloud_account'", vec![]
+        )?.is_empty() {
+            self.sql
+                .exec(
+                    "UPDATE github_cloud_account SET policy_revision=policy_revision+1 WHERE id=1",
+                    vec![],
+                )
+                .map_err(storage_failure)?;
         }
         self.kv_put(caller, req.write).await?;
         Ok(true)
@@ -1115,4 +1154,30 @@ pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+pub(crate) async fn refresh_zones(env: &worker::Env, sql: &SqlStorage) -> Result<(), KernelError> {
+    use nacho_contracts::permissions::{ListZonesRes, ZONES_NAMESPACE};
+    let fetch = || -> worker::Result<_> {
+        let stub = env
+            .durable_object("NACHO_SESSION")?
+            .id_from_name("ui")?
+            .get_stub()?;
+        Ok(stub)
+    };
+    let stub = fetch().map_err(storage_failure)?;
+    let mut response = stub
+        .fetch_with_str("https://nacho.internal/internal/named-zones")
+        .await
+        .map_err(storage_failure)?;
+    let list: ListZonesRes = response.json().await.map_err(storage_failure)?;
+    if !list.zones.iter().any(|z| z.zone_id == "root") {
+        return Err(KernelError::plugin("zone_unavailable", "Missing root"));
+    }
+    ensure_tables(sql)?;
+    sql.exec("DELETE FROM kv WHERE namespace='permissions_zones' AND (key='root' OR json_extract(value,'$.named')=1)",vec![]).map_err(storage_failure)?;
+    for z in list.zones {
+        write_rows(sql, &[(ZONES_NAMESPACE, &z.zone_id, json!(z))])?
+    }
+    Ok(())
 }

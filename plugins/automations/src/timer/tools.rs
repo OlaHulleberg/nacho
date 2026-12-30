@@ -146,6 +146,7 @@ pub(crate) async fn submit(
         target_session_id: None,
     };
     let mut next = build(host, session, input, previous.as_ref(), permission_mode).await?;
+    next.zone_id = crate::api::session_zone(host, session).await?;
     if super::execution::exhausted(&next, now) {
         next.status = crate::model::Status::Done;
         next.next_run_at_ms = None;

@@ -27,21 +27,32 @@ pub async fn dispatch(
                 specs: active(host).await?,
             });
         }
-        "get_zone" => {
-            let req: GetZoneGrantsReq = decode(input)?;
-            return encode(&resolve(host, &active(host).await?, &req.zone_id).await?);
+        "list_zones" => {
+            return encode(&ListZonesRes {
+                zones: zones::list(host).await?,
+            });
         }
-        "set_zone_grant" => set(host, decode(input)?).await?,
+        "create_zone" => zones::create(host, decode(input)?).await?,
+        "update_zone" => zones::update(host, decode(input)?).await?,
+        "delete_zone" => zones::delete(host, decode(input)?).await?,
+        "effective_grants" => return encode(&zones::effective(host, decode(input)?).await?),
+        "get_zone" => return zones::get(host, input).await,
+        "set_zone_grant" => {
+            let revision = input["expected_revision"].as_u64();
+            set(host, decode(input)?, revision).await?
+        }
         "evaluate" => {
             let mode = decode(input["permission_mode"].clone())?;
             return encode(&evaluate(host, decode(input)?, mode).await?);
         }
-        "narrow" => narrow(host, decode(input)?).await?,
-        "reset_zone" => {
-            let req: ResetZoneReq = decode(input)?;
-            store::delete(host, ZONES_NAMESPACE, normalize(&req.zone_id)).await?;
-            Value::Null
+        "narrow" => {
+            let mut r: NarrowGrantsReq = decode(input.clone())?;
+            if let Some(parent) = input["parent_session_id"].as_str() {
+                r.parent_zone_id = zones::parent(host, parent, &r.zone_id).await?;
+            }
+            narrow(host, r).await?
         }
+        "reset_zone" => zones::reset(host, decode(input)?).await?,
         "clear_remembered" => Value::Null,
         _ => return Err(HostError::new("unknown_method", method)),
     };
@@ -67,15 +78,19 @@ async fn register(host: &impl Host, r: RegisterPermissionReq) -> Result<Value, H
         .iter()
         .any(|v| v.trim().is_empty() || v.contains("::"))
         || s.plugin_id != r.plugin_id
+        || s.isolated_default
+            .as_ref()
+            .is_some_and(|v| !is_at_most(&s, v, v))
         || !value_matches_kind(s.kind, &s.default_value)
         || !is_at_most(&s, &s.default_value, &s.default_value)
     {
         return Err(invalid("invalid spec or default"));
     }
-    if store::specs(host)
-        .await?
-        .iter()
-        .any(|other| other.id == s.id && other.plugin_id != s.plugin_id)
+    if zones::builtins().iter().any(|v| v.id == s.id)
+        || store::specs(host)
+            .await?
+            .iter()
+            .any(|other| other.id == s.id && other.plugin_id != s.plugin_id)
     {
         return Err(invalid("permission already owned"));
     }
@@ -119,6 +134,7 @@ async fn active(host: &impl Host) -> Result<Vec<PermissionSpec>, HostError> {
                     .contains(&format!("service '{}' not found", services::KERNEL_CONTROL)) => {}
         Err(e) => return Err(e),
     }
+    specs.extend(zones::builtins());
     specs.sort_by(|a, b| (&a.group, a.order, &a.id).cmp(&(&b.group, b.order, &b.id)));
     Ok(specs)
 }
@@ -133,6 +149,8 @@ fn normalize(id: &str) -> &str {
 
 fn root() -> ZoneGrants {
     ZoneGrants {
+        named: true,
+        label: "Root".into(),
         zone_id: ROOT_ZONE_ID.into(),
         parent_zone_id: None,
         grants: Grants::new(),
@@ -142,7 +160,7 @@ fn root() -> ZoneGrants {
 
 async fn raw(host: &impl Host, id: &str) -> Result<ZoneGrants, HostError> {
     match store::read(host, id).await? {
-        Some(z) if z.zone_id == id => Ok(z),
+        Some(z) if z.zone_id == id && (id == ROOT_ZONE_ID || z.parent_zone_id.is_some()) => Ok(z),
         None if id == ROOT_ZONE_ID => Ok(root()),
         _ => Err(invalid("missing or invalid zone")),
     }
@@ -175,6 +193,16 @@ async fn resolve(
         .collect();
     let mut parent_effective = None;
     for mut child in chain.into_iter().rev() {
+        if child.named {
+            for s in specs {
+                child.grants.entry(s.id.clone()).or_insert_with(|| {
+                    s.isolated_default
+                        .as_ref()
+                        .unwrap_or(&s.default_value)
+                        .clone()
+                });
+            }
+        }
         child.grants.retain(|id, _| zone.grants.contains_key(id));
         child.grants = meet_grants(specs, &zone.grants, &child.grants).map_err(invalid)?;
         parent_effective = Some(zone.grants);
@@ -210,7 +238,11 @@ async fn save(
     Ok(())
 }
 
-async fn set(host: &impl Host, r: SetZoneGrantReq) -> Result<Value, HostError> {
+async fn set(
+    host: &impl Host,
+    r: SetZoneGrantReq,
+    revision: Option<u64>,
+) -> Result<Value, HostError> {
     let specs = active(host).await?;
     let s = specs
         .iter()
@@ -231,6 +263,9 @@ async fn set(host: &impl Host, r: SetZoneGrantReq) -> Result<Value, HostError> {
         None if id == ROOT_ZONE_ID => root(),
         _ => return Err(invalid("missing or invalid zone")),
     };
+    if revision.is_some_and(|rev| rev != zone.revision) {
+        return Err(HostError::new("conflict", "Zone changed"));
+    }
     zone.grants.insert(r.spec_id, r.value);
     save(host, &mut zone, previous.as_ref()).await?;
     encode(&zone)
@@ -246,14 +281,20 @@ async fn narrow(host: &impl Host, r: NarrowGrantsReq) -> Result<Value, HostError
     let previous = store::read(host, &r.zone_id).await?;
     if previous
         .as_ref()
-        .is_some_and(|z| z.parent_zone_id.as_deref() != Some(parent))
+        .is_some_and(|z| z.named || z.parent_zone_id.as_deref() != Some(parent))
     {
         return Err(invalid("cannot reparent zone"));
     }
+    let mut grants = meet_grants(&specs, &ceiling.grants, &r.requested).map_err(invalid)?;
+    if let Some(old) = &previous {
+        grants = meet_grants(&specs, &old.grants, &grants).map_err(invalid)?;
+    }
     let mut zone = ZoneGrants {
+        named: false,
+        label: String::new(),
         zone_id: r.zone_id,
         parent_zone_id: Some(parent.into()),
-        grants: meet_grants(&specs, &ceiling.grants, &r.requested).map_err(invalid)?,
+        grants,
         revision: previous.as_ref().map_or(0, |z| z.revision),
     };
     save(host, &mut zone, previous.as_ref()).await?;
@@ -276,14 +317,12 @@ async fn evaluate(
             reason: Some("unknown_permission_spec".into()),
         });
     };
-    let mut id = normalize(&r.zone_id);
-    if r.zone_id.is_empty()
-        && let Some(session) = r.session_id.as_deref()
-        && store::read(host, session).await?.is_some()
-    {
-        id = session
-    }
-    let zone = resolve(host, &specs, id).await?.zone;
+    let id = zones::evaluation_zone(host, &r).await?;
+    let zone = match resolve(host, &specs, &id).await {
+        Ok(result) => result.zone,
+        Err(_) if id != ROOT_ZONE_ID => return Ok(zones::denied(spec)),
+        Err(e) => return Err(e),
+    };
     let effective = zone
         .grants
         .get(&spec.id)
@@ -319,3 +358,5 @@ fn review(id: &str, mode: Option<nacho_contracts::llm::PermissionMode>) -> bool 
         }
     }
 }
+
+mod zones;

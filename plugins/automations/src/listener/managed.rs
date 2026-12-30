@@ -30,6 +30,9 @@ pub(super) async fn submit(
         request.tool_name.as_str(),
         "listener_create" | "listener_update"
     );
+    if change || request.tool_name == "listener_resume" {
+        check_hook(host, &request.session_id, &config.repository, true).await?
+    }
     let permission_mode = if change {
         Some(program::mode(host, &request.session_id).await?)
     } else {
@@ -133,7 +136,7 @@ pub(crate) async fn apply(host: &impl Host, input: Value) -> Result<Value, HostE
         .collect();
     let sync = json!({
         "session": item.target_session_id, "id": item.id, "repository": plan.config.repository,
-        "events":events, "active":active, "delete":plan.action == "listener_delete",
+        "action":plan.action, "events":events, "active":active, "delete":plan.action == "listener_delete",
         "expected_generation": input["expected_generation"],
         "expected_policy_revision": input["expected_policy_revision"],
         "origin":host.public_origin(),
@@ -146,6 +149,9 @@ pub(crate) async fn apply(host: &impl Host, input: Value) -> Result<Value, HostE
                 return (result["deleted"] == true)
                     .then_some(None)
                     .ok_or_else(|| invalid("GitHub webhook removal was not confirmed"));
+            }
+            if plan.action == "listener_pause" && result["deleted"] == true {
+                return Ok(None);
             }
             let hook_id = result["hook_id"]
                 .as_u64()
@@ -173,7 +179,13 @@ async fn finish(
         let mut next = item.clone();
         next.changing_until = 0;
         match &outcome {
-            Ok(None) => return remove(host, &item.id).await,
+            Ok(None) if plan.action == "listener_delete" => return remove(host, &item.id).await,
+            Ok(None) => {
+                next.hook_id = None;
+                next.enabled = false;
+                next.last_error = None;
+                next.last_status = Some("synced".into());
+            }
             Ok(Some((id, local))) => {
                 next.hook_id = Some(*id);
                 next.local = *local;
@@ -222,4 +234,23 @@ async fn remove(host: &impl Host, id: &str) -> Result<Value, HostError> {
     let result = json!({"deleted":true, "id":id});
     let _ = host.emit(crate::manifest::UI_TOPIC, result.clone()).await;
     Ok(result)
+}
+
+pub(super) async fn check_hook(
+    host: &impl Host,
+    id: &str,
+    repo: &str,
+    write: bool,
+) -> Result<(), HostError> {
+    use nacho_contracts::permissions::{PermissionValue as V, allowlist_contains_ci};
+    let zone = crate::program::snapshot_zone(host, id)
+        .await?
+        .ok_or_else(|| invalid("Missing permissions"))?;
+    if !matches!(zone.grants.get("github.access"),Some(V::Enum(v)) if matches!(v.as_str(),"ask"|"full_access") || (!write && v == "read_only"))
+        || zone.grants.get("github.webhooks") != Some(&V::Bool(true))
+        || !matches!(zone.grants.get("github.repos"),Some(V::Allowlist(list)) if allowlist_contains_ci(list,repo))
+    {
+        return Err(invalid("Repository webhooks denied"));
+    }
+    Ok(())
 }

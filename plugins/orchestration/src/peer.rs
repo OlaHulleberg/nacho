@@ -26,6 +26,7 @@ pub struct ListThreadsRes {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerLaunchReq {
+    pub zone_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<nacho_contracts::agent::AgentSource>,
     pub thread_id: String,

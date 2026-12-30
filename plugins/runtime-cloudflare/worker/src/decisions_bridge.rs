@@ -125,17 +125,19 @@ async fn list_decisions(
 
 async fn deliver_publish(
     env: &Env,
+    sql: &SqlStorage,
     root: &str,
     revision: u64,
     has_pending: bool,
 ) -> bool {
+    let caller = crate::worker_app::turns::session_meta(sql, root);
     let body = json!({
         "root_session_id": root,
         "revision": revision,
         "has_pending": has_pending
     });
     matches!(
-        account::edge::internal(env, "/internal/decisions/publish", None, &body).await,
+        account::edge::scoped(env, "/internal/decisions/publish", None, &body, caller.as_ref()).await,
         Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true)
     )
 }
@@ -151,7 +153,7 @@ async fn publish(
         return;
     }
     let revision = next_revision(revisions, root);
-    if deliver_publish(env, root, revision, has_pending).await {
+    if deliver_publish(env, sql, root, revision, has_pending).await {
         clear_dirty(sql, root);
     } else {
         save_dirty(sql, root, revision, has_pending);
@@ -170,7 +172,7 @@ pub(crate) async fn delete_root(env: &Env, root: &str) {
 impl DecisionsBridgePlugin {
     async fn retry_dirty(&self) {
         for (root, revision, has_pending) in load_dirty(&self.sql) {
-            if deliver_publish(&self.env, &root, revision, has_pending).await {
+            if deliver_publish(&self.env, &self.sql, &root, revision, has_pending).await {
                 clear_dirty(&self.sql, &root);
             }
         }

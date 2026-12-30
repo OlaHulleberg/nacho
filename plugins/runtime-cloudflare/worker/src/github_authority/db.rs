@@ -269,7 +269,37 @@ impl Db {
         self.0
             .exec(include_str!("schema.sql"), Vec::new())
             .map_err(|_| storage_failure())?;
-        self.migrate()
+        self.migrate()?;
+        self.migrate_policy()
+    }
+
+    fn migrate_policy(&self) -> Result<()> {
+        use nacho_contracts::permissions::{Grants, PermissionValue, ZONES_NAMESPACE, ZoneGrants};
+        crate::storage_do::ensure_tables(&self.0).map_err(|_| storage_failure())?;
+        let mut root = crate::storage_do::read_kv::<ZoneGrants>(&self.0, ZONES_NAMESPACE, "root")
+            .map_err(|_| storage_failure())?
+            .unwrap_or_else(|| ZoneGrants {
+                zone_id: "root".into(),
+                named: true,
+                label: "Root".into(),
+                parent_zone_id: None,
+                grants: Grants::new(),
+                revision: 0,
+            });
+        if !root.grants.contains_key("github.access") {
+            let policy = self.load()?.policy;
+            root.grants.insert(
+                "github.access".into(),
+                PermissionValue::Enum(policy.as_str().into()),
+            );
+            root.revision = root.revision.saturating_add(1);
+            crate::storage_do::write_rows(
+                &self.0,
+                &[(ZONES_NAMESPACE, "root", serde_json::json!(root))],
+            )
+            .map_err(|_| storage_failure())?;
+        }
+        Ok(())
     }
 
     pub(super) fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
@@ -663,6 +693,8 @@ impl Db {
                 "Cloud GitHub policy changed. Refresh settings and retry.",
             ));
         }
+        #[cfg(target_arch="wasm32")]
+        self.rows("UPDATE kv SET value=json_set(value,'$.grants.\"github.access\"',json_object('kind','enum','value',?),'$.revision',json_extract(value,'$.revision')+1) WHERE namespace='permissions_zones' AND key='root'",vec![update.policy.as_str().into()])?;
         self.load()
     }
 

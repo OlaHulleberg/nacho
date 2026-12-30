@@ -136,7 +136,7 @@ async fn workspace(
     }
     match sandbox_service(plugin, &req.session_id)? {
         "service.sandbox.cloudflare" => {
-            container_cf::snapshot_output(&plugin.env, &req.session_id, &req.path, key)
+            container_cf::snapshot_output(&plugin.env,&plugin.broker.sql(), &req.session_id, &req.path, key)
                 .await
                 .map_err(|err| plugin_err("attachment_failed", err))?;
             bucket

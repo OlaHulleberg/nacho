@@ -20,6 +20,11 @@ use crate::write;
 pub(crate) const SYNC_ACCOUNT: &str = "github.sync_account";
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    for req in crate::policy_rules::registrations(crate::manifest::ID) {
+        let _ = host
+            .call(services::PERMISSIONS, "register", json!(req))
+            .await;
+    }
     ui::register(host).await;
     if host.cloud() {
         write::migrate_cloud(host).await?;
@@ -69,6 +74,19 @@ pub(crate) async fn dispatch_with_caller<H: Host>(
 ) -> Result<Value, HostError> {
     if service != services::GITHUB {
         return Err(unknown(service, method));
+    }
+    if matches!(
+        method,
+        "whoami" | "get_file" | "list_prs" | "read_pr" | "list_issues" | "read_issue"
+    ) {
+        tools::check(
+            host,
+            input["session_id"].as_str().unwrap_or_default(),
+            method,
+            &input,
+            false,
+        )
+        .await?;
     }
     if matches!(method, "submit_listener" | "sync_hook" | "pull_hook") {
         return listener(host, caller_plugin, method, input).await;

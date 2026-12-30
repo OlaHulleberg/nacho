@@ -291,6 +291,13 @@ async fn bind_session<H: Host>(host: &H, request: ProjectSessionReq) -> Result<V
         emit_ui(host, "bind_session", None).await;
         return Ok(Value::Null);
     }
+    zone_gate(
+        host,
+        &request.session_id,
+        "workspaces.allowed_projects",
+        Some(&request.project_id),
+    )
+    .await?;
     let projects = store::load_projects(host).await?;
     if find_project(&projects, &request.project_id).is_none() {
         return Err(not_found(&request.project_id));
@@ -304,6 +311,17 @@ async fn set_session_root<H: Host>(
     host: &H,
     request: SetSessionRootReq,
 ) -> Result<Value, HostError> {
+    if request.root_path.is_some() {
+        zone_gate(host, &request.session_id, "runtime.allow_local", None).await?;
+        let project = store::session_binding(host, &request.session_id).await?;
+        zone_gate(
+            host,
+            &request.session_id,
+            "workspaces.allowed_projects",
+            project.as_deref(),
+        )
+        .await?;
+    }
     store::set_session_root(host, &request.session_id, request.root_path.as_deref()).await?;
     emit_ui(host, "set_session_root", Some(&request.session_id)).await;
     Ok(Value::Null)
@@ -330,6 +348,18 @@ async fn encode_session_project<H: Host>(
     session_id: String,
     project: Option<StoredProject>,
 ) -> Result<Value, HostError> {
+    if let Some(value) = &project {
+        zone_gate(
+            host,
+            &session_id,
+            "workspaces.allowed_projects",
+            Some(&value.id),
+        )
+        .await?;
+        if !value.root_path.is_empty() {
+            zone_gate(host, &session_id, "runtime.allow_local", None).await?
+        }
+    }
     let info = match project {
         Some(value) => Some(enrich(host, &value).await),
         None => None,
@@ -557,7 +587,20 @@ async fn enrich<H: Host>(host: &H, project: &StoredProject) -> ProjectInfo {
     }
 }
 
-async fn resolve_project<H: Host>(
+async fn resolve_project(
+    host: &impl Host,
+    project_id: Option<&str>,
+    session_id: Option<&str>,
+) -> Result<Option<StoredProject>, HostError> {
+    let project = resolve_unchecked(host, project_id, session_id).await?;
+    if let (Some(id), Some(p)) = (session_id, &project) {
+        zone_gate(host, id, "workspaces.allowed_projects", Some(&p.id)).await?;
+        zone_gate(host, id, "runtime.allow_local", None).await?;
+    }
+    Ok(project)
+}
+
+async fn resolve_unchecked<H: Host>(
     host: &H,
     project_id: Option<&str>,
     session_id: Option<&str>,
@@ -609,4 +652,30 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+async fn zone_gate(
+    host: &impl Host,
+    id: &str,
+    spec: &str,
+    item: Option<&str>,
+) -> Result<(), HostError> {
+    let query = json!({"session_id":id,"spec_id":spec,"item":item});
+    match host.call(services::PERMISSIONS, "evaluate", query).await {
+        Ok(v) if v["allowed"] == true => return Ok(()),
+        Err(e)
+            if matches!(e.code.as_str(), "service_not_found" | "unknown_service")
+                || e.message
+                    .contains("service 'service.permissions' not found") =>
+        {
+            let meta = host
+                .call(services::SESSION, "get_session", json!({"id":id}))
+                .await?;
+            if meta["session"]["zone_id"] == "root" {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    Err(HostError::new("zone_forbidden", spec))
 }

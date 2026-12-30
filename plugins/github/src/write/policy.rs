@@ -11,6 +11,7 @@ use crate::client;
 use crate::host::{Host, HostError};
 use crate::policy_rules::{effective_cloud_policy, github_branch_push_allowed};
 use crate::{store, url};
+use nacho_contracts::permissions::Grants;
 
 const GRANT_PREFIX: &str = "thread_grant:";
 
@@ -138,15 +139,17 @@ pub(crate) async fn validate_branch_policy<H: Host>(
 async fn implicit_target<H: Host>(
     host: &H,
     cfg: &GithubConfig,
-    view: &GithubCloudAccountView,
-    target: Option<(&str, &str)>,
-    merge: Option<u64>,
+    policy: GithubCloudEffectivePolicy,
+    grants: Option<&Grants>,
+    merge: Option<(u64, (&str, &str))>,
 ) -> Result<(), HostError> {
-    let policy = effective(view, target);
-    if policy.protected_branches.is_empty() && policy.allowed_branch_prefixes.is_empty() {
+    if policy.protected_branches.is_empty()
+        && policy.allowed_branch_prefixes.is_empty()
+        && grants.is_none_or(|g| merge.is_none() && crate::policy_rules::branches_unrestricted(g))
+    {
         return Ok(());
     }
-    let Some((number, (owner, repo))) = merge.zip(target) else {
+    let Some((number, (owner, repo))) = merge else {
         return Err(HostError::new(
             "branch_required",
             "Specify a branch for file writes in a repository with branch rules.",
@@ -163,6 +166,10 @@ async fn implicit_target<H: Host>(
                 "Cannot verify the target branch of this pull request.",
             )
         })?;
+    if let Some(grants) = grants {
+        crate::policy_rules::require_ref(grants, &format!("refs/heads/{branch}"), false)
+            .map_err(|code| HostError::new(code, code))?;
+    }
     check_branch(&policy, branch)
 }
 
@@ -170,16 +177,47 @@ pub(super) async fn for_op<H: Host>(
     host: &H,
     cfg: &GithubConfig,
     op: &WriteOp,
+    session: &str,
 ) -> Result<Access, HostError> {
     let view = matching_view(host, cfg).await?;
+    if matches!(op, WriteOp::Listener { plan, .. } if crate::tools::listener_cleanup(plan)) {
+        return Ok(Access {
+            policy: GithubCloudWritePolicy::FullAccess,
+            revision: view.policy_revision,
+        });
+    }
     let (target, branch) = super::op_scope(op);
-    let access = access(&view, target, branch)?;
+    let mut access = access(&view, target, branch)?;
+    let grants = crate::tools::grants(host, session).await?;
+    crate::policy_rules::require_access(&grants, target, true)
+        .map_err(|code| HostError::new(code, code))?;
+    if matches!(op, WriteOp::Listener { .. })
+        && grants.get("github.webhooks")
+            != Some(&nacho_contracts::permissions::PermissionValue::Bool(true))
+    {
+        return Err(HostError::new("github_disabled", "Webhooks disabled"));
+    }
+    if let Some(branch) = branch {
+        crate::policy_rules::require_ref(&grants, &format!("refs/heads/{branch}"), false)
+            .map_err(|code| HostError::new(code, code))?
+    }
+    if matches!(grants.get("github.access"),Some(nacho_contracts::permissions::PermissionValue::Enum(v)) if v=="ask")
+    {
+        access.policy = GithubCloudWritePolicy::Ask
+    }
     match op {
         WriteOp::PutFile { .. } if branch.is_none_or(str::is_empty) => {
-            implicit_target(host, cfg, &view, target, None).await?
+            implicit_target(host, cfg, effective(&view, target), Some(&grants), None).await?
         }
         WriteOp::MergePr { args, .. } => {
-            implicit_target(host, cfg, &view, target, Some(args.number)).await?
+            implicit_target(
+                host,
+                cfg,
+                effective(&view, target),
+                Some(&grants),
+                Some(args.number).zip(target),
+            )
+            .await?
         }
         _ => {}
     }
@@ -191,6 +229,7 @@ pub(super) async fn direct<H: Host>(
     cfg: &GithubConfig,
     method: &str,
     input: &Value,
+    session: &str,
 ) -> Result<GithubCloudWritePolicy, HostError> {
     let view = matching_view(host, cfg).await?;
     let target = input["owner"]
@@ -203,12 +242,20 @@ pub(super) async fn direct<H: Host>(
     };
     let access = access(&view, target, branch)?;
     if method == "merge_pr" || (method == "put_file" && branch.is_none_or(str::is_empty)) {
+        let grants = crate::tools::grants(host, session).await?;
         let merge = if method == "merge_pr" {
             input["number"].as_u64()
         } else {
             None
         };
-        implicit_target(host, cfg, &view, target, merge).await?;
+        implicit_target(
+            host,
+            cfg,
+            effective(&view, target),
+            Some(&grants),
+            merge.zip(target),
+        )
+        .await?;
     }
     Ok(access.policy)
 }

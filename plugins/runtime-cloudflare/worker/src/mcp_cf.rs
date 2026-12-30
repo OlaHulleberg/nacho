@@ -463,8 +463,10 @@ async fn code_allowed(kernel: &Kernel, session: &str) -> bool {
             .parse_json::<Value>()
             .is_ok_and(|v| v["allowed"] == true),
         Err(nacho_kernel::KernelError::ServiceNotFound(id)) if id == services::PERMISSIONS => {
-            if session == "root" {
-                return true;
+            let Ok(query)=Payload::json(&json!({"id":session})) else{return false};
+            let meta=kernel.call_service(services::SESSION,"get_session",query).await;
+            if !meta.and_then(|p|p.parse_json::<Value>()).is_ok_and(|m|m["session"]["zone_id"]=="root"){
+                return false;
             }
             let Ok(key) = Payload::json(
                 &json!({"namespace":nacho_contracts::permissions::ZONES_NAMESPACE,"key":session}),

@@ -45,9 +45,10 @@ pub(crate) fn matches_scope(row: &Value, cfg: &Connection, labels: &Value) -> bo
     let actual = &row["labels"];
     org_matches(row, cfg)
         && !expected.is_empty()
-        && expected
-            .iter()
-            .all(|(key, val)| actual.get(key) == Some(val))
+        && expected.iter().all(|(key, val)| {
+            actual.get(key) == Some(val)
+                || (key == "nacho_zone" && val == "root" && actual.get(key).is_none())
+        })
 }
 
 fn org_matches(row: &Value, cfg: &Connection) -> bool {
@@ -148,6 +149,18 @@ impl Scope {
         cfg: &Connection,
         session: Option<&str>,
     ) -> Result<Self, HostError> {
+        Self::new_for_zone(host, cfg, session, "root").await
+    }
+
+    pub async fn new_for_zone<H: Host>(
+        host: &H,
+        cfg: &Connection,
+        session: Option<&str>,
+        zone: &str,
+    ) -> Result<Self, HostError> {
+        if !valid_id(zone) {
+            return Err(mismatch());
+        }
         let deployment = cfg.deployment(host).await?;
         let account = cfg
             .org
@@ -167,6 +180,7 @@ impl Scope {
             "acp-proxy"
         };
         let mut labels = json!({
+            "nacho_zone":zone,
             "nacho_managed":"true",
             "nacho_org":account,
             "nacho_deployment":deployment,
@@ -176,7 +190,14 @@ impl Scope {
         if let Some(id) = session {
             labels["nacho_session"] = Value::String(digest(id));
         }
-        let claim = digest(json!([account, deployment, role, cfg.generation, session]).to_string());
+        let mut identity = json!([account, deployment, role, cfg.generation, session]);
+        if zone != "root" {
+            identity
+                .as_array_mut()
+                .ok_or_else(mismatch)?
+                .push(json!(zone))
+        }
+        let claim = digest(identity.to_string());
         labels["nacho_claim"] = Value::String(claim.clone());
         Ok(Self {
             labels,

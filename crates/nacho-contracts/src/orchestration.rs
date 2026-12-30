@@ -84,6 +84,8 @@ pub struct DelegatedTask {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegateTaskReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<String>,
     pub parent_session_id: String,
     pub task: String,
     #[serde(default)]
@@ -228,6 +230,8 @@ pub struct ListTaskViewsRes {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchThreadReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<String>,
     pub title: String,
     #[serde(default)]
     pub caller_session_id: Option<String>,

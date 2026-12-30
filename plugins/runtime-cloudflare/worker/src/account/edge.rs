@@ -42,9 +42,25 @@ pub(crate) async fn internal(
     token: Option<&str>,
     body: &Value,
 ) -> Result<Value> {
+    scoped(env, path, token, body, None).await
+}
+
+pub(crate) async fn scoped(
+    env: &Env,
+    path: &str,
+    token: Option<&str>,
+    body: &Value,
+    caller: Option<&nacho_contracts::session::SessionMeta>,
+) -> Result<Value> {
     let ns = env.durable_object("NACHO_SESSION")?;
     let stub = ns.id_from_name(OBJECT)?.get_stub()?;
     let mut init = RequestInit::new();
+    if let Some(meta) = caller {
+        init.headers
+            .set(crate::worker_app::CALLER_ZONE_HEADER, &meta.zone_id)?;
+        init.headers
+            .set(crate::worker_app::CALLER_SESSION_HEADER, &meta.id)?;
+    }
     init.with_method(Method::Post);
     if let Some(token) = token {
         init.headers

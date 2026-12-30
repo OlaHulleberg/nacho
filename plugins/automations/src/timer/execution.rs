@@ -33,6 +33,9 @@ pub(crate) async fn authorize_run(
     {
         return Ok(None);
     }
+    if api::session_zone(host,&item.target_session_id).await?!=item.zone_id {
+        return Err(invalid("Timer target unavailable"));
+    }
     crate::program::verify_zone_at_most(
         host,
         &item.target_session_id,
@@ -137,6 +140,9 @@ async fn execute(
     let Action::Program(timer) = &item.action else {
         return Err(invalid("Not a timer"));
     };
+    if api::session_zone(host,&item.target_session_id).await?!=item.zone_id {
+        return Err(invalid("Timer target unavailable"));
+    }
     crate::program::verify_zone_at_most(
         host,
         &item.target_session_id,

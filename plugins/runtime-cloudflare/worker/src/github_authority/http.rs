@@ -14,10 +14,14 @@ use super::service;
 const MAX_SETTINGS_BODY: usize = 1_048_576;
 
 struct KernelHost {
+    zone: String,
     kernel: Kernel,
 }
 
 impl AuthorityHost for KernelHost {
+    fn zone(&self) -> &str {
+        &self.zone
+    }
     fn call<'a>(
         &'a self,
         service: &'a str,
@@ -123,6 +127,7 @@ pub(crate) async fn dispatch_settings(
         return json_error(error);
     }
     let host = KernelHost {
+        zone: "root".into(),
         kernel: kernel.clone(),
     };
     let result = if req.method().as_ref() == "GET" {
@@ -172,9 +177,9 @@ struct UpstreamBody {
     #[serde(default)]
     expected_policy_revision: Option<u64>,
     #[serde(default)]
-    _owner: Option<String>,
+    owner: Option<String>,
     #[serde(default)]
-    _repo: Option<String>,
+    repo: Option<String>,
 }
 
 pub(crate) async fn dispatch_internal(
@@ -195,8 +200,8 @@ pub(crate) async fn dispatch_internal(
         Ok(value) => value,
         Err(error) => return json_error(error),
     };
-    let host = KernelHost {
-        kernel: kernel.clone(),
+    let Some(host) = internal_host(kernel,path,req)? else{
+        return json_error(AuthorityError::new(403,"github_disabled","Missing session"))
     };
     let result = dispatch_internal_action(&host, &db, path, input).await;
     match result {
@@ -273,6 +278,7 @@ async fn dispatch_internal_action(
         }
         "/internal/github/repo-identity" => {
             let body: RepoBody = decode(input)?;
+            service::authorize(host, Some((&body.owner, &body.repo)), false).await?;
             encode(service::repo_identity(host, db, &body.owner, &body.repo).await?)
         }
         "/internal/github/effective-policy" => {
@@ -286,6 +292,7 @@ async fn dispatch_internal_action(
                 db,
                 body.expected_generation,
                 body.expected_policy_revision,
+                body.owner.as_deref().zip(body.repo.as_deref()),
             )
             .await?;
             Ok(json!({
@@ -359,4 +366,14 @@ async fn desktop_hook(
     }
     payload["origin"] = json!(url.origin().ascii_serialization());
     super::hooks::sync(host, db, payload, Some(device)).await
+}
+
+fn internal_host(kernel:&Kernel,path:&str,req:&Request)->Result<Option<KernelHost>,KernelError>{
+    let zone=req.headers().get(crate::worker_app::CALLER_ZONE_HEADER).map_err(worker_failure)?;
+    let session=req.headers().get(crate::worker_app::CALLER_SESSION_HEADER).map_err(worker_failure)?;
+    if matches!(path,"/internal/github/api-request"|"/internal/github/upstream"|"/internal/github/sync-hook"|"/internal/github/repo-identity")
+        && (session.is_none_or(|id|id.is_empty())||zone.is_none()){
+        return Ok(None)
+    }
+    Ok(Some(KernelHost{zone:zone.unwrap_or_default(),kernel:kernel.clone()}))
 }

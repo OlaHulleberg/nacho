@@ -810,6 +810,17 @@ pub(crate) async fn bind_project<H: Host>(
     let Some(project_id) = project_id else {
         return;
     };
+    if zone_gate(
+        host,
+        target_session_id,
+        "workspaces.allowed_projects",
+        Some(&project_id),
+    )
+    .await
+    .is_err()
+    {
+        return;
+    }
     let req = json!({ "session_id": target_session_id, "project_id": project_id });
     let _ = host.call(services::PROJECTS, "bind_session", req).await;
 }
@@ -991,7 +1002,21 @@ pub(crate) async fn cleanup_sandbox(
     }
 }
 
-pub(crate) async fn resolve_runtime_id<H: Host>(
+pub(crate) async fn resolve_runtime_id(
+    host: &impl Host,
+    parent: Option<&str>,
+    explicit: Option<&str>,
+) -> Result<Option<String>, HostError> {
+    let result = select_runtime_id(host, parent, explicit).await?;
+    if let Some(id) = parent
+        && result.as_deref().is_none_or(|r| r == "local")
+    {
+        zone_gate(host, id, "runtime.allow_local", None).await?;
+    }
+    Ok(result)
+}
+
+async fn select_runtime_id<H: Host>(
     host: &H,
     parent_session_id: Option<&str>,
     explicit_runtime_id: Option<&str>,
@@ -1187,4 +1212,30 @@ pub(crate) async fn latest_summary<H: Host>(host: &H, session_id: &str) -> Optio
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .map(str::to_owned)
+}
+
+async fn zone_gate(
+    host: &impl Host,
+    id: &str,
+    spec: &str,
+    item: Option<&str>,
+) -> Result<(), HostError> {
+    let query = json!({"session_id":id,"spec_id":spec,"item":item});
+    match host.call(services::PERMISSIONS, "evaluate", query).await {
+        Ok(v) if v["allowed"] == true => return Ok(()),
+        Err(e)
+            if matches!(e.code.as_str(), "service_not_found" | "unknown_service")
+                || e.message
+                    .contains("service 'service.permissions' not found") =>
+        {
+            let meta = host
+                .call(services::SESSION, "get_session", json!({"id":id}))
+                .await?;
+            if meta["session"]["zone_id"] == "root" {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    Err(HostError::new("zone_forbidden", spec))
 }

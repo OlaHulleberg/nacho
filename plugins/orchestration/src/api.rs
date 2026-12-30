@@ -112,6 +112,10 @@ async fn dispatch_threads<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    let caller=input["caller_session_id"].as_str().map(str::to_owned);
+    if let Some(id)=caller.as_deref() && matches!(method,"read_thread"|"set_thread_archived"|"send_to_thread"|"wait_thread"){
+        threads::visible(host,id,input["thread_id"].as_str().unwrap_or_default()).await?;
+    }
     match method {
         "launch_thread" => encode(&threads::launch_thread(host, decode(input)?).await?),
         "_execute_thread_turn" => {
@@ -120,11 +124,16 @@ async fn dispatch_threads<H: Host>(
         }
         "list_threads" => {
             let req = serde_json::from_value(input).unwrap_or_default();
-            encode(&threads::list_threads(host, req).await?)
+            let mut list=threads::list_threads(host,req).await?;
+            if let Some(id)=caller{
+                let zone=threads::zone(host,&id).await?;
+                list.threads.retain(|entry|zone=="root"||entry.session.zone_id==zone);
+            }
+            encode(&list)
         }
         "read_thread" => encode(&threads::read_thread(host, decode(input)?).await?),
         "set_thread_archived" => encode(&threads::set_thread_archived(host, decode(input)?).await?),
-        "send_to_thread" => encode(&threads::send_to_thread(host, decode(input)?, None).await?),
+        "send_to_thread" => encode(&threads::send_to_thread(host, decode(input)?, caller).await?),
         "wait_thread" => encode(&threads::wait_thread(host, decode(input)?).await?),
         _ => Err(unknown(services::ORCHESTRATION, method)),
     }

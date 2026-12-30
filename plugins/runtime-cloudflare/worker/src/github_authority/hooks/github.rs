@@ -32,15 +32,18 @@ impl<H: AuthorityHost> Client<'_, H> {
             expected_generation: Some(change.expected_generation),
             expected_policy_revision: Some(change.expected_policy_revision),
         };
-        let res = service::api_request(self.host, self.db, req)
-            .await
-            .map_err(|error| {
-                if error.status == 409 {
-                    conflict()
-                } else {
-                    upstream(error.status)
-                }
-            })?;
+        let res = if !change.cleanup() {
+            service::api_request(self.host, self.db, req).await
+        } else {
+            service::authorized_request(self.host, self.db, req).await
+        }
+        .map_err(|error| {
+            if error.status == 409 {
+                conflict()
+            } else {
+                upstream(error.status)
+            }
+        })?;
         match res.status {
             204 => Ok(Value::Null),
             200 | 201 => {
@@ -104,6 +107,14 @@ pub(super) async fn sync(
             client.request("DELETE", &format!("/{id}"), None).await?;
         }
         return Ok(None);
+    }
+    if change.cleanup() {
+        if let Some(id) = id {
+            client
+                .request("PATCH", &format!("/{id}"), Some(json!({"active":false})))
+                .await?;
+        }
+        return Ok(id);
     }
     let mut body = json!({
         "config":{"url":url,"secret":hook.secret,"content_type":"json","insecure_ssl":"0"},

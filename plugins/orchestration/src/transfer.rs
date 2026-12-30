@@ -108,7 +108,7 @@ pub(crate) async fn record_launch(
         return Ok(());
     };
     let row = json!({"namespace":LAUNCHES,"key":target.id,
-        "value":{"caller":caller,"owner_created":owner.created_at_ms,"created":target.created_at_ms}});
+        "value":{"zone_id":target.zone_id,"caller":caller,"owner_created":owner.created_at_ms,"created":target.created_at_ms}});
     call_void(host, services::STORAGE, "kv_put", &row).await
 }
 
@@ -130,10 +130,13 @@ async fn authorize(host: &impl Host, caller: &str, peer: &str) -> Result<(), Hos
     let row = grant.value.unwrap_or_default();
     let launched = row["caller"] == caller && row["owner_created"] == owner.created_at_ms;
     let cloud = host.has_peer_threads();
-    if cloud && launched {
+    if cloud && launched && (owner.zone_id == "root" || row["zone_id"] == owner.zone_id) {
         return Ok(());
     }
     let target = session(host, peer).await?;
+    if owner.zone_id != "root" && owner.zone_id != target.zone_id {
+        return Err(denied());
+    }
     if target.is_subagent() {
         if target.parent_session_id.as_deref() != Some(caller) {
             return Err(denied());

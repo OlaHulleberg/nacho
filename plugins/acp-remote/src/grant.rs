@@ -5,7 +5,7 @@ use nacho_contracts::services;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::api::{find_harness, load_config, resolve_active_endpoint_opt};
+use crate::api::{find_harness, load_config, resolve_zoned_endpoint};
 use crate::host::{Host, HostError, decode};
 use crate::{models, updates};
 
@@ -66,13 +66,17 @@ pub(crate) async fn prepare<H: Host>(host: &H, input: Value) -> Result<Value, Ho
         result["catalog"] = json!(models::load_cached_catalog(host, &cfg.active_host_id, id).await);
         result["harness"] = json!(harness);
     }
+    let zone = grant_zone(host, &input).await?;
+    if zone != "root" && input["ephemeral"] == true {
+        return Err(unavailable());
+    }
     let force_refresh = input["force_refresh"] == true;
     result["endpoint"] = if input["ephemeral"] == true {
         json!(updates::resolve_warm_endpoint_no_wake(host, &cfg)
             .await
             .ok_or_else(unavailable)?)
     } else {
-        json!(resolve_active_endpoint_opt(host, &cfg, sid, force_refresh).await?)
+        json!(resolve_zoned_endpoint(host, &cfg, sid, force_refresh, &zone).await?)
     };
     Ok(result)
 }
@@ -175,4 +179,18 @@ pub(crate) fn redact(endpoint: &AcpHostEndpoint, mut error: HostError) -> HostEr
         }
     }
     error
+}
+
+pub(crate) async fn grant_zone(host: &impl Host, input: &Value) -> Result<String, HostError> {
+    if let Some(zone) = input["zone_id"].as_str() {
+        return Ok(zone.into());
+    }
+    let Some(id) = input["session_id"].as_str().filter(|id| !id.is_empty()) else {
+        return Ok("root".into());
+    };
+    let res: nacho_contracts::session::GetSessionRes = decode(
+        host.call(services::SESSION, "get_session", json!({"id":id}))
+            .await?,
+    )?;
+    res.session.map(|s| s.zone_id).ok_or_else(unavailable)
 }

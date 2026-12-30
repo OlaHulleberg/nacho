@@ -1381,7 +1381,8 @@ async fn post_steer(
 
 async fn cancel_session<H: Host>(host: &H, req: CancelSession) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, Some(&req.session_id)).await?;
+    let zone = crate::grant::grant_zone(host, &json!({"session_id":req.session_id})).await?;
+    let endpoint = resolve_zoned_endpoint(host, &cfg, Some(&req.session_id), false, &zone).await?;
     post_cancel(host, req, endpoint).await;
     Ok(Value::Null)
 }
@@ -1516,6 +1517,16 @@ pub(crate) async fn resolve_active_endpoint_opt<H: Host>(
     session_id: Option<&str>,
     force_refresh: bool,
 ) -> Result<AcpHostEndpoint, HostError> {
+    resolve_zoned_endpoint(host, cfg, session_id, force_refresh, "root").await
+}
+
+pub(crate) async fn resolve_zoned_endpoint(
+    host: &impl Host,
+    cfg: &AcpRemoteConfig,
+    session_id: Option<&str>,
+    force_refresh: bool,
+    zone: &str,
+) -> Result<AcpHostEndpoint, HostError> {
     if cfg.disabled_hosts.contains(&cfg.active_host_id) {
         return Err(HostError::new(
             "acp_host_paused",
@@ -1552,6 +1563,7 @@ pub(crate) async fn resolve_active_endpoint_opt<H: Host>(
         )
     })?;
     let req = EnsureAcpEndpointReq {
+        zone_id: zone.into(),
         session_id: session_id.unwrap_or_default().to_owned(),
         idle_timeout_secs: cfg.idle_timeout_secs,
         force_refresh,

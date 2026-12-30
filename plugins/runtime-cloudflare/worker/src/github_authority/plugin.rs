@@ -65,6 +65,7 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
 }
 
 pub struct GithubAuthorityPlugin {
+    state: Option<std::sync::Arc<worker::State>>,
     ui: bool,
     sql: worker::SqlStorage,
     env: worker::Env,
@@ -74,6 +75,7 @@ pub struct GithubAuthorityPlugin {
 impl GithubAuthorityPlugin {
     pub fn ui(sql: worker::SqlStorage, env: worker::Env) -> Self {
         Self {
+            state: None,
             ui: true,
             sql,
             env,
@@ -81,10 +83,11 @@ impl GithubAuthorityPlugin {
         }
     }
 
-    pub fn session(sql: worker::SqlStorage, env: worker::Env) -> Self {
+    pub fn session(state: std::sync::Arc<worker::State>, env: worker::Env) -> Self {
         Self {
             ui: false,
-            sql,
+            sql: state.storage().sql(),
+            state: Some(state),
             env,
             ctx: Mutex::new(None),
         }
@@ -111,7 +114,12 @@ fn ensure_caller(caller: &Caller) -> Result<(), KernelError> {
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn forward_session(env: &worker::Env, method: &str, input: Value) -> Result<Value, AuthorityError> {
+async fn forward_session(
+    caller: Option<&nacho_contracts::session::SessionMeta>,
+    env: &worker::Env,
+    method: &str,
+    input: Value,
+) -> Result<Value, AuthorityError> {
     let path = match method {
         "connect" => "/internal/github/connect",
         "device_start" => "/internal/github/device-start",
@@ -137,7 +145,7 @@ async fn forward_session(env: &worker::Env, method: &str, input: Value) -> Resul
             ));
         }
     };
-    let response = ui_call(env, path, input).await?;
+    let response = ui_call(env, caller, path, input).await?;
     if response.status >= 400 {
         return Err(error_from_response(response.status, &response.value));
     }
@@ -265,7 +273,21 @@ impl PluginInstance for GithubAuthorityPlugin {
                 }
                 result
             } else {
-                forward_session(&self.env, method, value)
+                let caller = self
+                    .state
+                    .as_ref()
+                    .and_then(|state| crate::peer_threads::authority(state, &self.env).ok());
+                if !matches!(
+                    method,
+                    "account_status" | "runtime_auth" | "api_request" | "sync_hook"
+                ) && !caller.as_ref().is_some_and(|c| c.zone_id == "root")
+                {
+                    return Err(KernelError::plugin(
+                        "zone_forbidden",
+                        "Settings require root",
+                    ));
+                }
+                forward_session(caller.as_ref(), &self.env, method, value)
                     .await
                     .map_err(kernel_error)?
             };

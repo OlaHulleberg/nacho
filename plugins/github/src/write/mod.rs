@@ -153,10 +153,11 @@ pub(crate) async fn submit_tool<H: Host>(
     invocation: Option<ToolInvocation>,
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
+    crate::tools::check(host, session_id, tool_name, &arguments, true).await?;
     let cfg = client::require_config(host).await?;
     let invocation = invocation.unwrap_or_default();
     let prepared = prepare::prepare(host, &cfg, session_id, tool_name, arguments).await?;
-    let access = policy::for_op(host, &cfg, &prepared.op).await?;
+    let access = policy::for_op(host, &cfg, &prepared.op, session_id).await?;
     let (root_session_id, thread_title) = session_display(host, session_id).await;
     check_listener_scope(&prepared.op, &root_session_id, session_id)?;
     let authorization = if requires_program_approval(&prepared.op) {
@@ -233,9 +234,13 @@ pub(crate) async fn direct<H: Host>(
     method: &str,
     input: Value,
 ) -> Result<Value, HostError> {
+    let session = input["session_id"].as_str().unwrap_or_default();
+    if !crate::tools::check(host, session, method, &input, true).await? {
+        return Err(HostError::new("approval_required", "Approval required"));
+    }
     prepare::validate_direct(method, &input)?;
     let cfg = client::require_config(host).await?;
-    let access = policy::direct(host, &cfg, method, &input).await?;
+    let access = policy::direct(host, &cfg, method, &input, session).await?;
     if access != GithubCloudWritePolicy::FullAccess {
         return Err(HostError::new(
             "approval_required",
@@ -320,7 +325,7 @@ async fn prepare_dispatch_config<H: Host>(
             return Ok(Err(result));
         }
     };
-    match policy::for_op(host, &cfg, &request.op).await {
+    match policy::for_op(host, &cfg, &request.op, &request.session_id).await {
         Ok(access) => Ok(Ok((request, cfg, access))),
         Err(error) => Ok(Err(fail_pending_request(
             host,

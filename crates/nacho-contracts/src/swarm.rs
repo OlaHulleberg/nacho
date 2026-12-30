@@ -40,6 +40,8 @@ pub struct SwarmMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmBoard {
+    #[serde(default = "crate::session::default_zone_id")]
+    pub zone_id: String,
     pub board_id: String,
     pub title: String,
     pub coordinator_session_id: String,

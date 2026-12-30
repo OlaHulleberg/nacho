@@ -42,6 +42,8 @@ pub struct TitleActivityRes {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
+    #[serde(default = "crate::session::default_zone_id")]
+    pub zone_id: String,
     pub id: String,
     pub title: String,
     #[serde(default)]
@@ -81,6 +83,8 @@ pub struct SessionEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateSessionReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<String>,
     pub id: String,
     #[serde(default)]
     pub title: String,
@@ -88,6 +92,8 @@ pub struct CreateSessionReq {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateChildSessionReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_id: Option<String>,
     pub id: String,
     #[serde(default)]
     pub title: String,
@@ -251,4 +257,10 @@ pub struct SessionHydrateBeforeRes {
     pub hydrated: bool,
     pub floor_seq: u64,
     pub head_seq: u64,
+}
+
+pub const ROOT_ZONE_ID: &str = crate::permissions::ROOT_ZONE_ID;
+
+pub fn default_zone_id() -> String {
+    ROOT_ZONE_ID.to_owned()
 }

@@ -233,6 +233,12 @@ impl Db {
 impl Db {
     fn migrate_invocations(&self) -> Result<()> {
         let columns = self.rows("PRAGMA table_info(git_invocation)", vec![])?;
+        if !columns.iter().any(|r| r["name"] == "zone_id") {
+            self.exec(
+                "ALTER TABLE git_invocation ADD COLUMN zone_id TEXT NOT NULL DEFAULT 'root'",
+                vec![],
+            )?;
+        }
         for name in ["credential_generation", "policy_revision"] {
             if !columns.iter().any(|row| row["name"] == name) {
                 self.exec(

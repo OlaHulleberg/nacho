@@ -339,10 +339,16 @@ pub(crate) async fn kill_member<H: Host>(
     })
 }
 
-pub(crate) async fn list_boards<H: Host>(host: &H) -> Result<ListSwarmsRes, HostError> {
-    Ok(ListSwarmsRes {
-        boards: store::list_boards(host).await?,
-    })
+pub(crate) async fn list_boards<H: Host>(
+    host: &H,
+    caller: Option<&str>,
+) -> Result<ListSwarmsRes, HostError> {
+    let mut boards = store::list_boards(host).await?;
+    if let Some(id) = caller {
+        let zone = session_zone(host, id).await?;
+        boards.retain(|b| zone == "root" || zone == b.zone_id);
+    }
+    Ok(ListSwarmsRes { boards })
 }
 
 #[cfg(feature = "native")]
@@ -526,6 +532,7 @@ async fn ensure_board<H: Host>(
         last_post_seq: None,
     };
     let board = SwarmBoard {
+        zone_id: session_zone(host, session_id).await?,
         board_id: board_id.clone(),
         title: default_title.to_owned(),
         coordinator_session_id: session_id.to_owned(),
@@ -537,7 +544,33 @@ async fn ensure_board<H: Host>(
     Ok(board)
 }
 
+async fn session_zone(host: &impl Host, id: &str) -> Result<String, HostError> {
+    let res: nacho_contracts::session::GetSessionRes = call_json(
+        host,
+        services::SESSION,
+        "get_session",
+        &serde_json::json!({"id":id}),
+    )
+    .await?;
+    res.session
+        .map(|s| s.zone_id)
+        .ok_or_else(|| HostError::new("thread_not_found", "Unknown thread"))
+}
+
 async fn resolve_board_optional<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+    board_id: Option<&str>,
+) -> Result<Option<SwarmBoard>, HostError> {
+    let board = find_board(host, session_id, board_id).await?;
+    if let Some(id) = session_id {
+        let zone = session_zone(host, id).await?;
+        return Ok(board.filter(|b| zone == "root" || zone == b.zone_id));
+    }
+    Ok(board)
+}
+
+async fn find_board<H: Host>(
     host: &H,
     session_id: Option<&str>,
     board_id: Option<&str>,
@@ -578,6 +611,7 @@ async fn create_worker<H: Host>(
 ) -> Result<(SwarmMember, u64), HostError> {
     let child_id = format!("{}-{}", board.board_id, spec.name);
     let create = CreateChildSessionReq {
+        zone_id: Some(board.zone_id.clone()),
         id: child_id.clone(),
         title: format!("@{} · {}", spec.name, board.title),
         parent_session_id: request.session_id.clone(),

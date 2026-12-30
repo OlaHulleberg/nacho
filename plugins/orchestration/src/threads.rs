@@ -106,8 +106,19 @@ struct LaunchPlan {
 
 pub(crate) async fn launch_thread<H: Host>(
     host: &H,
-    request: LaunchThreadReq,
+    mut request: LaunchThreadReq,
 ) -> Result<LaunchThreadRes, HostError> {
+    let caller = match request.caller_session_id.as_deref() {
+        Some(id) => zone(host, id).await?,
+        None => "root".into(),
+    };
+    let target = request.zone_id.get_or_insert_with(|| caller.clone());
+    if caller != "root" && &caller != target {
+        return Err(HostError::new(
+            "zone_forbidden",
+            "Cannot launch across zones",
+        ));
+    }
     let title = request.title.trim().to_owned();
     if title.is_empty() {
         return Err(HostError::new("invalid_title", "title must not be empty"));
@@ -118,6 +129,13 @@ pub(crate) async fn launch_thread<H: Host>(
         request.runtime_id.as_deref(),
     )
     .await?;
+    let project = resolved_project_id(
+        host,
+        request.caller_session_id.as_deref(),
+        request.project_id.as_deref(),
+    )
+    .await;
+    check_launch(host, target, runtime_id.as_deref(), project.as_deref()).await?;
     let message = request
         .message
         .as_deref()
@@ -155,6 +173,7 @@ async fn launch_peer_thread<H: Host>(
     )
     .await;
     let peer_req = PeerLaunchReq {
+        zone_id: request.zone_id,
         agent: agent_source(host, request.caller_session_id.as_deref(), &plan.id).await,
         thread_id: plan.id,
         title: plan.title,
@@ -189,6 +208,7 @@ async fn launch_local_thread<H: Host>(
         host.require_spawn()?;
     }
     let create = CreateSessionReq {
+        zone_id: request.zone_id,
         id: plan.id.clone(),
         title: plan.title,
     };
@@ -668,4 +688,53 @@ async fn resolve_thread_model<H: Host>(
         return Ok(resolved);
     }
     runtime::resolve_target(host, turn.caller_session_id.as_deref(), spec).await
+}
+
+pub(crate) async fn zone(host: &impl Host, id: &str) -> Result<String, HostError> {
+    lookup_local_session(host, id)
+        .await?
+        .map(|s| s.zone_id)
+        .ok_or_else(|| HostError::new("thread_not_found", "Thread not found"))
+}
+
+pub(crate) async fn visible(host: &impl Host, caller: &str, target: &str) -> Result<(), HostError> {
+    let from = zone(host, caller).await?;
+    if from == "root" || host.has_peer_threads()
+        || lookup_local_session(host, target)
+            .await?
+            .is_some_and(|s| s.zone_id == from)
+    {
+        return Ok(());
+    }
+    Err(HostError::new("thread_not_found", "Thread not found"))
+}
+
+async fn check_launch(
+    host: &impl Host,
+    zone: &str,
+    runtime: Option<&str>,
+    project: Option<&str>,
+) -> Result<(), HostError> {
+    if zone == "root" {
+        return Ok(());
+    }
+    for (key, item) in [
+        ("runtime.allow_local", None),
+        ("workspaces.allowed_projects", project),
+    ] {
+        if (key == "runtime.allow_local" && runtime.is_some_and(|r| r != "local"))
+            || (key == "workspaces.allowed_projects" && project.is_none())
+        {
+            continue;
+        }
+        let query = json!({"zone_id":zone,"spec_id":key,"item":item});
+        if !host
+            .call(services::PERMISSIONS, "evaluate", query)
+            .await
+            .is_ok_and(|v| v["allowed"] == true)
+        {
+            return Err(HostError::new("zone_forbidden", key));
+        }
+    }
+    Ok(())
 }

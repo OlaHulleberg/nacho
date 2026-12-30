@@ -5,6 +5,8 @@ use serde_json::{Value, json};
 
 #[derive(Deserialize, Serialize)]
 pub(super) struct Thread {
+    #[serde(default = "nacho_contracts::session::default_zone_id")]
+    pub zone_id: String,
     pub session_id: String,
     pub title: String,
     pub title_source: TitleSource,
@@ -34,7 +36,8 @@ fn priority(source: TitleSource) -> u8 {
 
 impl Thread {
     pub fn valid(&self) -> bool {
-        valid_key(&self.session_id)
+        nacho_contracts::permissions::valid_zone_id(&self.zone_id)
+            && valid_key(&self.session_id)
             && valid_key(&self.runtime_id)
             && self.title.len() <= 4096
             && !self.title.contains('\0')
@@ -103,15 +106,16 @@ impl Db {
         let source = json!(t.title_source);
         let kind = json!(t.kind);
         self.rows(
-            "INSERT INTO threads(session_id,title,title_source,kind,parent_session_id,forked_from_seq,
+            "INSERT INTO threads(zone_id,session_id,title,title_source,kind,parent_session_id,forked_from_seq,
             runtime_id,project_id,model_json,last_seq,archived,deleted,created_at_ms,updated_at_ms,rev)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             ON CONFLICT(session_id) DO UPDATE SET title=excluded.title,title_source=excluded.title_source,
             kind=excluded.kind,parent_session_id=excluded.parent_session_id,forked_from_seq=excluded.forked_from_seq,
             runtime_id=excluded.runtime_id,project_id=excluded.project_id,model_json=excluded.model_json,
             last_seq=excluded.last_seq,archived=excluded.archived,deleted=excluded.deleted,
             created_at_ms=excluded.created_at_ms,updated_at_ms=excluded.updated_at_ms,rev=excluded.rev",
             vec![
+                t.zone_id.as_str().into(),
                 t.session_id.as_str().into(),
                 t.title.as_str().into(),
                 source.as_str().ok_or(STORAGE)?.into(),
@@ -161,6 +165,10 @@ impl Db {
             flag(&mut row, "archived");
             flag(&mut row, "deleted");
             let old: Thread = serde_json::from_value(row).map_err(|_| STORAGE)?;
+            if next.deleted && !has_meta{next.zone_id.clone_from(&old.zone_id)}
+            if old.zone_id != next.zone_id {
+                return Err(INVALID);
+            }
             if body.is_some() {
                 next.preserve_context(&old, has_meta);
                 if next.last_seq < old.last_seq {
@@ -209,14 +217,14 @@ impl Db {
         Ok(())
     }
 
-    pub fn get_thread(&self, session_id: &str) -> Result<Value> {
+    pub fn get_thread(&self, session_id: &str, zone: &str) -> Result<Value> {
         if !valid_key(session_id) {
             return Err(INVALID);
         }
         let Some(mut row) = self
             .rows(
-                "SELECT * FROM threads WHERE session_id=? AND deleted=0",
-                vec![session_id.into()],
+                "SELECT * FROM threads WHERE session_id=? AND deleted=0 AND (?='root' OR zone_id=?)",
+                vec![session_id.into(),zone.into(),zone.into()],
             )?
             .pop()
         else {
@@ -232,18 +240,20 @@ impl Db {
         query: Option<&str>,
         limit: usize,
         include_subagents: bool,
-        now: i64,
+        zone: &str,
     ) -> Result<Value> {
-        let active: std::collections::BTreeSet<String> =
-            self.active_sessions(now)?.into_iter().collect();
+        let active: std::collections::BTreeSet<String> = self
+            .active_sessions(super::edge::now(), zone)?
+            .into_iter()
+            .collect();
         let needle = query
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_lowercase);
         let max = limit.clamp(1, nacho_orchestration::limits::LIST_THREADS_MAX_LIMIT);
         let rows = self.rows(
-            "SELECT * FROM threads WHERE deleted=0 ORDER BY updated_at_ms DESC",
-            vec![],
+            "SELECT * FROM threads WHERE deleted=0 AND (?='root' OR zone_id=?) ORDER BY updated_at_ms DESC",
+            vec![zone.into(),zone.into()],
         )?;
         let mut threads = Vec::new();
         for mut row in rows {
@@ -262,7 +272,7 @@ impl Db {
             let running = active.contains(&thread.session_id);
             threads.push(json!({
                 "session": {
-                    "id": thread.session_id,
+                    "id": thread.session_id, "zone_id":thread.zone_id,
                     "title": thread.title,
                     "title_source": thread.title_source,
                     "parent_session_id": thread.parent_session_id,
@@ -281,7 +291,7 @@ impl Db {
         Ok(json!({ "threads": threads }))
     }
 
-    pub fn search(&self, input: &str) -> Result<Value> {
+    pub fn search(&self, input: &str, zone: &str) -> Result<Value> {
         let query = input
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty())
@@ -293,11 +303,11 @@ impl Db {
             return Ok(json!({"items":[]}));
         }
         let mut items = self.rows(
-            "SELECT t.session_id,t.title,snippet(thread_fts,-1,'','','…',24) AS snippet,
+            "SELECT t.zone_id,t.session_id,t.title,snippet(thread_fts,-1,'','','…',24) AS snippet,
             t.updated_at_ms,t.archived,t.project_id FROM thread_fts JOIN threads t
             ON t.rowid=thread_fts.rowid AND t.session_id=thread_fts.session_id
-            WHERE thread_fts MATCH ? AND t.deleted=0 ORDER BY rank,t.updated_at_ms DESC LIMIT 50",
-            vec![query.into()],
+            WHERE thread_fts MATCH ? AND t.deleted=0 AND (?='root' OR t.zone_id=?) ORDER BY rank,t.updated_at_ms DESC LIMIT 50",
+            vec![query.into(),zone.into(),zone.into()],
         )?;
         for item in &mut items {
             flag(item, "archived");

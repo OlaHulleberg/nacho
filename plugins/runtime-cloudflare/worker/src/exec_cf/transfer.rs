@@ -214,7 +214,7 @@ impl CfExecRouterPlugin {
         }
         let mut body = json!({"session_id":target,"path":path,"object":object});
         match sandbox_service(self, target)? {
-            "service.sandbox.cloudflare" => container_cf::import_file(&self.env, target, body)
+            "service.sandbox.cloudflare" => container_cf::import_file(&self.env,&self.broker.sql(), target, body)
                 .await
                 .map_err(|e| plugin_err("import_failed", e)),
             service => {
@@ -255,7 +255,8 @@ pub(super) async fn run(
     plugin.authorize_transfer(&req, false).await?;
     let t = &req.transfer;
     let peer = &t.thread_id;
-    let row = crate::account::get_thread(&plugin.env, peer).await;
+    let caller=plugin.session(&req.caller).await?.ok_or_else(denied)?;
+    let row = crate::account::scoped_thread(&plugin.env, peer,Some(&caller)).await;
     check_account_thread(peer, row.as_ref())?;
     let mut body = json!({"caller":req.caller,"transfer":t});
     let bucket = plugin.env.bucket("NACHO_STORAGE").map_err(|_| denied())?;
