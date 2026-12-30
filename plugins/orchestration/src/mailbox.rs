@@ -137,7 +137,7 @@ fn page(inbox: ChannelInboxRes, args: &ReadArgs) -> ReadMailboxRes {
     for entry in inbox.entries {
         let m = entry.message;
         let mut mail = Message {
-            agent: (m.author_id != "user").then_some(AgentSource {
+            agent: (!matches!(m.author_id.as_str(), "user" | "system")).then_some(AgentSource {
                 session_id: m.author_id,
                 title: m.author_label,
             }),

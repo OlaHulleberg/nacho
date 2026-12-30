@@ -14,6 +14,10 @@ pub async fn mount(h: &impl Host) -> Result<(), HostError> {
     }
     Ok(())
 }
+#[cfg(feature = "native")]
+pub async fn unmount(h: &impl Host) {
+    let _ = call_void(h, SHELL, "unregister_plugin", &json!({"plugin_id": ID})).await;
+}
 pub async fn on_event(h: &impl Host, _: &str, _: Value) {
     for slot in ["channels_stage", "sidebar_top"] {
         let _ = h

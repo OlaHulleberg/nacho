@@ -232,7 +232,7 @@ pub(crate) async fn status<H: Host>(
     )
     .await?;
     board.next_seq = data.channel.next_seq;
-    let message_count = (board.next_seq - 1) as usize;
+    let message_count = board.next_seq.saturating_sub(1) as usize;
     if !request.full {
         cap_briefs(&mut board, &mut SwarmReadPage::default());
     }

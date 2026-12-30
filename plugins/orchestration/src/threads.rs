@@ -781,7 +781,6 @@ async fn queue_dm(
     body: &str,
     caller: Option<String>,
 ) -> Result<SendThreadRes, HostError> {
-    let caller = caller.filter(|sender| sender != id);
     h.call(
         services::CHANNELS,
         "dm",

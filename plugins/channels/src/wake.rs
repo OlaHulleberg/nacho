@@ -110,9 +110,13 @@ pub async fn change(h: &impl Host, a: &Actor, op: &str) -> Result<Value> {
                 if !can_access_zone(&a.zone, &c.zone_id) {
                     return Err(missing());
                 }
-                if member(h, id, &a.id).await?.is_some_and(|m| {
-                    m.state == MemberState::Joined && m.last_read_seq + 1 < c.next_seq
-                }) {
+                let has_unread = match member(h, id, &a.id).await? {
+                    Some(m) if m.state == MemberState::Joined => {
+                        crate::messages::unread(h, &c, &m).await? > 0
+                    }
+                    _ => false,
+                };
+                if has_unread {
                     next["source"] = next["pending"].clone();
                     next["claimed"] = json!(h.now());
                 } else {

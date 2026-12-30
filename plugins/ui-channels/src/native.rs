@@ -98,7 +98,14 @@ impl PluginInstance for UiChannelsNativePlugin {
 
     fn unmount<'a>(&'a self) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
-            *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
+            let ctx = self
+                .ctx
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(ctx) = ctx {
+                api::unmount(&ContextHost { ctx }).await;
+            }
             Ok(())
         })
     }

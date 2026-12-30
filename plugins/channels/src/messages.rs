@@ -32,8 +32,8 @@ pub async fn summaries(h: &impl Host, a: &Actor, r: ChannelListReq) -> Result<Ch
     }
     Ok(ChannelListRes { channels })
 }
-async fn unread(h: &impl Host, c: &Channel, m: &ChannelMember) -> Result<u64> {
-    let mut count = (c.next_seq - 1).saturating_sub(m.last_read_seq);
+pub async fn unread(h: &impl Host, c: &Channel, m: &ChannelMember) -> Result<u64> {
+    let mut count = c.next_seq.saturating_sub(1).saturating_sub(m.last_read_seq);
     let mut cursor = m.last_read_seq;
     while cursor < m.last_post_seq.unwrap_or_default() {
         let rows = page(h, &c.id, cursor, 500).await?;
@@ -172,13 +172,25 @@ pub async fn dm(h: &impl Host, a: &Actor, r: ChannelDmReq) -> Result<ChannelPost
 }
 
 async fn send_dm(h: &impl Host, a: &Actor, r: ChannelDmReq) -> Result<ChannelPostRes> {
-    if r.body.trim().is_empty() || r.principal_id.trim() == a.id {
+    let target = r.principal_id.trim();
+    if r.body.trim().is_empty() || target == a.id && a.caller != CallerKind::Orchestration {
         return Err(denied());
     }
-    let c = crate::members::direct(h, a, r.principal_id.trim()).await?;
+    let sender = if target == a.id {
+        Actor {
+            id: "system".into(),
+            label: Some("System".into()),
+            all: false,
+            swarm: false,
+            ..a.clone()
+        }
+    } else {
+        a.clone()
+    };
+    let c = crate::members::direct(h, &sender, target).await?;
     append(
         h,
-        a,
+        &sender,
         ChannelPostReq {
             channel_id: c.id,
             body: r.body,
@@ -353,6 +365,10 @@ pub async fn import_swarm(h: &impl Host, a: &Actor, v: &Value) -> Result<Value> 
 pub async fn migrate(h: &impl Host, a: &Actor, v: &Value) -> Result<Value> {
     if let Some(rows) = v["messages"].as_array() {
         for (i, row) in rows.iter().enumerate() {
+            let body = text(row, "message");
+            if body.is_empty() {
+                continue;
+            }
             let agent = &row["agent"];
             let sender = Actor {
                 id: agent["session_id"]
@@ -365,13 +381,14 @@ pub async fn migrate(h: &impl Host, a: &Actor, v: &Value) -> Result<Value> {
                 label: agent["title"].as_str().map(String::from),
                 all: false,
                 swarm: false,
+                caller: CallerKind::Other,
             };
             send_dm(
                 h,
                 &sender,
                 ChannelDmReq {
                     principal_id: a.id.clone(),
-                    body: text(row, "message").into(),
+                    body: body.into(),
                     idempotency_key: Some(format!("legacy:{}:{i}", a.id)),
                 },
             )

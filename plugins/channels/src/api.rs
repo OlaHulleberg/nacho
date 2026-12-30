@@ -62,10 +62,15 @@ pub async fn execute(
     {
         return Ok(Value::Null);
     }
-    input["legacy"] = get(h, "orchestration_mailbox", &a.id)
+    let legacy = get(h, "orchestration_mailbox", &a.id)
         .await?
         .unwrap_or(Value::Null);
-    let out = crate::scopes::route(h, a, method, input).await?;
+    let out = if legacy.is_null() {
+        Value::Null
+    } else {
+        input["legacy"] = legacy;
+        crate::scopes::route(h, a, method, input).await?
+    };
     cas(h, "channels_migrated", &key, None, true).await?;
     Ok(out)
 }

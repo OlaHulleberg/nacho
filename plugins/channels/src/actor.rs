@@ -1,7 +1,14 @@
 use crate::{host::*, store::*};
 use nacho_contracts::{channels::can_access_zone, services, session::ROOT_ZONE_ID};
 use serde_json::{Value, json};
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerKind {
+    #[default]
+    Other,
+    Orchestration,
+}
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Actor {
     pub id: String,
     pub zone: String,
@@ -9,6 +16,8 @@ pub struct Actor {
     pub label: Option<String>,
     pub all: bool,
     pub swarm: bool,
+    #[serde(default)]
+    pub caller: CallerKind,
 }
 pub fn text<'a>(v: &'a Value, k: &str) -> &'a str {
     v[k].as_str().unwrap_or_default().trim()
@@ -61,6 +70,11 @@ fn external_zone(id: &str) -> Option<&str> {
 async fn identity(h: &impl Host, caller: Option<&str>, v: &Value) -> Result<Actor> {
     let sid = text(v, "session_id");
     let swarm = caller == Some("nacho.swarm");
+    let kind = if caller == Some("nacho.orchestration") {
+        CallerKind::Orchestration
+    } else {
+        CallerKind::Other
+    };
     let (id, zone, label) = match caller {
         None | Some("nacho.ui.channels") => ("user".into(), "root".into(), None),
         Some("nacho.orchestration" | "nacho.swarm") if v["session_id"].is_null() => {
@@ -91,6 +105,7 @@ async fn identity(h: &impl Host, caller: Option<&str>, v: &Value) -> Result<Acto
         label,
         all: false,
         swarm,
+        caller: kind,
     })
 }
 pub async fn resolve(

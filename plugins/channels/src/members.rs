@@ -166,7 +166,7 @@ async fn add(
             handle: handle.clone(),
             role,
             joined_at_ms: h.now(),
-            last_read_seq: c.next_seq - 1,
+            last_read_seq: c.next_seq.saturating_sub(1),
             ..Default::default()
         })
     })

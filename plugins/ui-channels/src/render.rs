@@ -168,7 +168,9 @@ fn listing(zones: &[String], channels: &[ChannelSummary], mobile: bool) -> UiNod
 }
 fn message(m: ChannelMessage) -> UiNode {
     let name = m.author_label.as_ref().unwrap_or(&m.author_id);
-    let author = if m.author_id == "user" || m.author_id.starts_with("ext:") {
+    let author = if matches!(m.author_id.as_str(), "user" | "system")
+        || m.author_id.starts_with("ext:")
+    {
         text(name)
     } else {
         btn(
