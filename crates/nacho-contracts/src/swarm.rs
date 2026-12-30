@@ -23,6 +23,7 @@ pub struct SwarmMember {
     #[serde(default)]
     pub runtime_id: Option<String>,
     pub brief: String,
+    #[serde(default)]
     pub last_read_seq: u64,
     #[serde(default)]
     pub last_post_seq: Option<u64>,
@@ -40,12 +41,15 @@ pub struct SwarmMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwarmBoard {
+    #[serde(default)]
+    pub channel_id: String,
     #[serde(default = "crate::session::default_zone_id")]
     pub zone_id: String,
     pub board_id: String,
     pub title: String,
     pub coordinator_session_id: String,
     pub members: Vec<SwarmMember>,
+    #[serde(default)]
     pub next_seq: u64,
 }
 

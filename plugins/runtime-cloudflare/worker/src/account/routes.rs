@@ -248,6 +248,7 @@ pub(super) fn resolve_device(db: &Db, req: &Request) -> Result<String> {
 fn internal_notify(state: &State, method: &str, path: &str) -> Option<Value> {
     let frame = match (method, path) {
         ("POST", "/internal/pool/notify") => json!({"type":"pool_changed"}),
+        ("POST","/internal/notify/channels-updated")=>json!({"type":nacho_contracts::topics::CHANNELS_UPDATED}),
         ("POST", "/internal/notify/github-settings") => {
             json!({"type":"settings_changed","integration":"github"})
         }

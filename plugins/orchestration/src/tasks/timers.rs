@@ -53,6 +53,17 @@ pub(crate) async fn restore(host: &impl Host) {
     }
 }
 
+pub(crate) async fn channel(host: &impl Host, id: &str) {
+    arm(
+        host,
+        format!("channel-wake:{id}"),
+        WAKE,
+        10_000,
+        json!({"channel_session":id}),
+    )
+    .await;
+}
+
 pub(crate) async fn reconcile(host: &impl Host) {
     arm(
         host,
@@ -99,6 +110,7 @@ pub(crate) async fn handle(host: &impl Host, topic: &str, value: &Value) -> bool
                 reconcile(host).await;
             }
         }
+        WAKE if value["channel_session"].is_string() => check_channel(host, value).await,
         WAKE => {
             if let Some(parent) = value["parent"].as_str()
                 && !matches!(store::load_pending_wakeups(host,parent).await,Ok(entries) if entries.is_empty())
@@ -116,4 +128,12 @@ pub(crate) async fn handle(host: &impl Host, topic: &str, value: &Value) -> bool
         _ => return false,
     }
     true
+}
+
+async fn check_channel(host: &impl Host, value: &Value) {
+    let id = value["channel_session"].as_str().unwrap_or_default();
+    fired(host, &format!("channel-wake:{id}"), value).await;
+    if mailbox::recover(host, id).await.unwrap_or(false) {
+        channel(host, id).await;
+    }
 }

@@ -297,14 +297,17 @@ impl CfPeerThreads {
             .map_err(|err| KernelError::Serialization(err.to_string()))
     }
 
-    async fn read_owner(&self, id: &str) -> Result<String, KernelError> {
+    pub(crate) async fn read_owner(&self, id: &str) -> Result<String, KernelError> {
         let mut owner = id.to_owned();
         for _ in 0..16 {
-            if !owner.starts_with("sub-") {
+            if !owner.starts_with("sub-") && !owner.starts_with("swarm-") {
                 return Ok(owner);
             }
-            let row = account::scoped_thread(&self.env, &owner,Some(&authority(&self.state,&self.env)?))
-                .await
+            let row = if crate::storage_do::read_kv::<String>(&self.state.storage().sql(),"zone_hub","zone_id")?.is_some(){
+                account::get_thread(&self.env,&owner).await
+            }else{
+                account::scoped_thread(&self.env, &owner,Some(&authority(&self.state,&self.env)?)).await
+            }
                 .ok_or_else(|| {
                     KernelError::plugin(
                         "thread_not_found",
@@ -579,6 +582,7 @@ pub(crate) async fn dispatch_internal(
 ) -> Result<Response, KernelError> {
     let text = req.text().await.map_err(worker_failure)?;
     let outcome = match path {
+        "/internal/orchestration/channel-wake"=>channel_wake(ctx,req,&text).await,
         "/internal/orchestration/launch" => {
             let body: PeerLaunchBody = serde_json::from_str(&text)
                 .map_err(|err| KernelError::Serialization(err.to_string()))?;
@@ -624,7 +628,7 @@ pub(crate) fn error_json(error: KernelError) -> Result<Response, KernelError> {
     let (status, code, message) = match error {
         KernelError::Plugin { code, message } => {
             let status = match code.as_str() {
-                "thread_not_found" => 404,
+                "thread_not_found"|"channel_not_found" => 404,
                 "turn_busy" | "session_busy" | "archive_conflict" => 409,
                 "invalid_title" | "invalid_message" | "invalid_request" => 400,
                 _ => 500,
@@ -693,6 +697,7 @@ fn build_turn_req(
     agent: Option<AgentSource>,
 ) -> RunTurnReq {
     RunTurnReq {
+        channel_notice: None,
         queue_if_busy: false,
         automation: None,
         agent,
@@ -867,27 +872,6 @@ async fn resolve_send_model(
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn post_mail(kernel: &Kernel, body: &PeerSendBody) -> Result<Option<String>, KernelError> {
-    let mail = json!({
-        "thread_id": body.thread_id,
-        "agent": body.agent,
-        "message": body.message,
-    });
-    kernel
-        .call_service(services::ORCHESTRATION, "_post_mail", Payload::json(&mail)?)
-        .await?
-        .parse_json()
-}
-
-#[cfg(target_arch = "wasm32")]
-async fn claim_mailbox_wake(kernel: &Kernel, id: &str) -> Result<Option<String>, KernelError> {
-    kernel
-        .call_service(services::ORCHESTRATION, "_claim_mailbox_wake", Payload::json(&id)?)
-        .await?
-        .parse_json()
-}
-
-#[cfg(target_arch = "wasm32")]
 async fn session_exists(kernel: &Kernel, id: &str) -> Result<bool, KernelError> {
     let req = GetSessionReq { id: id.to_owned() };
     let found: GetSessionRes = kernel
@@ -916,22 +900,14 @@ async fn handle_send(
     let direct_input = body.agent.is_none()
         && body.mode == ThreadSendMode::Auto
         && !ctx.turns.turn_status(ctx.kernel, &body.thread_id).await?.running;
-    if !direct_input
-        && (post_mail(ctx.kernel, &body).await?.is_none()
-            || ctx.turns.turn_status(ctx.kernel, &body.thread_id).await?.running)
-    {
+    if !direct_input{
+        if body.agent.is_some(){return Err(KernelError::plugin("invalid_request","Use channels for agent delivery"))}
+        ctx.kernel.call_service(services::CHANNELS,"dm",Payload::json(&json!({"principal_id":body.thread_id,"body":body.message}))?).await?;
         return Ok(json!(response));
     }
     let sql = ctx.state.storage().sql();
     let (model_config, context_window) = resolve_send_model(&sql, ctx.kernel, &body).await?;
-    let prompt = if direct_input {
-        body.message
-    } else {
-        let Some(reminder) = claim_mailbox_wake(ctx.kernel, &body.thread_id).await? else {
-            return Ok(json!(response));
-        };
-        reminder
-    };
+    let prompt=body.message;
     let mut turn_req = build_turn_req(
         &body.thread_id,
         prompt,
@@ -940,20 +916,7 @@ async fn handle_send(
         body.agent,
     );
     turn_req.automation = body.automation;
-    match ctx.turns.start_detached_turn(ctx.kernel, &body.thread_id, turn_req).await {
-        Err(KernelError::Plugin { code, .. })
-            if !direct_input && matches!(code.as_str(), "turn_busy" | "session_busy") =>
-        {
-            ctx.kernel
-                .call_service(
-                    services::ORCHESTRATION,
-                    "_rearm_mailbox_wake",
-                    Payload::json(&body.thread_id)?,
-                )
-                .await?;
-        }
-        result => result?,
-    }
+    ctx.turns.start_detached_turn(ctx.kernel,&body.thread_id,turn_req).await?;
     Ok(json!(response))
 }
 
@@ -1073,4 +1036,18 @@ pub(crate) fn authority(state: &State, env: &Env) -> Result<SessionMeta, KernelE
         })
         .and_then(|id| turns::session_meta(&sql, id))
         .ok_or_else(|| KernelError::plugin("thread_not_found", "Missing authority"))
+}
+
+#[cfg(target_arch="wasm32")]
+async fn channel_wake(ctx:&InternalContext<'_>,req:&Request,text:&str)->Result<Value,KernelError>{
+ let missing=||KernelError::plugin("thread_not_found","Target thread not found");
+ let header=|key:&str|req.headers().get(key).map_err(worker_failure)?.ok_or_else(missing);
+ let z=header(crate::worker_app::CALLER_ZONE_HEADER)?;
+ if header("x-nacho-internal")?!="1"||header(crate::worker_app::CALLER_SESSION_HEADER)?!=format!("zone:{z}"){return Err(missing())}
+ let body:Value=serde_json::from_str(text).map_err(|e|KernelError::Serialization(e.to_string()))?;
+ let id=body["session_id"].as_str().ok_or_else(missing)?;
+ let target=turns::session_meta(&ctx.state.storage().sql(),id).ok_or_else(missing)?;
+ if body["zone_id"]!=z||!nacho_contracts::channels::can_access_zone(&target.zone_id,&z){return Err(missing())}
+ ctx.kernel.call_service(services::ORCHESTRATION,"_notify_channel_wake",Payload::json(&body)?).await?;
+ Ok(json!({"ok":true}))
 }

@@ -87,6 +87,8 @@ pub struct AgentSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunTurnReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_notice: Option<crate::channels::ChannelNoticeSource>,
     #[serde(default)]
     pub queue_if_busy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

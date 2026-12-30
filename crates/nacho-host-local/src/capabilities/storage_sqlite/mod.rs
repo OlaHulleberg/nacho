@@ -13,8 +13,8 @@ use nacho_contracts::storage::{
     KvCallLease, KvComparePutReq, KvDeleteReq, KvEntry, KvEntryHash, KvEntrySize, KvGetReq,
     KvGetRes, KvListHashesReq, KvListHashesRes, KvListKeysReq, KvListKeysRes, KvListPageReq,
     KvListPageRes, KvListReq, KvListRes, KvListSizesReq, KvListSizesRes, KvMutation, KvPutReq,
-    LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes,
-    NamespaceScopeReq, NamespaceUnscopeReq,
+    LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes, NamespaceScopeReq,
+    NamespaceUnscopeReq,
 };
 use nacho_kernel::{
     BoxFuture, Caller, CallerPolicy, Context, KernelError, Manifest, Payload, PluginInstance,
@@ -96,11 +96,7 @@ impl SqliteStoragePlugin {
         Self::from_connection(connection, fresh_install)
     }
 
-    pub fn with_namespace_policy(
-        self,
-        namespace: impl Into<String>,
-        policy: CallerPolicy,
-    ) -> Self {
+    pub fn with_namespace_policy(self, namespace: impl Into<String>, policy: CallerPolicy) -> Self {
         self.namespace_policies
             .write()
             .unwrap_or_else(|e| e.into_inner())
@@ -152,6 +148,7 @@ impl SqliteStoragePlugin {
         caller: &Caller,
         namespace: &str,
     ) -> Result<(), KernelError> {
+        check_channel_namespace(caller,namespace)?;
         let allowed = self
             .namespace_policies
             .read()
@@ -195,6 +192,7 @@ impl SqliteStoragePlugin {
 
     fn scope_namespace(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: NamespaceScopeReq = input.parse_json()?;
+        check_channel_namespace(caller,&req.namespace)?;
         let mut guard = self
             .namespace_policies
             .write()
@@ -219,6 +217,7 @@ impl SqliteStoragePlugin {
 
     fn unscope_namespace(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: NamespaceUnscopeReq = input.parse_json()?;
+        check_channel_namespace(caller,&req.namespace)?;
         let mut guard = self
             .namespace_policies
             .write()
@@ -376,6 +375,9 @@ impl SqliteStoragePlugin {
         request: nacho_contracts::storage::KvComparePutReq,
         append: Option<LogAppendReq>,
     ) -> Result<Payload, KernelError> {
+        if let Some(entry) = &append {
+            check_stream(caller, &entry.stream)?;
+        }
         let req = request.write;
         self.authorize_namespace(caller, &req.namespace)?;
         let mut connection = self.connection()?;
@@ -421,6 +423,7 @@ impl SqliteStoragePlugin {
         caller: &Caller,
         request: nacho_contracts::storage::LogComparePutBatchReq,
     ) -> Result<Payload, KernelError> {
+        check_stream(caller, &request.stream)?;
         use nacho_contracts::storage::LogComparePutBatchRes;
         if let Some(check) = &request.checkpoint {
             self.authorize_namespace(caller, &check.write.namespace)?;
@@ -481,6 +484,9 @@ impl SqliteStoragePlugin {
         caller: &Caller,
         request: nacho_contracts::storage::LogCompareAppendBatchReq,
     ) -> Result<Payload, KernelError> {
+        for entry in &request.appends {
+            check_stream(caller, &entry.stream)?;
+        }
         let req = request.checkpoint.write;
         self.authorize_namespace(caller, &req.namespace)?;
         if request.appends.is_empty() {
@@ -666,8 +672,9 @@ impl SqliteStoragePlugin {
         Payload::json(&KvListHashesRes { entries, next })
     }
 
-    fn log_append(&self, input: Payload) -> Result<Payload, KernelError> {
+    fn log_append(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: LogAppendReq = input.parse_json()?;
+        check_stream(caller, &req.stream)?;
         let data_text = serde_json::to_string(&req.data).map_err(json_err)?;
         let mut connection = self.connection()?;
         let seq = append_log_tx(&mut connection, &req.stream, &data_text)?;
@@ -683,8 +690,9 @@ impl SqliteStoragePlugin {
         Payload::json(&LogAppendRes { seq })
     }
 
-    fn log_tail(&self, input: Payload) -> Result<Payload, KernelError> {
+    fn log_tail(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: nacho_contracts::storage::LogTailQuery = input.parse_json()?;
+        check_stream(caller, &req.tail.stream)?;
         let Some(through) = req
             .before_seq
             .map_or(Some(i64::MAX as u64), |seq| seq.checked_sub(1))
@@ -860,8 +868,9 @@ impl SqliteStoragePlugin {
         })
     }
 
-    fn log_read(&self, input: Payload) -> Result<Payload, KernelError> {
+    fn log_read(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: LogReadReq = input.parse_json()?;
+        check_stream(caller, &req.stream)?;
         let cacheable = req.after_seq == 0 && req.limit.is_none();
         if cacheable {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
@@ -934,7 +943,7 @@ impl SqliteStoragePlugin {
                 self.compare_write_batch(caller, input.parse_json()?)
             }
             StorageMethod::LogComparePutBatch => self.put_window(caller, input.parse_json()?),
-            StorageMethod::LogTail => self.log_tail(input),
+            StorageMethod::LogTail => self.log_tail(caller, input),
             StorageMethod::KvDelete => self.kv_delete(caller, input),
             StorageMethod::KvList => self.kv_list(caller, input),
             StorageMethod::KvListKeys => self.kv_list_keys(caller, input),
@@ -943,8 +952,8 @@ impl SqliteStoragePlugin {
             StorageMethod::KvListHashes => self.kv_list_hashes(caller, input),
             StorageMethod::ScopeNamespace => self.scope_namespace(caller, input),
             StorageMethod::UnscopeNamespace => self.unscope_namespace(caller, input),
-            StorageMethod::LogAppend => self.log_append(input),
-            StorageMethod::LogRead => self.log_read(input),
+            StorageMethod::LogAppend => self.log_append(caller, input),
+            StorageMethod::LogRead => self.log_read(caller, input),
         }
     }
 }
@@ -1012,6 +1021,26 @@ impl PluginInstance for SqliteStoragePlugin {
     }
 }
 
+fn check_channel_namespace(caller:&Caller,namespace:&str)->Result<(),KernelError>{
+ if (namespace.to_ascii_lowercase().starts_with("channels_")||namespace=="orchestration_mailbox")
+    &&!caller.is_host()&&caller.plugin_id()!=Some("nacho.channels"){
+    return Err(KernelError::plugin("forbidden_namespace","Private channel namespace"))
+ }
+ Ok(())
+}
+
+fn check_stream(caller: &Caller, stream: &str) -> Result<(), KernelError> {
+    if stream.starts_with("channel:")
+        && !caller.is_host()
+        && caller.plugin_id() != Some("nacho.channels")
+    {
+        return Err(KernelError::plugin(
+            "forbidden_stream",
+            "Private channel stream",
+        ));
+    }
+    Ok(())
+}
 fn append_log_tx(
     connection: &mut Connection,
     stream: &str,
@@ -1140,10 +1169,7 @@ fn json_err(error: serde_json::Error) -> KernelError {
 
 fn value_fingerprint(value: &serde_json::Value) -> (String, usize) {
     if let Some(text) = value.as_str() {
-        return (
-            hex_lower(Sha256::digest(text.as_bytes())),
-            text.len(),
-        );
+        return (hex_lower(Sha256::digest(text.as_bytes())), text.len());
     }
     let raw = serde_json::to_vec(value).unwrap_or_default();
     (hex_lower(Sha256::digest(&raw)), raw.len())

@@ -68,6 +68,8 @@ exclude = [
     "plugins/commands",
     "plugins/orchestration",
     "plugins/automations",
+    "plugins/channels",
+    "plugins/ui-channels",
     "plugins/swarm",
     "plugins/github",
     "plugins/decisions",

@@ -35,14 +35,6 @@ pub(crate) trait Host: Sync {
     ) -> HostFuture<'a, Result<Value, HostError>>;
 
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>>;
-
-    fn can_spawn(&self) -> bool {
-        false
-    }
-
-    fn spawn_call(&self, _service: String, _method: String, _input: Value) -> bool {
-        false
-    }
 }
 
 pub(crate) async fn call_json<H, Req, Res>(

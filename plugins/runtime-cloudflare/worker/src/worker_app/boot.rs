@@ -41,6 +41,7 @@ use session_log::SessionLogNativePlugin;
 #[serde(rename_all = "snake_case")]
 pub(super) enum Role {
     Account,
+    Zone,
     Pool,
     Session,
     Ui,
@@ -49,7 +50,7 @@ pub(super) enum Role {
 impl Role {
     pub(super) fn of(state: &State, env: &Env) -> Self {
         let id = state.id().to_string();
-        let named = |name| {
+        let named = |name:&str| {
             env.durable_object(SESSION_BINDING)
                 .and_then(|ns| ns.id_from_name(name).map(|object| object.to_string()))
                 .is_ok_and(|candidate| candidate == id)
@@ -58,6 +59,8 @@ impl Role {
             Self::Account
         } else if named(sandbox_cf::SANDBOX_POOL_OBJECT) {
             Self::Pool
+        } else if channels_hub::zone(state).is_some_and(|z|named(&format!("zone:{z}"))){
+            Self::Zone
         } else if named(UI_OBJECT) {
             Self::Ui
         } else {
@@ -88,6 +91,7 @@ fn ui_plugins() -> Plugins {
         Arc::new(ThemeObsidianNativePlugin::new()),
         Arc::new(ShellNativePlugin::new()),
         Arc::new(nacho_ui_compute::UiComputeNativePlugin::new()),
+        Arc::new(nacho_ui_channels::UiChannelsNativePlugin::new()),
         Arc::new(SidebarNativePlugin::new()),
         Arc::new(ConversationNativePlugin::new()),
         Arc::new(WorkbenchNativePlugin::new()),
@@ -179,7 +183,6 @@ impl NachoSessionDo {
             kernel: kernel.clone(),
             turns: self.turns.clone(),
         });
-        let swarm_executor = executor.clone();
         let peers = Arc::new(crate::peer_threads::CfPeerThreads::new(
             self.state.clone(), self.env.clone(), self.origin.clone(),
         ));
@@ -213,8 +216,9 @@ impl NachoSessionDo {
             Arc::new(WebSearchNativePlugin::new()),
             Arc::new(CommandsNativePlugin::new()),
             self.turns.engine.clone(),
+            self.channels_plugin(false),
             Arc::new(orchestration),
-            Arc::new(SwarmNativePlugin::with_spawner(move |fut| swarm_executor.spawn(fut))),
+            Arc::new(SwarmNativePlugin::new()),
             Arc::new(ProvidersNativePlugin::new()),
         ]
     }
@@ -229,6 +233,7 @@ impl NachoSessionDo {
             }
             Role::Session => self.session_role_plugins(&mut plugins, sql, restoring),
             Role::Ui => self.ui_role_plugins(&mut plugins, sql),
+            Role::Zone=>return plugins,
             Role::Account => {}
         }
         if matches!(self.role, Role::Session | Role::Ui) {
@@ -246,6 +251,7 @@ impl NachoSessionDo {
         let storage = match self.role {
             Role::Pool => storage.for_pool(),
             Role::Session => storage.for_session(),
+            Role::Zone=>return vec![Arc::new(storage),Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone())),self.channels_plugin(true)],
             Role::Ui | Role::Account => storage,
         };
         let mut plugins: Plugins = vec![

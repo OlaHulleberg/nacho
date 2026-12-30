@@ -16,6 +16,7 @@ pub(super) fn standard(_desktop: bool, gate: tokio::sync::watch::Receiver<bool>)
         Arc::new(nacho_web_search::WebSearchNativePlugin::new()),
         Arc::new(nacho_commands::CommandsNativePlugin::new()),
         Arc::new(nacho_durable_loop::DurableLoopNativePlugin::new()),
+        Arc::new(nacho_channels::ChannelsNativePlugin::new()),
         Arc::new(nacho_orchestration::OrchestrationNativePlugin::new()),
         Arc::new(nacho_automations::AutomationsNativePlugin::new()),
         Arc::new(nacho_swarm::SwarmNativePlugin::new()),
@@ -115,6 +116,7 @@ fn ui(desktop: bool) -> Plugins {
         Arc::new(nacho_ui_onboarding::UiOnboardingNativePlugin::with_startup(
             desktop,
         )),
+        Arc::new(nacho_ui_channels::UiChannelsNativePlugin::new()),
         Arc::new(nacho_ui_sidebar::SidebarNativePlugin::new()),
         Arc::new(nacho_ui_conversation::ConversationNativePlugin::new()),
         Arc::new(nacho_ui_workbench::WorkbenchNativePlugin::new()),

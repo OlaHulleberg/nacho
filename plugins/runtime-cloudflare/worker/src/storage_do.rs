@@ -107,6 +107,13 @@ fn now_ms() -> u64 {
     js_sys::Date::now() as u64
 }
 
+
+fn check_stream(caller:&Caller,stream:&str)->Result<(),KernelError>{
+ if stream.starts_with("channel:") && !caller.is_host() && caller.plugin_id()!=Some("nacho.channels"){
+ return Err(KernelError::plugin("forbidden_stream","Private channel stream"))
+ }
+ Ok(())
+}
 fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
     if !crate::pool::access::protected_namespace(namespace) {
         return true;
@@ -132,6 +139,7 @@ fn namespace_allowed(caller: &Caller, namespace: &str) -> bool {
         );
     }
     match caller.plugin_id() {
+        Some("nacho.channels") => lower.starts_with("channels_")||lower=="orchestration_mailbox",
         Some("nacho.permissions") => {
             matches!(lower.as_str(), "permissions_specs" | "permissions_zones")
         }
@@ -956,7 +964,8 @@ impl DoSqliteStoragePlugin {
 
         let namespace = &req.checkpoint.write.namespace;
         check_namespace(caller, namespace)?;
-        if !crate::pool::access::log_cursor(namespace) {
+        check_stream(caller,&req.append.stream)?;
+        if namespace!="channels_meta" && !crate::pool::access::log_cursor(namespace) {
             return Err(KernelError::plugin(
                 "invalid_checkpoint",
                 "Log checkpoints must be session event cursors.",
@@ -1053,6 +1062,10 @@ async fn dispatch(
     method: &str,
     input: Payload,
 ) -> Result<Payload, KernelError> {
+    if matches!(method,"log_read"|"log_append"|"log_tail"){
+        let req=input.parse_json::<storage::LogReadReq>()?;
+        check_stream(caller,&req.stream)?;
+    }
     match method {
         "kv_compare_put" => {
             let req: KvComparePutReq = input.parse_json()?;

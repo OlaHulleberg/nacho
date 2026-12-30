@@ -74,6 +74,12 @@ impl NachoPlugin for OrchestrationPlugin {
         method: &str,
         input: Payload,
     ) -> Result<Payload, PluginError> {
+        if !ctx
+            .current_caller()
+            .is_some_and(|c| api::authorized(c.plugin_id(), method))
+        {
+            return Err(PluginError::new("forbidden", "Unauthorized service caller"));
+        }
         let value = request_json(&input)?;
         let host = WasmHost { ctx };
         let output =

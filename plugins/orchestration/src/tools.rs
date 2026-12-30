@@ -554,7 +554,7 @@ fn set_thread_archived_def() -> ToolDef {
 fn send_thread_def() -> ToolDef {
     ToolDef {
         name: "send_to_thread".to_owned(),
-        description: "Deliver a message to another thread's mailbox without interrupting it or waiting for its turn. Idle threads wake with a reminder; running threads see the unread count on their next tool result or message.".to_owned(),
+        description: "Deliver a direct channel message to another thread's mailbox without interrupting it or waiting for its turn. Idle threads wake with a reminder; running threads see the unread count on their next tool result or message.".to_owned(),
         parameters: json!({
             "type": "object",
             "properties": {

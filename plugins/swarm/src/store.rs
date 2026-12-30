@@ -1,12 +1,13 @@
 use nacho_contracts::services;
 use nacho_contracts::storage::{
-    KvComparePutReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq, LogAppendReq,
-    LogAppendRes, LogReadReq, LogReadRes,
+    KvComparePutReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
 };
-use nacho_contracts::swarm::{SwarmBoard, SwarmMessage};
+use nacho_contracts::swarm::SwarmBoard;
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
+
+pub(crate) mod migrate;
 
 const NS_BOARDS: &str = "swarm_boards";
 const NS_SESSION_INDEX: &str = "swarm_session_board";
@@ -62,6 +63,25 @@ async fn compare_put(
     .await
 }
 
+fn roster(board: &SwarmBoard) -> Result<Value, HostError> {
+    let mut data = encode(board)?;
+    if let Some(row) = data.as_object_mut() {
+        row.remove("next_seq");
+    }
+    if board.channel_id.is_empty() {
+        return Ok(data);
+    }
+    for member in data["members"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object_mut)
+    {
+        member.remove("last_read_seq");
+        member.remove("last_post_seq");
+    }
+    Ok(data)
+}
 fn board_key(board_id: &str) -> KvGetReq {
     KvGetReq {
         namespace: NS_BOARDS.to_owned(),
@@ -70,7 +90,7 @@ fn board_key(board_id: &str) -> KvGetReq {
 }
 
 pub(crate) async fn create_board(host: &impl Host, board: &SwarmBoard) -> Result<(), HostError> {
-    if compare_put(host, &board_key(&board.board_id), None, encode(board)?).await? {
+    if compare_put(host, &board_key(&board.board_id), None, roster(board)?).await? {
         Ok(())
     } else {
         Err(HostError::new("conflict", "swarm board already exists"))
@@ -90,7 +110,7 @@ pub(crate) async fn update_board<T>(
             .ok_or_else(|| HostError::new("swarm_not_found", "no active swarm board"))?;
         let mut board = decode(expected.clone())?;
         let result = update(&mut board)?;
-        let value = encode(&board)?;
+        let value = roster(&board)?;
         if value == expected || compare_put(host, &key, Some(expected), value).await? {
             return Ok((board, result));
         }
@@ -131,7 +151,7 @@ pub(crate) async fn load_board<H: Host>(
     let req = board_key(board_id);
     let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
     match res.value {
-        Some(value) => Ok(Some(decode(value)?)),
+        Some(value) => migrate::ensure(host, decode(value)?).await.map(Some),
         None => Ok(None),
     }
 }
@@ -150,75 +170,4 @@ pub(crate) async fn list_boards<H: Host>(host: &H) -> Result<Vec<SwarmBoard>, Ho
     }
     boards.sort_by_key(|board| std::cmp::Reverse(board.board_id.clone()));
     Ok(boards)
-}
-
-pub(crate) async fn append_message<H: Host>(
-    host: &H,
-    board_id: &str,
-    author: &str,
-    body: &str,
-    mentions: Vec<String>,
-) -> Result<SwarmMessage, HostError> {
-    let stream = board_stream(board_id);
-    let data = json!({
-        "board_id": board_id,
-        "author": author,
-        "body": body,
-        "mentions": &mentions
-    });
-    let req = LogAppendReq { stream, data };
-    let res: LogAppendRes = call_json(host, services::STORAGE, "log_append", &req).await?;
-    Ok(SwarmMessage {
-        seq: res.seq,
-        board_id: board_id.to_owned(),
-        author: author.to_owned(),
-        body: body.to_owned(),
-        mentions,
-    })
-}
-
-pub(crate) async fn read_messages<H: Host>(
-    host: &H,
-    board_id: &str,
-    after_seq: u64,
-    limit: Option<usize>,
-) -> Result<Vec<SwarmMessage>, HostError> {
-    let req = LogReadReq {
-        stream: board_stream(board_id),
-        after_seq,
-        limit,
-    };
-    let res: LogReadRes = call_json(host, services::STORAGE, "log_read", &req).await?;
-    let mut messages = Vec::with_capacity(res.entries.len());
-    for entry in res.entries {
-        let author = entry
-            .data
-            .get("author")
-            .and_then(|value| value.as_str())
-            .unwrap_or("system")
-            .to_owned();
-        let body = entry
-            .data
-            .get("body")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default()
-            .to_owned();
-        let mentions = entry
-            .data
-            .get("mentions")
-            .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
-            .unwrap_or_default();
-        messages.push(SwarmMessage {
-            seq: entry.seq,
-            board_id: board_id.to_owned(),
-            author,
-            body,
-            mentions,
-        });
-    }
-    Ok(messages)
-}
-
-fn board_stream(board_id: &str) -> String {
-    format!("swarm:{board_id}")
 }

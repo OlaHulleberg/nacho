@@ -203,6 +203,7 @@ impl RpcAcpPlugin {
             )
             .await;
         let turn = RunTurnReq {
+            channel_notice: None,
             queue_if_busy: false,
             automation: None,
             agent: None,

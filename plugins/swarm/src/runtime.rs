@@ -1,4 +1,4 @@
-use nacho_contracts::agent::{LoopCheckpoint, RunTurnReq, TurnRes};
+use nacho_contracts::agent::LoopCheckpoint;
 use nacho_contracts::llm::ModelConfig;
 use nacho_contracts::projects::{GetSessionProjectReq, SessionProjectRes};
 use nacho_contracts::providers::ResolveModelRes;
@@ -9,8 +9,6 @@ use nacho_contracts::tools::{CancelTurnReq, TurnStatusReq, TurnStatusRes};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, service_unavailable};
-
-const DEFAULT_MAX_STEPS: u32 = 128;
 
 pub(crate) async fn resolve_model<H: Host>(
     host: &H,
@@ -146,7 +144,10 @@ pub(crate) async fn inherit_runtime<H: Host>(
     child_session_id: &str,
     explicit_runtime_id: Option<&str>,
 ) {
-    let runtime_id = match explicit_runtime_id.map(str::trim).filter(|id| !id.is_empty()) {
+    let runtime_id = match explicit_runtime_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
         Some(id) => Some(id.to_owned()),
         None => parent_runtime(host, parent_session_id).await,
     };
@@ -164,43 +165,10 @@ async fn parent_runtime<H: Host>(host: &H, parent_session_id: &str) -> Option<St
     let req = GetThreadRuntimeReq {
         session_id: parent_session_id.to_owned(),
     };
-    let res: ThreadRuntimeRes =
-        call_json(host, services::RUNTIMES, "get_thread_runtime", &req)
-            .await
-            .ok()?;
+    let res: ThreadRuntimeRes = call_json(host, services::RUNTIMES, "get_thread_runtime", &req)
+        .await
+        .ok()?;
     (!res.runtime_id.is_empty()).then_some(res.runtime_id)
-}
-
-pub(crate) async fn run_session_turn<H: Host>(
-    host: &H,
-    session_id: &str,
-    prompt: String,
-    model_config: ModelConfig,
-    agent: Option<nacho_contracts::agent::AgentSource>,
-) -> Result<TurnRes, HostError> {
-    let request = RunTurnReq {
-        queue_if_busy: false,
-        automation: None,
-        agent,
-        session_id: session_id.to_owned(),
-        prompt,
-        audio: Vec::new(),
-        images: Vec::new(),
-        attachments: Vec::new(),
-        model_config,
-        max_steps: DEFAULT_MAX_STEPS,
-        step_budget: None,
-        supports_audio: None,
-        supports_vision: None,
-        context_window: None,
-    };
-    match call_json::<_, _, TurnRes>(host, services::RUNTIMES, "run_turn", &request).await {
-        Ok(turn) => Ok(turn),
-        Err(error) if service_unavailable(&error) => {
-            call_json(host, services::LOOP, "run_turn", &request).await
-        }
-        Err(error) => Err(error),
-    }
 }
 
 pub(crate) async fn cancel_session_turn<H: Host>(host: &H, session_id: &str) {

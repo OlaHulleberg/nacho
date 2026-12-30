@@ -12,6 +12,9 @@ pub(crate) fn is_wakeup(event: &SessionEvent) -> bool {
         return false;
     }
     let payload = &event.payload;
+    if payload["channel_notice"].is_object() {
+        return true;
+    }
     if payload.get("source").and_then(Value::as_str) == Some("mailbox_wakeup") {
         return true;
     }
@@ -58,6 +61,39 @@ fn subtitle(payload: &Value, text: &str) -> Option<String> {
 pub(super) fn render(event: &SessionEvent) -> UiNode {
     let text = content(&event.payload);
     let id = format!("mailbox-wake-{}-{}", event.session_id, event.seq);
+    if let Ok(n) = nacho_contracts::channels::ChannelNoticeSource::deserialize(
+        &event.payload["channel_notice"],
+    ) {
+        let sender = n.sender_label.or(n.sender_id).unwrap_or_default();
+        let title = if n.kind == nacho_contracts::channels::ChannelKind::Direct {
+            "Direct message"
+        } else {
+            "Channel message"
+        };
+        return UiNode::Collapsible {
+            title: title.into(),
+            subtitle: Some(format!(
+                "{sender} · {} · {} unread",
+                n.title, n.unread_count
+            )),
+            trailing: None,
+            icon: Some(tool_icons::MAIL.svg()),
+            tone: UiTone::Muted,
+            default_open: true,
+            live: false,
+            children: vec![
+                nodes::Action::new(&format!("{id}-open"), "service.ui.channels", "focus")
+                    .plugin_id("nacho.ui.channels")
+                    .label("Open channel")
+                    .payload(serde_json::json!({"channel_id":n.channel_id}))
+                    .build(),
+            ],
+            id,
+        };
+    }
+    historical(event, id, text)
+}
+fn historical(event: &SessionEvent, id: String, text: String) -> UiNode {
     let fold = UiNode::Collapsible {
         title: "Mailbox wakeup".into(),
         subtitle: subtitle(&event.payload, &text),
