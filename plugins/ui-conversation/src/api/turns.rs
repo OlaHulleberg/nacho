@@ -806,20 +806,31 @@ fn random_id(prefix: &str) -> Result<String, HostError> {
 async fn create_session<H: Host>(host: &H, prompt: &str) -> Result<String, HostError> {
     let id = random_id("thread")?;
     let request = CreateSessionReq {
-        zone_id: host
-            .call(
-                services::STORAGE,
-                "kv_get",
-                json!({"namespace":"ui_state","key":"sidebar_ui"}),
-            )
-            .await
-            .ok()
-            .and_then(|v| v["value"]["zone_filter"].as_str().map(str::to_owned)),
+        zone_id: Some(selected_zone(host).await?),
         id: id.clone(),
         title: title_from(prompt),
     };
     let _: SessionMeta = call_json(host, services::SESSION, "create_session", &request).await?;
     Ok(id)
+}
+
+async fn selected_zone(host: &impl Host) -> Result<String, HostError> {
+    use nacho_contracts::permissions::{ListZonesRes, ROOT_ZONE_ID};
+    let saved = host
+        .call(
+            services::STORAGE,
+            "kv_get",
+            json!({"namespace":"ui_state","key":"sidebar_ui"}),
+        )
+        .await?;
+    if let Some(id) = saved["value"]["zone_filter"].as_str() {
+        let list: ListZonesRes =
+            call_json(host, services::PERMISSIONS, "list_zones", &Value::Null).await?;
+        if list.zones.iter().any(|z| z.zone_id == id) {
+            return Ok(id.to_owned());
+        }
+    }
+    Ok(ROOT_ZONE_ID.into())
 }
 
 fn title_from(prompt: &str) -> String {
@@ -893,10 +904,6 @@ async fn bind_runtime(
         session_id: session_id.to_owned(),
         runtime_id: selection.runtime_id,
     };
-    let result =
-        call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await;
-    if selection.remote_only {
-        result?;
-    }
+    call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await?;
     Ok(())
 }

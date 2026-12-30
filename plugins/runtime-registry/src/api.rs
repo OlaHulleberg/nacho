@@ -165,6 +165,9 @@ async fn run_turn<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
         .map_err(|error| HostError::new("deserialize", error.to_string()))?
         .session_id;
     let target = target_for_thread(host, &session_id).await?;
+    if target.id == LOCAL {
+        zone_gate(host, &session_id, "runtime.allow_local", None).await?;
+    }
     store::put(host, THREADS_NAMESPACE, &session_id, &target.id).await?;
     emit_updated(host).await?;
     forward_turn(host, &target, "run_turn", input).await
@@ -172,6 +175,9 @@ async fn run_turn<H: Host>(host: &H, input: Value) -> Result<Value, HostError> {
 
 async fn resume<H: Host>(host: &H, request: ResumeReq) -> Result<Value, HostError> {
     let target = target_for_thread(host, &request.session_id).await?;
+    if target.id == LOCAL {
+        zone_gate(host, &request.session_id, "runtime.allow_local", None).await?;
+    }
     forward_turn(host, &target, "resume", encode(&request)?).await
 }
 

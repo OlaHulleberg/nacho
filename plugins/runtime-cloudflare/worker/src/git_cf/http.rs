@@ -5,10 +5,10 @@ use nacho_contracts::github::{
     GithubCloudEffectivePolicy, GithubCloudWritePolicy,
 };
 
-use super::gh_policy::{gh_graphql_is_mutation, gh_path_valid, gh_repo_from_path, is_repo_path};
-use nacho_github::policy_rules::github_branch_push_allowed;
+use super::gh_policy::{api_write, gh_path_valid, gh_repo_from_path, is_repo_path, ref_write};
 use nacho_contracts::services;
 use nacho_contracts::workspace_git::{WorkspaceGitProofCommit, WorkspaceGitProofRes};
+use nacho_github::policy_rules::github_branch_push_allowed;
 use nacho_kernel::{Kernel, KernelError, Payload};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -1022,15 +1022,7 @@ async fn handle_gh(server: &ServerContext<'_>, input: Value) -> Result<HandlerOu
         ),
         None => None,
     };
-    let path_only = req.path.split('?').next().unwrap_or(&req.path);
-    let graphql = path_only == "/graphql";
-    let write = if matches!(method.as_str(), "GET" | "HEAD") {
-        false
-    } else if graphql {
-        gh_graphql_is_mutation(body.as_ref())
-    } else {
-        true
-    };
+    let write = api_write(&method, &req.path, body.as_ref());
     check_path(server, &ctx.inv.zone_id, &req.path, write)?;
     if write {
         require_gh_write_policy(server, &req.path).await?;
@@ -1139,6 +1131,13 @@ fn check_path(
     let repo = gh_repo_from_path(path);
     let pair = repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str()));
     let grants = server.db.authorize_repo(zone, pair, write)?;
+    if write
+        && zone != nacho_contracts::permissions::ROOT_ZONE_ID
+        && (super::gh_policy::graphql_path(path)
+            || (ref_write(path) && !nacho_github::policy_rules::refs_unrestricted(&grants)))
+    {
+        return Err(GitError::denied("Zone policy denies this GitHub write"));
+    }
     if write
         && grants.get("github.access")
             != Some(&nacho_contracts::permissions::PermissionValue::Enum(

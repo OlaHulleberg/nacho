@@ -31,7 +31,7 @@ pub(super) async fn submit(
         "listener_create" | "listener_update"
     );
     if change || request.tool_name == "listener_resume" {
-        check_hook(host, &request.session_id, &config.repository).await?
+        check_hook(host, &request.session_id, &config.repository, true).await?
     }
     let permission_mode = if change {
         Some(program::mode(host, &request.session_id).await?)
@@ -227,12 +227,17 @@ async fn remove(host: &impl Host, id: &str) -> Result<Value, HostError> {
     Ok(result)
 }
 
-async fn check_hook(host: &impl Host, id: &str, repo: &str) -> Result<(), HostError> {
+pub(super) async fn check_hook(
+    host: &impl Host,
+    id: &str,
+    repo: &str,
+    write: bool,
+) -> Result<(), HostError> {
     use nacho_contracts::permissions::{PermissionValue as V, allowlist_contains_ci};
     let zone = crate::program::snapshot_zone(host, id)
         .await?
         .ok_or_else(|| invalid("Missing permissions"))?;
-    if !matches!(zone.grants.get("github.access"),Some(V::Enum(v)) if matches!(v.as_str(),"ask"|"full_access"))
+    if !matches!(zone.grants.get("github.access"),Some(V::Enum(v)) if matches!(v.as_str(),"ask"|"full_access") || (!write && v == "read_only"))
         || zone.grants.get("github.webhooks") != Some(&V::Bool(true))
         || !matches!(zone.grants.get("github.repos"),Some(V::Allowlist(list)) if allowlist_contains_ci(list,repo))
     {

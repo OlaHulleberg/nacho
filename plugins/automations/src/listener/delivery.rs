@@ -193,6 +193,13 @@ async fn dispatch(host: &impl Host, item: &Listener, pending: &Pending) -> Resul
     let Task::Prompt(prompt) = &pending.task else {
         return program::execute(host, item, pending).await;
     };
+    super::managed::check_hook(
+        host,
+        &item.target_session_id,
+        &item.config.repository,
+        false,
+    )
+    .await?;
     let source = AutomationSource {
         id: item.id.clone(),
         name: item.config.name.clone(),

@@ -1108,14 +1108,33 @@ pub(crate) async fn api_request<H: AuthorityHost>(
     db: &Db,
     req: GithubAuthorityApiReq,
 ) -> Result<GithubAuthorityApiRes> {
-    required_expected(req.expected_generation, req.expected_policy_revision)?;
     authorize_api(host, &req).await?;
+    authorized_request(host, db, req).await
+}
+
+pub(super) async fn authorized_request<H: AuthorityHost>(
+    host: &H,
+    db: &Db,
+    req: GithubAuthorityApiReq,
+) -> Result<GithubAuthorityApiRes> {
+    required_expected(req.expected_generation, req.expected_policy_revision)?;
     let method = validate_method(&req.method)?;
     validate_relative_path(&req.relative_path)?;
     let accept = normalize_accept(req.accept.as_deref())?;
     let body = serialize_body(req.body.as_ref())?;
     let row = db.load()?;
     check_expected(&row, req.expected_generation, req.expected_policy_revision)?;
+    if crate::git_cf::gh_policy::graphql_path(&req.relative_path)
+        && crate::git_cf::gh_policy::gh_graphql_is_mutation(req.body.as_ref())
+        && (host.zone() != nacho_contracts::permissions::ROOT_ZONE_ID
+            || row.policy != GithubCloudWritePolicy::FullAccess)
+    {
+        return Err(AuthorityError::new(
+            403,
+            "github_read_only",
+            "GraphQL mutation denied",
+        ));
+    }
     let token = active_token(host, db).await?;
     let call = GitHubApiCall {
         method,
@@ -1337,7 +1356,7 @@ pub(super) async fn authorize(
 }
 
 async fn authorize_api(host: &impl AuthorityHost, req: &GithubAuthorityApiReq) -> Result<()> {
-    use crate::git_cf::gh_policy::{gh_path_valid, gh_repo_from_path};
+    use crate::git_cf::gh_policy::{api_write, gh_path_valid, gh_repo_from_path};
     if !gh_path_valid(&req.relative_path) {
         return Err(AuthorityError::new(
             403,
@@ -1346,7 +1365,7 @@ async fn authorize_api(host: &impl AuthorityHost, req: &GithubAuthorityApiReq) -
         ));
     }
     let repo = gh_repo_from_path(&req.relative_path);
-    let write = !matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD");
+    let write = api_write(&req.method, &req.relative_path, req.body.as_ref());
     authorize(
         host,
         repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str())),

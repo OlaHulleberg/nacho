@@ -101,6 +101,13 @@ pub(crate) async fn authorize_run(
     if !running {
         return Ok(None);
     }
+    super::managed::check_hook(
+        host,
+        &item.target_session_id,
+        &item.config.repository,
+        false,
+    )
+    .await?;
     crate::program::verify_zone_at_most(host, &item.target_session_id, item.approved_zone.as_ref())
         .await?;
     let current = mode(host, &item.target_session_id).await?;
@@ -117,6 +124,13 @@ pub(super) async fn execute(
             "Interrupted run; not replaying possible side effects",
         ));
     }
+    super::managed::check_hook(
+        host,
+        &item.target_session_id,
+        &item.config.repository,
+        false,
+    )
+    .await?;
     crate::program::verify_zone_at_most(host, &item.target_session_id, item.approved_zone.as_ref())
         .await?;
     let mode = mode(host, &item.target_session_id).await?;

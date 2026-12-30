@@ -163,6 +163,22 @@ impl Hook {
     }
 }
 
+async fn authorize_change(host: &impl AuthorityHost, change: &Change) -> Result<()> {
+    if change.active && !change.delete {
+        let grants = service::authorize(host, change.repository.split_once('/'), true).await?;
+        if grants.get("github.webhooks")
+            != Some(&nacho_contracts::permissions::PermissionValue::Bool(true))
+        {
+            return Err(AuthorityError::new(
+                403,
+                "github_disabled",
+                "Webhooks disabled",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn sync(
     host: &impl AuthorityHost,
     db: &Db,
@@ -170,16 +186,7 @@ pub(crate) async fn sync(
     device: Option<String>,
 ) -> Result<Value> {
     let change: Change = serde_json::from_value(input).map_err(|_| invalid())?;
-    let grants = service::authorize(host, change.repository.split_once('/'), true).await?;
-    if grants.get("github.webhooks")
-        != Some(&nacho_contracts::permissions::PermissionValue::Bool(true))
-    {
-        return Err(AuthorityError::new(
-            403,
-            "github_disabled",
-            "Webhooks disabled",
-        ));
-    }
+    authorize_change(host, &change).await?;
     validate(db, &change)?;
     let existing = Hook::by_id(db, &change.id)?;
     let retry = existing.is_some();
@@ -193,7 +200,7 @@ pub(crate) async fn sync(
             hook
         }
         Some(_) => return Err(conflict()),
-        None if change.delete => return Ok(json!({"deleted":true})),
+        None if change.delete || !change.active => return Ok(json!({"deleted":true})),
         None => Hook::new(&change, device)?,
     };
     hook.busy_until = service::now_ms() + 60_000;

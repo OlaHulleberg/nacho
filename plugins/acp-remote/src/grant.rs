@@ -181,7 +181,7 @@ pub(crate) fn redact(endpoint: &AcpHostEndpoint, mut error: HostError) -> HostEr
     error
 }
 
-async fn grant_zone(host: &impl Host, input: &Value) -> Result<String, HostError> {
+pub(crate) async fn grant_zone(host: &impl Host, input: &Value) -> Result<String, HostError> {
     if let Some(zone) = input["zone_id"].as_str() {
         return Ok(zone.into());
     }

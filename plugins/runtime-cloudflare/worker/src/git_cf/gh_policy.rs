@@ -43,11 +43,10 @@ fn repo_segment_valid(value: &str) -> bool {
 pub(crate) fn gh_path_valid(path: &str) -> bool {
     let raw = path.split('?').next().unwrap_or_default();
     if raw.split('/').skip(1).enumerate().any(|(i, s)| {
-        matches!(s, "." | "..")
-            || (i < 3 && s.contains('%'))
-            || ["%25", "%2e", "%2f", "%5c"]
-                .iter()
-                .any(|v| s.to_ascii_lowercase().contains(v))
+        let lower = s.to_ascii_lowercase();
+        lower.split("%2f").any(|part| matches!(part, "." | ".."))
+            || (i < 3 && (s.contains('%') || (s.is_empty() && is_repo_path(raw))))
+            || ["%2e", "%5c", "%00"].iter().any(|v| lower.contains(v))
     }) {
         return false;
     }
@@ -66,19 +65,52 @@ pub(crate) fn gh_graphql_is_mutation(body: Option<&Value>) -> bool {
     else {
         return true;
     };
-    let trimmed = query.trim_start();
-    let without_comments = trimmed
-        .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let text = without_comments.trim_start();
-    if !text.starts_with('{') && !text.starts_with("query ") && !text.starts_with("query{") {
-        return true;
+    query.trim().is_empty()
+        || query
+            .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+            .any(|token| token == "mutation")
+}
+
+pub(crate) fn graphql_path(path: &str) -> bool {
+    path.split('?')
+        .next()
+        .is_some_and(|p| p.trim_end_matches('/').eq_ignore_ascii_case("/graphql"))
+}
+
+pub(crate) fn api_write(method: &str, path: &str, body: Option<&Value>) -> bool {
+    if graphql_path(path) {
+        return gh_graphql_is_mutation(body);
     }
-    without_comments
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .any(|token| token == "mutation")
+    !matches!(method.trim().to_ascii_uppercase().as_str(), "GET" | "HEAD")
+}
+
+pub(super) fn ref_write(path: &str) -> bool {
+    let raw = path.split('?').next().unwrap_or_default();
+    let Some(decoded) = percent_decode(raw) else {
+        return true;
+    };
+    let lower = decoded.to_ascii_lowercase();
+    let parts: Vec<_> = lower.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(
+        parts.as_slice(),
+        ["repos", _, _]
+            | [
+                "repos",
+                _,
+                _,
+                "git"
+                    | "contents"
+                    | "merges"
+                    | "releases"
+                    | "branches"
+                    | "tags"
+                    | "rulesets"
+                    | "merge-upstream",
+                ..
+            ]
+            | ["repos", _, _, "pulls", _, "merge", ..]
+            | ["repositories", ..]
+    )
 }
 
 pub(super) fn is_repo_path(path: &str) -> bool {

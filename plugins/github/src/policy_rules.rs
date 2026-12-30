@@ -71,6 +71,8 @@ pub fn effective_cloud_policy(
         },
         None => GithubCloudEffectivePolicy {
             access: default,
+            allow_tags: true,
+            allow_delete: true,
             ..Default::default()
         },
     }
@@ -142,14 +144,14 @@ fn definitions() -> [Definition; 7] {
             "allow_tags",
             "Allow tags",
             K::Bool,
-            V::Bool(false),
+            V::Bool(true),
             V::Bool(false),
         ),
         (
             "allow_delete",
             "Allow deletion",
             K::Bool,
-            V::Bool(false),
+            V::Bool(true),
             V::Bool(false),
         ),
         (
@@ -218,6 +220,20 @@ pub fn require_access(
         }
         _ => Err("github_path_not_allowed"),
     }
+}
+
+pub fn branches_unrestricted(grants: &Grants) -> bool {
+    matches!(grants.get("github.protected_branches"), Some(V::Denylist(items)) if items.is_empty())
+        && matches!(
+            grants.get("github.allowed_branch_prefixes"),
+            Some(V::Allowlist(AllowlistValue::Unrestricted))
+        )
+}
+
+pub fn refs_unrestricted(grants: &Grants) -> bool {
+    branches_unrestricted(grants)
+        && grants.get("github.allow_tags") == Some(&V::Bool(true))
+        && grants.get("github.allow_delete") == Some(&V::Bool(true))
 }
 
 pub fn require_ref(grants: &Grants, name: &str, delete: bool) -> Result<(), &'static str> {

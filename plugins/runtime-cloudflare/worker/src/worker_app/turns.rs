@@ -61,7 +61,7 @@ impl TurnHost {
         }
     }
 
-    fn state(&self) -> &State {
+    pub(crate) fn state(&self) -> &State {
         self.state.0.as_ref()
     }
 

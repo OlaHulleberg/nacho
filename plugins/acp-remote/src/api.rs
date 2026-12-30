@@ -1381,7 +1381,8 @@ async fn post_steer(
 
 async fn cancel_session<H: Host>(host: &H, req: CancelSession) -> Result<Value, HostError> {
     let cfg = load_config(host).await?;
-    let endpoint = resolve_active_endpoint(host, &cfg, Some(&req.session_id)).await?;
+    let zone = crate::grant::grant_zone(host, &json!({"session_id":req.session_id})).await?;
+    let endpoint = resolve_zoned_endpoint(host, &cfg, Some(&req.session_id), false, &zone).await?;
     post_cancel(host, req, endpoint).await;
     Ok(Value::Null)
 }

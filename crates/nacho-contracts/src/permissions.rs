@@ -274,9 +274,8 @@ pub fn meet_grants(
 pub fn is_grants_at_most(specs: &[PermissionSpec], current: &Grants, approved: &Grants) -> bool {
     current.keys().all(|id| specs.iter().any(|s| s.id == *id))
         && specs.iter().all(|s| {
-            approved.get(&s.id).is_some_and(|limit| {
-                is_at_most(s, current.get(&s.id).unwrap_or(&s.default_value), limit)
-            })
+            let limit = approved.get(&s.id).unwrap_or(&s.default_value);
+            is_at_most(s, current.get(&s.id).unwrap_or(&s.default_value), limit)
         })
 }
 
