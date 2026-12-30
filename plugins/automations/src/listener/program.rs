@@ -1,6 +1,6 @@
 use super::*;
-use filter::invalid;
 pub(super) use crate::program::mode;
+use filter::invalid;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,6 +101,8 @@ pub(crate) async fn authorize_run(
     if !running {
         return Ok(None);
     }
+    crate::program::verify_zone_at_most(host, &item.target_session_id, item.approved_zone.as_ref())
+        .await?;
     let current = mode(host, &item.target_session_id).await?;
     Ok((current <= approved).then_some(current))
 }
@@ -115,6 +117,8 @@ pub(super) async fn execute(
             "Interrupted run; not replaying possible side effects",
         ));
     }
+    crate::program::verify_zone_at_most(host, &item.target_session_id, item.approved_zone.as_ref())
+        .await?;
     let mode = mode(host, &item.target_session_id).await?;
     if item.permission_mode.is_none_or(|approved| mode > approved) {
         return Err(invalid(

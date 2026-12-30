@@ -1,4 +1,5 @@
 use nacho_contracts::llm::ToolDef;
+use nacho_contracts::permissions::{PermissionReq, RegisterPermissionReq};
 use nacho_contracts::services;
 use nacho_contracts::swarm::{
     SwarmAddReq, SwarmKillReq, SwarmPostReq, SwarmReadReq, SwarmStatusReq, SwarmTitleReq,
@@ -12,8 +13,26 @@ use crate::host::{Host, HostError, call_void, decode};
 use crate::manifest::ID;
 
 pub(crate) async fn register_tools<H: Host>(host: &H) {
+    for (id, label, order) in [
+        ("swarm.spawn", "Manage swarm workers", 0),
+        ("swarm.post", "Post to swarm", 1),
+    ] {
+        let req = RegisterPermissionReq::tool_gate(crate::manifest::ID, "Swarm", id, label, order);
+        let _ = crate::host::call_void(
+            host,
+            nacho_contracts::services::PERMISSIONS,
+            "register",
+            &req,
+        )
+        .await;
+    }
     for def in tool_defs() {
         let req = RegisterToolReq {
+            required_permission: match def.name.as_str() {
+                "swarm_read" | "swarm_status" => None,
+                "swarm_post" | "swarm_title" => Some(PermissionReq::enabled("swarm.post")),
+                _ => Some(PermissionReq::enabled("swarm.spawn")),
+            },
             plugin_id: ID.to_owned(),
             service: services::SWARM.to_owned(),
             def,

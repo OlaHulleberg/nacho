@@ -12,6 +12,8 @@ struct Plan {
     config: filter::Config,
     id: Option<String>,
     revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_zone: Option<nacho_contracts::permissions::ZoneGrants>,
     #[serde(default)]
     permission_mode: Option<PermissionMode>,
     #[serde(default)]
@@ -34,6 +36,11 @@ pub(super) async fn submit(
         item.as_ref().and_then(|i| i.permission_mode)
     };
     let mut plan = Plan {
+        approved_zone: if change {
+            crate::program::snapshot_zone(host, &request.session_id).await?
+        } else {
+            item.as_ref().and_then(|i| i.approved_zone.clone())
+        },
         permission_mode,
         enabled: request.arguments["enabled"].as_bool(),
         session: request.session_id.clone(),
@@ -87,6 +94,7 @@ async fn claim(host: &impl Host, plan: &Plan) -> Result<Listener, HostError> {
     }
     if existing.is_none() {
         item.permission_mode = plan.permission_mode;
+        item.approved_zone = plan.approved_zone.clone();
     }
     item.changing_until = host.now_ms().saturating_add(60_000);
     item.revision += 1;
@@ -97,13 +105,18 @@ async fn claim(host: &impl Host, plan: &Plan) -> Result<Listener, HostError> {
 }
 
 pub(crate) async fn apply(host: &impl Host, input: Value) -> Result<Value, HostError> {
-    let plan: Plan = decode(input["plan"].clone())?;
+    let mut plan: Plan = decode(input["plan"].clone())?;
     plan.config.validate(plan.permission_mode.is_some())?;
     if matches!(plan.action.as_str(), "listener_create" | "listener_update")
         && let Some(approved) = plan.permission_mode
         && program::mode(host, &plan.session).await? != approved
     {
         return Err(conflict());
+    }
+    if matches!(plan.action.as_str(), "listener_create" | "listener_update") {
+        plan.approved_zone =
+            crate::program::verify_zone_at_most(host, &plan.session, plan.approved_zone.as_ref())
+                .await?;
     }
     let item = claim(host, &plan).await?;
     let active = match plan.action.as_str() {
@@ -170,6 +183,7 @@ async fn finish(
                 }
                 next.config = plan.config.clone();
                 next.permission_mode = plan.permission_mode;
+                next.approved_zone = plan.approved_zone.clone();
                 next.last_error = None;
                 next.last_status = Some("synced".into());
             }

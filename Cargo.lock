@@ -2616,7 +2616,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-automations"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2656,7 +2656,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-codemode"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "gloo-timers",
  "nacho-contracts",
@@ -2689,7 +2689,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-decisions"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
@@ -2702,7 +2702,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.34"
+version = "0.1.35"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -2775,6 +2775,7 @@ dependencies = [
  "nacho-github",
  "nacho-kernel",
  "nacho-orchestration",
+ "nacho-permissions",
  "nacho-plugin-devtools",
  "nacho-plugin-repos",
  "nacho-plugin-usage",
@@ -2845,7 +2846,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -2857,8 +2858,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-permissions"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-plugin-devtools"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3094,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-swarm"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3119,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-tools-core"
-version = "0.1.12"
+version = "0.1.13"
 dependencies = [
  "base64 0.23.1",
  "js-sys",
@@ -3165,7 +3177,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.95"
+version = "0.1.96"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -3199,7 +3211,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.31"
+version = "0.1.32"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -3273,7 +3285,7 @@ version = "0.1.0"
 
 [[package]]
 name = "nacho-web-search"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

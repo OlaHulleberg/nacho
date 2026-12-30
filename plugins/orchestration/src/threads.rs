@@ -194,6 +194,9 @@ async fn launch_local_thread<H: Host>(
     };
     let session: SessionMeta =
         call_json(host, services::SESSION, "create_session", &create).await?;
+    if let Some(parent) = request.caller_session_id.as_deref() {
+        crate::host::narrow(host, parent, &plan.id).await?;
+    }
     runtime::bind_project(
         host,
         request.caller_session_id.as_deref(),

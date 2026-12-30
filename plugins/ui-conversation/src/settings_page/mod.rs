@@ -3,7 +3,7 @@ mod appearance;
 mod attachments;
 mod compact;
 mod devices;
-mod permissions;
+pub(crate) mod permissions;
 mod workspaces;
 
 use nacho_contracts::accounts::ListAccountsRes;
@@ -323,7 +323,7 @@ pub(crate) async fn action<H: Host>(
         "request_workspace_removal" | "cancel_workspace_removal" | "confirm_workspace_removal" => {
             workspaces::removal::apply(host, request).await
         }
-        "toggle_scope" | "reset_overrides" => {
+        "set_permission_grant" | "clear_remembered_approvals" | "reset_overrides" => {
             permissions::apply(host, request, client_context).await
         }
         "request_account_sign_out" | "cancel_account_sign_out" | "confirm_account_sign_out" => {

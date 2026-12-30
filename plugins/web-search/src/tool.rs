@@ -22,6 +22,7 @@ struct SearchArgs {
 
 pub(crate) async fn register<H: Host>(host: &H) {
     let request = RegisterToolReq {
+        required_permission: None,
         plugin_id: ID.to_owned(),
         service: services::WEB_SEARCH.to_owned(),
         def: definition(),

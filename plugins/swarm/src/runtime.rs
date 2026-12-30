@@ -18,11 +18,18 @@ pub(crate) async fn resolve_model<H: Host>(
     provider_id: Option<&str>,
     model: Option<&str>,
 ) -> Result<ModelConfig, HostError> {
+    let permission_mode = match fallback_session_id {
+        Some(id) => session_model_config(host, id)
+            .await
+            .and_then(|c| c.permission_mode),
+        None => None,
+    };
     if provider_id == Some("mock") {
-        return Ok(mock_model_config(Some("mock"), model));
+        return Ok(mock_model_config(Some("mock"), model, permission_mode));
     }
     let request = json!({
         "provider_id": provider_id,
+        "permission_mode": permission_mode,
         "model": model
     });
     match call_json::<_, _, ResolveModelRes>(host, services::PROVIDERS, "resolve_model", &request)
@@ -48,7 +55,7 @@ pub(crate) async fn resolve_model<H: Host>(
             {
                 return Ok(inherited);
             }
-            Ok(mock_model_config(provider_id, model))
+            Ok(mock_model_config(provider_id, model, permission_mode))
         }
         Err(error) => Err(error),
     }
@@ -93,7 +100,11 @@ async fn inherit_session_model<H: Host>(
     Some(cfg)
 }
 
-fn mock_model_config(provider_id: Option<&str>, model: Option<&str>) -> ModelConfig {
+fn mock_model_config(
+    provider_id: Option<&str>,
+    model: Option<&str>,
+    permission_mode: Option<nacho_contracts::llm::PermissionMode>,
+) -> ModelConfig {
     ModelConfig {
         provider: provider_id.unwrap_or("mock").to_owned(),
         model: model.unwrap_or("mock-model").to_owned(),
@@ -104,7 +115,7 @@ fn mock_model_config(provider_id: Option<&str>, model: Option<&str>) -> ModelCon
         reasoning_effort_value: None,
         service_tier: None,
         account_id: None,
-        permission_mode: None,
+        permission_mode,
     }
 }
 

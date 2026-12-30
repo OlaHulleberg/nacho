@@ -29,14 +29,6 @@ impl Host for WasmHost {
             response_json(&response)
         })
     }
-
-    fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
-        let ctx = self.ctx;
-        Box::pin(async move {
-            let _ = ctx.emit_json(topic, &data).map_err(host_error)?;
-            Ok(())
-        })
-    }
 }
 
 impl NachoPlugin for PluginDevtoolsGuest {

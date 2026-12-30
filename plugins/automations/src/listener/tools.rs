@@ -124,6 +124,7 @@ pub(super) fn create(
         created_at_ms: host.now_ms(),
         enabled: false,
         permission_mode: None,
+        approved_zone: None,
         local: false,
         hook_id: None,
         revision: 0,

@@ -14,6 +14,8 @@ pub(crate) struct StoredTool {
     pub plugin_id: String,
     pub service: String,
     pub def: ToolDef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_permission: Option<nacho_contracts::permissions::PermissionReq>,
 }
 
 pub(crate) async fn list_tools<H: Host>(host: &H) -> Vec<StoredTool> {

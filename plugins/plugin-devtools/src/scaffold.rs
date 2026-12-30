@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void};
 
-const REPO_URL: &str = "https://github.com/OlaHulleberg/nacho";
+const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ScaffoldArgs {
@@ -334,6 +334,7 @@ impl NachoPlugin for ToolPlugin {
     fn mount(&self, ctx: PluginCtx, _config: Payload) -> Result<(), PluginError> {
         ctx.provide_service(SERVICE)?;
         let reg = RegisterToolReq {
+            required_permission: None,
             plugin_id: ID.to_owned(),
             service: SERVICE.to_owned(),
             def: ToolDef {

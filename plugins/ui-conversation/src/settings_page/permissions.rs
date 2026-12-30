@@ -1,30 +1,13 @@
 use super::*;
 
-#[derive(Debug, Clone, Deserialize)]
-struct PermissionScopeItem {
-    id: String,
-    label: String,
-    description: String,
-    enabled: bool,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct PermissionsView {
-    #[serde(default)]
-    scopes: Vec<PermissionScopeItem>,
-}
-
-async fn load_permissions<H: Host>(host: &H) -> Option<PermissionsView> {
-    call_json::<_, _, PermissionsView>(host, services::DEVTOOLS, "get_permissions", &Value::Null)
-        .await
-        .ok()
-}
-
+use nacho_contracts::permissions::{
+    AllowlistValue, GetZoneGrantsRes, Grants, ListPermissionSpecsRes, PermissionEnforcement,
+    PermissionSpec, PermissionValue, ROOT_ZONE_ID, ZoneGrants, is_at_most,
+};
 const FEEDBACK: &str = "permission_feedback";
 
 #[derive(serde::Serialize, Deserialize)]
 struct Notice {
-    scope: Option<String>,
     state: SaveState,
 }
 
@@ -37,15 +20,10 @@ enum SaveState {
 
 impl Notice {
     fn show(&self) -> UiNode {
-        match (&self.state, self.scope.is_some()) {
-            (SaveState::Saving, true) => feedback("Saving…", UiTone::Muted),
-            (SaveState::Saving, false) => feedback("Resetting…", UiTone::Muted),
-            (SaveState::Saved, true) => feedback("Saved", UiTone::Success),
-            (SaveState::Saved, false) => feedback("Live UI overrides cleared.", UiTone::Success),
-            (SaveState::Failed, true) => {
-                feedback("Couldn’t save this permission. Try again.", UiTone::Danger)
-            }
-            (SaveState::Failed, false) => feedback(
+        match self.state {
+            SaveState::Saving => feedback("Resetting…", UiTone::Muted),
+            SaveState::Saved => feedback("Live UI overrides cleared.", UiTone::Success),
+            SaveState::Failed => feedback(
                 "Couldn’t reset live UI overrides. Try again.",
                 UiTone::Danger,
             ),
@@ -58,17 +36,11 @@ pub(super) async fn apply<H: Host>(
     mut request: UiActionReq,
     client_context: Option<UiClientContext>,
 ) -> Result<UiActionRes, HostError> {
-    let scope = if request.action_id == "toggle_scope" {
-        let Some(scope) = crate::state::payload_string(&request.payload, "scope") else {
-            return Ok(crate::api::failed("Missing permission scope".into()));
-        };
-        Some(scope)
-    } else {
-        None
-    };
+    if request.action_id != "reset_overrides" {
+        return change(host, request).await;
+    }
     request.service = services::DEVTOOLS.into();
     let mut notice = Notice {
-        scope,
         state: SaveState::Saving,
     };
     report(host, &notice).await?;
@@ -108,22 +80,28 @@ pub(super) async fn section(host: &impl Host) -> UiNode {
         .items(chat::composer::permission_dropdown_items(&state))
         .build();
     let mode = identity_row(icon, "Default permission mode", description, Some(dropdown));
+    let editor = load(host, false).await;
+    let clear = editor.as_ref().map(|_| {
+        Action::new("clear-approvals", SERVICE, "clear_remembered_approvals")
+            .label("Clear remembered approvals")
+            .variant(ButtonVariant::Secondary)
+            .build()
+    });
     let approvals = identity_row(
         "shield-check",
         "Remembered approvals",
         "When you choose to remember an approval, it applies to matching requests.",
-        None,
+        clear,
     );
-    UiNode::Column {
-        gap: 16,
-        children: vec![
-            section_title("Permissions", "Choose when agents need your approval."),
-            nodes::boxed(
-                settings_group_style(),
-                vec![mode, UiNode::Divider, approvals],
-            ),
-        ],
-    }
+    let mut children = vec![
+        section_title("Permissions", "Choose when agents need your approval."),
+        nodes::boxed(
+            settings_group_style(),
+            vec![mode, UiNode::Divider, approvals],
+        ),
+    ];
+    children.extend(editor);
+    UiNode::Column { gap: 16, children }
 }
 
 pub(super) async fn devtools_section(
@@ -134,46 +112,24 @@ pub(super) async fn devtools_section(
     if !client.is_some_and(|c| c.form_factor == nacho_contracts::ui::UiFormFactor::Desktop) {
         return None;
     }
-    let view = load_permissions(host).await?;
-    let heading = nodes::bold(
-        "Agent self-editing permissions",
-        TextSize::Base,
-        UiTone::Default,
-    );
-    let notice = studio
-        .preferences
-        .get(FEEDBACK)
-        .and_then(|data| serde_json::from_value::<Notice>(data.clone()).ok());
-    let mut rows = Vec::new();
-    for scope in view.scopes {
-        if !rows.is_empty() {
-            rows.push(UiNode::Divider);
-        }
-        let mut children = vec![toggle_setting_row(ToggleRowSpec {
-            id: &format!("devtools-scope-{}", scope.id),
-            title: &scope.label,
-            subtitle: &scope.description,
-            checked: scope.enabled,
-            service: SERVICE,
-            action_id: "toggle_scope",
-            payload: json!({"scope":scope.id}),
-        })];
-        if let Some(entry) = notice
-            .as_ref()
-            .filter(|entry| entry.scope.as_deref() == Some(&scope.id))
-        {
-            children.push(entry.show());
-        }
-        rows.push(group_row(children));
+    let mut children = Vec::new();
+    children.extend(load(host, true).await);
+    let status = host
+        .call(services::KERNEL_CONTROL, "status", Value::Null)
+        .await
+        .ok();
+    if status
+        .as_ref()
+        .and_then(|s| s["active_services"].as_array())
+        .is_some_and(|services| services.iter().any(|s| s == services::DEVTOOLS))
+    {
+        let notice = studio
+            .preferences
+            .get(FEEDBACK)
+            .and_then(|n| serde_json::from_value(n.clone()).ok());
+        children.push(recovery(notice.as_ref()));
     }
-    let mut children = vec![heading];
-    if !rows.is_empty() {
-        children.push(nodes::boxed(settings_group_style(), rows));
-    }
-    children.push(recovery(
-        notice.as_ref().filter(|entry| entry.scope.is_none()),
-    ));
-    Some(UiNode::Column { gap: 16, children })
+    (!children.is_empty()).then_some(UiNode::Column { gap: 16, children })
 }
 
 fn recovery(notice: Option<&Notice>) -> UiNode {
@@ -201,4 +157,219 @@ fn recovery(notice: Option<&Notice>) -> UiNode {
         },
         children,
     )
+}
+
+pub(crate) struct ZoneEditorCtx<'a> {
+    pub specs: &'a [PermissionSpec],
+    pub zone: &'a ZoneGrants,
+    pub parent_effective: Option<&'a Grants>,
+}
+
+async fn load(host: &impl Host, developer: bool) -> Option<UiNode> {
+    let mut specs: ListPermissionSpecsRes =
+        call_json(host, services::PERMISSIONS, "list_specs", &Value::Null)
+            .await
+            .ok()?;
+    specs.specs.retain(|s| (s.group == "Devtools") == developer);
+    if specs.specs.is_empty() {
+        return None;
+    }
+    let res: GetZoneGrantsRes = call_json(
+        host,
+        services::PERMISSIONS,
+        "get_zone",
+        &json!({"zone_id":ROOT_ZONE_ID}),
+    )
+    .await
+    .ok()?;
+    Some(render_zone_editor(&ZoneEditorCtx {
+        specs: &specs.specs,
+        zone: &res.zone,
+        parent_effective: res.parent_effective.as_ref(),
+    }))
+}
+pub(crate) fn render_zone_editor(ctx: &ZoneEditorCtx<'_>) -> UiNode {
+    let mut children = Vec::new();
+    for specs in ctx.specs.chunk_by(|a, b| a.group == b.group) {
+        children.push(nodes::bold(
+            &specs[0].group,
+            TextSize::Base,
+            UiTone::Default,
+        ));
+        let mut rows = Vec::new();
+        for spec in specs {
+            if !rows.is_empty() {
+                rows.push(UiNode::Divider)
+            }
+            rows.push(editor(ctx, spec));
+        }
+        children.push(nodes::boxed(settings_group_style(), rows));
+    }
+    UiNode::Column { gap: 12, children }
+}
+
+fn editor(ctx: &ZoneEditorCtx<'_>, spec: &PermissionSpec) -> UiNode {
+    let value = ctx.zone.grants.get(&spec.id).unwrap_or(&spec.default_value);
+    let enforcement = match spec.enforcement {
+        PermissionEnforcement::ToolGate => "Tool gate",
+        PermissionEnforcement::Authority => "Authority",
+        PermissionEnforcement::Advisory => "Advisory",
+    };
+    let mut rows = vec![nodes::row(
+        8,
+        vec![
+            nodes::bold(&spec.label, TextSize::Sm, UiTone::Default),
+            UiNode::Badge {
+                label: enforcement.into(),
+                tone: UiTone::Muted,
+            },
+        ],
+    )];
+    if !spec.description.is_empty() {
+        rows.push(nodes::text(&spec.description, TextSize::Xs, UiTone::Muted))
+    }
+    match value {
+        PermissionValue::Bool(v) if !permitted(ctx, spec, &PermissionValue::Bool(!v)) => rows.push(
+            nodes::text("Disabled by parent", TextSize::Xs, UiTone::Muted),
+        ),
+        PermissionValue::Bool(v) => rows.push(UiNode::ToggleSwitch {
+            id: format!("permission-{}", spec.id),
+            label: None,
+            checked: *v,
+            service: SERVICE.into(),
+            plugin_id: ID.into(),
+            action_id: SET.into(),
+            payload: grant(ctx, spec, &PermissionValue::Bool(!v)),
+        }),
+        PermissionValue::Enum(_) => rows.push(nodes::row(
+            4,
+            spec.options
+                .iter()
+                .map(|o| choice(ctx, spec, &o.label, PermissionValue::Enum(o.value.clone())))
+                .collect(),
+        )),
+        _ => rows.extend(list_editor(ctx, spec, value)),
+    }
+    group_row(rows)
+}
+const SET: &str = "set_permission_grant";
+
+fn permitted(ctx: &ZoneEditorCtx<'_>, spec: &PermissionSpec, value: &PermissionValue) -> bool {
+    ctx.parent_effective
+        .is_none_or(|g| g.get(&spec.id).is_some_and(|p| is_at_most(spec, value, p)))
+}
+
+fn grant(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) -> Value {
+    json!({"zone_id":ctx.zone.zone_id,"spec_id":s.id,"value":v})
+}
+
+fn choice(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, label: &str, v: PermissionValue) -> UiNode {
+    let selected = ctx.zone.grants.get(&s.id).unwrap_or(&s.default_value) == &v;
+    Action::new(&format!("grant-{}-{label}", s.id), SERVICE, SET)
+        .label(label)
+        .variant(if selected {
+            ButtonVariant::Primary
+        } else {
+            ButtonVariant::Secondary
+        })
+        .disabled(selected || !permitted(ctx, s, &v))
+        .payload(grant(ctx, s, &v))
+        .build()
+}
+
+fn list_editor(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) -> Vec<UiNode> {
+    let mut rows = vec![];
+    if let PermissionValue::Allowlist(a) = v {
+        let list = match a {
+            AllowlistValue::List(_) => v.clone(),
+            AllowlistValue::Unrestricted => {
+                PermissionValue::Allowlist(AllowlistValue::List(Default::default()))
+            }
+        };
+        rows.push(nodes::row(
+            4,
+            vec![
+                choice(
+                    ctx,
+                    s,
+                    "Unrestricted",
+                    PermissionValue::Allowlist(AllowlistValue::Unrestricted),
+                ),
+                choice(ctx, s, "List", list),
+            ],
+        ));
+    }
+    let (PermissionValue::Allowlist(AllowlistValue::List(items))
+    | PermissionValue::Denylist(items)) = v
+    else {
+        return rows;
+    };
+    for item in items {
+        let mut next = v.clone();
+        if let PermissionValue::Allowlist(AllowlistValue::List(set))
+        | PermissionValue::Denylist(set) = &mut next
+        {
+            set.remove(item);
+        }
+        rows.push(nodes::row(
+            4,
+            vec![choice(ctx, s, &format!("{item} ×"), next)],
+        ));
+    }
+    rows.push(add_item(ctx, s, v));
+    rows
+}
+
+fn add_item(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) -> UiNode {
+    let id = format!("add-item-{}", s.id);
+    let input = UiNode::TextInput {
+        field_id: id.clone(),
+        placeholder: "New item".into(),
+        value: String::new(),
+        icon: None,
+        shortcut_hint: None,
+        masked: false,
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        submit_action: None,
+    };
+    let mut payload = grant(ctx, s, v);
+    payload["add_field"] = json!(id);
+    let button = Action::new(&format!("add-{}", s.id), SERVICE, SET)
+        .label("Add")
+        .payload(payload)
+        .fields(&[&id])
+        .build();
+    nodes::row(8, vec![input, button])
+}
+
+async fn change(host: &impl Host, request: UiActionReq) -> Result<UiActionRes, HostError> {
+    let mut payload = request.payload;
+    let method = if request.action_id == SET {
+        if let Some(field) = payload["add_field"].as_str() {
+            let Some(item) =
+                crate::state::payload_field(&payload, field).filter(|i| !i.trim().is_empty())
+            else {
+                return Ok(crate::api::failed("Enter an item".into()));
+            };
+            let mut value: PermissionValue = crate::host::decode(payload["value"].clone())?;
+            if let PermissionValue::Allowlist(AllowlistValue::List(items))
+            | PermissionValue::Denylist(items) = &mut value
+            {
+                items.insert(item.trim().into());
+            }
+            payload["value"] = json!(value);
+        }
+        "set_zone_grant"
+    } else {
+        "clear_remembered"
+    };
+    match host.call(services::PERMISSIONS, method, payload).await {
+        Ok(data) => Ok(UiActionRes {
+            ok: true,
+            message: None,
+            data,
+        }),
+        Err(e) => Ok(crate::api::failed(e.message)),
+    }
 }

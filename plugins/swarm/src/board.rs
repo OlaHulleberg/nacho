@@ -582,7 +582,9 @@ async fn create_worker<H: Host>(
         title: format!("@{} · {}", spec.name, board.title),
         parent_session_id: request.session_id.clone(),
     };
-    let _: SessionMeta = call_json(host, services::SESSION, "create_child_session", &create).await?;
+    let _: SessionMeta =
+        call_json(host, services::SESSION, "create_child_session", &create).await?;
+    crate::host::narrow(host, &request.session_id, &child_id).await?;
     runtime::inherit_project(host, &request.session_id, &child_id).await;
     runtime::inherit_runtime(host, &request.session_id, &child_id, request.runtime_id.as_deref()).await;
     store::bind_session(host, &child_id, &board.board_id).await?;

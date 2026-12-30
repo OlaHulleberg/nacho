@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterToolReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_permission: Option<crate::permissions::PermissionReq>,
     pub plugin_id: String,
     pub service: String,
     pub def: ToolDef,
@@ -85,4 +87,10 @@ pub struct TurnStatusRes {
     pub step: u32,
     #[serde(default)]
     pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ListToolsReq {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }

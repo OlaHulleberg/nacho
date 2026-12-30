@@ -34,6 +34,7 @@ pub mod services {
     pub const GITHUB_AUTHORITY: &str = "service.github_authority";
     pub const WORKSPACE_GIT: &str = "service.workspace_git";
     pub const DECISIONS: &str = "service.decisions";
+    pub const PERMISSIONS: &str = "service.permissions";
     pub const FS_LOCAL: &str = "service.fs_local";
     pub const SHELL_LOCAL: &str = "service.shell_local";
     pub const GIT_LOCAL: &str = "service.git_local";
@@ -81,6 +82,7 @@ pub mod topics {
     pub const AUTOMATIONS_UPDATED: &str = "automations.updated";
     pub const GITHUB_UPDATED: &str = "github.updated";
     pub const DECISIONS_UPDATED: &str = "decisions.updated";
+    pub const PERMISSIONS_UPDATED: &str = "permissions.updated";
     pub const USAGE_RECORDED: &str = "usage.recorded";
     pub const USAGE_UPDATED: &str = "usage.updated";
     pub const PLUGIN_DEACTIVATED: &str = "kernel.plugin.deactivated";
@@ -105,6 +107,7 @@ pub mod acp_remote;
 pub mod providers;
 pub mod model_catalog;
 pub mod projects;
+pub mod permissions;
 pub mod tools;
 pub mod commands;
 pub mod orchestration;

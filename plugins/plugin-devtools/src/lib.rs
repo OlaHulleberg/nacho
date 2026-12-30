@@ -11,8 +11,6 @@ mod manifest;
 #[cfg(feature = "native")]
 mod native;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
-mod permissions;
-#[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod scaffold;
 #[cfg(any(feature = "native", all(target_arch = "wasm32", target_os = "wasi")))]
 mod tools;
