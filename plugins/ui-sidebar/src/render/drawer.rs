@@ -208,6 +208,7 @@ fn append_results(rows: &mut Vec<UiNode>, input: &ThreadListInput<'_>) {
     let (pinned, threads) =
         pins::active_threads(input.sessions, input.projects, &query, input.sidebar_ui);
     let archived = archived_threads(input, &query);
+    rows.extend(super::zone_filter(input));
     let start = rows.len();
     if !pinned.is_empty() {
         rows.push(heading("Pinned"));

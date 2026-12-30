@@ -296,7 +296,7 @@ impl NachoSessionDo {
         )));
         plugins.push(Arc::new(
             crate::github_authority::plugin::GithubAuthorityPlugin::session(
-                sql,
+                self.state.clone(),
                 self.env.clone(),
             ),
         ));

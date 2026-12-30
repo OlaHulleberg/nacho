@@ -32,6 +32,10 @@ use crate::store;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct BoatAcpConfig {
+    #[serde(skip, default = "nacho_contracts::session::default_zone_id")]
+    zone_id: String,
+    #[serde(skip)]
+    zone_state: Option<String>,
     #[serde(skip)]
     pub separate_local: bool,
     #[serde(skip)]
@@ -57,6 +61,8 @@ pub(crate) struct BoatAcpConfig {
 impl Default for BoatAcpConfig {
     fn default() -> Self {
         Self {
+            zone_id: nacho_contracts::session::default_zone_id(),
+            zone_state: None,
             separate_local: false,
             restored_generation: None,
             connection: Default::default(),
@@ -422,6 +428,7 @@ async fn ensure_endpoint<H: Host>(
     defer_if_busy: bool,
 ) -> Result<Value, HostError> {
     let mut cfg = require_config(host).await?;
+    configure_zone(host, &mut cfg, &req.zone_id).await?;
     ensure_proxy_token(host, &mut cfg).await?;
     let idle_secs = req.idle_timeout_secs.max(lease::DEFAULT_IDLE_TTL_SECS);
     let policy = LeasePolicy::from_config(&cfg);
@@ -585,7 +592,7 @@ async fn try_direct_resume<H: Host>(
         return Ok(None);
     }
     report_status(host, cfg, ctx.session_id, "Waking Boat.dev VM...").await;
-    let scope = Scope::new(host, cfg, None).await?;
+    let scope = Scope::new_for_zone(host, cfg, None, &cfg.zone_id).await?;
     let resume_req = ResumeBoundReq {
         id,
         machine: &cfg.machine_type,
@@ -1125,7 +1132,7 @@ async fn acquire_or_reuse_vm<H: Host>(
     if let Some(record) = ctx.prefetched.take() {
         return Ok((record, had_cached));
     }
-    let scope = Scope::new(host, cfg, None).await?;
+    let scope = Scope::new_for_zone(host, cfg, None, &cfg.zone_id).await?;
     let mut body =
         json!({"name":"Nacho ACP Proxy","type":cfg.machine_type,"ttlSeconds":ctx.op_ttl_secs});
     if let Some(snapshot) = cfg
@@ -1255,7 +1262,7 @@ async fn get_sandbox_record<H: Host>(
     cfg: &BoatAcpConfig,
     sandbox_id: &str,
 ) -> Result<Option<SandboxRecord>, HostError> {
-    Scope::new(host, cfg, None)
+    Scope::new_for_zone(host, cfg, None, &cfg.zone_id)
         .await?
         .inspect(host, cfg, sandbox_id)
         .await
@@ -1299,7 +1306,10 @@ async fn load_effective_config<H: Host>(host: &H) -> Result<BoatAcpConfig, HostE
 }
 
 impl BoatAcpConfig {
-    fn state_key(&self) -> &'static str {
+    fn state_key(&self) -> &str {
+        if let Some(key) = &self.zone_state {
+            return key;
+        }
         if self.separate_local {
             "local_vm_state"
         } else {
@@ -1510,4 +1520,29 @@ async fn cloud_selected<H: Host>(host: &H) -> Result<bool, HostError> {
 
 async fn operation_pool(host: &impl Host) -> Result<Option<Pool>, HostError> {
     Pool::for_operation(host, services::ACP_REMOTE, load_effective_config(host)).await
+}
+
+async fn configure_zone(
+    host: &impl Host,
+    cfg: &mut BoatAcpConfig,
+    zone: &str,
+) -> Result<(), HostError> {
+    if !nacho_contracts::permissions::valid_zone_id(zone) {
+        return Err(HostError::new("invalid_zone", "Invalid zone"));
+    }
+    cfg.zone_id = zone.into();
+    if zone == "root" {
+        return Ok(());
+    }
+    cfg.zone_state = Some(format!("zone_vm_state:{zone}"));
+    cfg.restored_generation = None;
+    cfg.snapshot_name = None;
+    let key = format!("zone_proxy_token:{zone}");
+    let deployment = cfg.deployment(host).await?;
+    let token = nacho_boat_client::ownership::digest(format!(
+        "nacho-acp-zone:{zone}:{deployment}:{}",
+        cfg.api_key.trim()
+    ));
+    cfg.proxy_token = format!("nacp_{token}");
+    store::put(host, NAMESPACE, &key, &cfg.proxy_token).await
 }

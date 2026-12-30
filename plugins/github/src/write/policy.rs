@@ -170,10 +170,22 @@ pub(super) async fn for_op<H: Host>(
     host: &H,
     cfg: &GithubConfig,
     op: &WriteOp,
+    session: &str,
 ) -> Result<Access, HostError> {
     let view = matching_view(host, cfg).await?;
     let (target, branch) = super::op_scope(op);
-    let access = access(&view, target, branch)?;
+    let mut access = access(&view, target, branch)?;
+    let grants = crate::tools::grants(host, session).await?;
+    crate::policy_rules::require_access(&grants, target, true)
+        .map_err(|code| HostError::new(code, code))?;
+    if let Some(branch) = branch {
+        crate::policy_rules::require_ref(&grants, &format!("refs/heads/{branch}"), false)
+            .map_err(|code| HostError::new(code, code))?
+    }
+    if matches!(grants.get("github.access"),Some(nacho_contracts::permissions::PermissionValue::Enum(v)) if v=="ask")
+    {
+        access.policy = GithubCloudWritePolicy::Ask
+    }
     match op {
         WriteOp::PutFile { .. } if branch.is_none_or(str::is_empty) => {
             implicit_target(host, cfg, &view, target, None).await?

@@ -22,6 +22,9 @@ impl HostError {
 pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 pub(crate) trait AuthorityHost: Sync {
+    fn zone(&self) -> &str {
+        "root"
+    }
     fn call<'a>(
         &'a self,
         service: &'a str,

@@ -201,6 +201,7 @@ fn latest_task_by_child(tasks: &[TaskView]) -> BTreeMap<&str, &TaskView> {
 
 fn synthetic_session(task: &TaskView) -> SessionMeta {
     SessionMeta {
+        zone_id: nacho_contracts::session::default_zone_id(),
         id: task.child_session_id.clone(),
         title: task.title.clone(),
         title_source: Default::default(),

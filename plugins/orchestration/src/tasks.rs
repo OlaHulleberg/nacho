@@ -89,6 +89,10 @@ pub(crate) async fn delegate_task<H: Host>(
     request: DelegateTaskReq,
 ) -> Result<DelegateTaskRes, HostError> {
     host.require_spawn()?;
+    let zone = crate::threads::zone(host, &request.parent_session_id).await?;
+    if request.zone_id.as_ref().is_some_and(|id| *id != zone) {
+        return Err(HostError::new("zone_forbidden", "Child zone mismatch"));
+    }
     let mut task = create_delegated_task(host, request).await?;
     store::save_task(host, &task).await?;
     emit_updated(host, &task).await;
@@ -654,6 +658,9 @@ pub(crate) async fn task_status<H: Host>(
         }
         result => result?,
     };
+    if let Some(caller) = reader {
+        crate::threads::visible(host, caller, &task.child_session_id).await?;
+    }
     recovery::children(host, &task.child_session_id).await;
     let active_children = store::active_children_of(host, &task.child_session_id).await?;
     if task.work_state == WorkState::WaitingForChildren && active_children == 0 {
@@ -938,6 +945,7 @@ async fn create_child_session<H: Host>(
     parent_session_id: &str,
 ) -> Result<SessionMeta, HostError> {
     let req = CreateChildSessionReq {
+        zone_id: None,
         id: id.to_owned(),
         title: title.to_owned(),
         parent_session_id: parent_session_id.to_owned(),

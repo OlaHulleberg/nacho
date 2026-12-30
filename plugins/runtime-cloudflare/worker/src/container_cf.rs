@@ -138,13 +138,13 @@ mod wasm {
 
     const CONTAINER_BASE_URL: &str = "https://sandbox.internal";
     pub(crate) async fn workspace_call<T: serde::de::DeserializeOwned>(
-        env: &Env,
+        env: &Env, sql:&worker::SqlStorage,
         id: &str,
         method: &str,
         body: Value,
     ) -> Result<T, String> {
         let stub = container_stub(env, id)?;
-        let mut req = build_request(
+        let mut req = build_request(sql,
             id,
             Method::Post,
             &format!("/ws/v2/{method}"),
@@ -171,7 +171,7 @@ mod wasm {
     }
 
     pub(crate) async fn workspace_blob(
-        env: &Env,
+        env: &Env, sql:&worker::SqlStorage,
         id: &str,
         key: &str,
         data: Option<Vec<u8>>,
@@ -183,6 +183,7 @@ mod wasm {
         let url = format!("{CONTAINER_BASE_URL}/ws/v2/blob/{key}");
         let mut init = RequestInit::new();
         let headers = Headers::new();
+        stamp(&headers,sql,id)?;
         headers
             .set("x-nacho-session-id", id)
             .map_err(|e| e.to_string())?;
@@ -245,11 +246,11 @@ mod wasm {
         pub git: Option<GitExecContext<'a>>,
     }
 
-    pub async fn is_available(env: &Env, session_id: &str) -> bool {
+    pub async fn is_available(env: &Env, sql:&worker::SqlStorage, session_id: &str) -> bool {
         if !has_container_binding(env) {
             return false;
         }
-        status(env, session_id).await.state != ComputeState::IsolateOnly
+        status(env,sql, session_id).await.state != ComputeState::IsolateOnly
     }
 
     pub fn has_container_binding(env: &Env) -> bool {
@@ -306,7 +307,13 @@ mod wasm {
         id.get_stub().map_err(|e| e.to_string())
     }
 
+    fn stamp(headers:&Headers,sql:&worker::SqlStorage,id:&str)->Result<(),String>{
+        let meta=crate::worker_app::turns::session_meta(sql,id).ok_or("Missing container session")?;
+        headers.set("x-nacho-zone-id",&meta.zone_id).map_err(|e|e.to_string())
+    }
+
     fn build_request(
+        sql:&worker::SqlStorage,
         session_id: &str,
         method: Method,
         path: &str,
@@ -315,6 +322,7 @@ mod wasm {
         let url = format!("{CONTAINER_BASE_URL}{path}");
         let headers = Headers::new();
         let _ = headers.set("content-type", "application/json");
+        stamp(&headers,sql,session_id)?;
         let _ = headers.set("x-nacho-session-id", session_id);
         let mut init = RequestInit::new();
         init.with_method(method);
@@ -340,23 +348,22 @@ mod wasm {
     }
 
     async fn fetch_probe(
-        env: &Env,
+        env: &Env, sql:&worker::SqlStorage,
         session_id: &str,
         ensure: bool,
         timeout_ms: u64,
     ) -> Option<ContainerProbe> {
         let stub = container_stub(env, session_id).ok()?;
         let request = if ensure {
-            build_request(
+            build_request(sql,
                 session_id,
                 Method::Post,
                 "/__sandbox/ensure",
                 Some("{}".to_owned()),
             )
         } else {
-            build_request(session_id, Method::Get, "/__sandbox/status", None)
-        }
-        .ok()?;
+            build_request(sql, session_id, Method::Get, "/__sandbox/status", None)
+        }.ok()?;
         let text = deadline::within(timeout_ms, async move {
             let mut resp = stub
                 .fetch_with_request(request)
@@ -369,15 +376,15 @@ mod wasm {
         Some(parse_probe_payload(session_id, &text))
     }
 
-    pub async fn probe(env: &Env, session_id: &str) -> Option<ContainerProbe> {
-        fetch_probe(env, session_id, false, 3_500).await
+    pub async fn probe(env: &Env, sql:&worker::SqlStorage, session_id: &str) -> Option<ContainerProbe> {
+        fetch_probe(env,sql, session_id, false, 3_500).await
     }
 
-    pub async fn status(env: &Env, session_id: &str) -> ComputeStatus {
+    pub async fn status(env: &Env, sql:&worker::SqlStorage, session_id: &str) -> ComputeStatus {
         if container_stub(env, session_id).is_err() {
             return isolate_only_status(session_id);
         }
-        match probe(env, session_id).await {
+        match probe(env,sql, session_id).await {
             Some(probe) => probe.status,
             None => sleeping_status(session_id, None),
         }
@@ -478,9 +485,9 @@ mod wasm {
         }
     }
 
-    pub async fn sleep(env: &Env, session_id: &str) -> Result<ComputeStatus, String> {
+    pub async fn sleep(env: &Env, sql:&worker::SqlStorage, session_id: &str) -> Result<ComputeStatus, String> {
         let stub = container_stub(env, session_id)?;
-        let req = build_request(
+        let req = build_request(sql,
             session_id,
             Method::Post,
             "/__sandbox/sleep",
@@ -489,12 +496,12 @@ mod wasm {
         if stub_fetch(&stub, req).await?.status_code() >= 400 {
             return Err("Workspace handoff failed".into());
         }
-        Ok(status(env, session_id).await)
+        Ok(status(env,sql, session_id).await)
     }
 
-    pub async fn import_file(env: &Env, session_id: &str, body: Value) -> Result<(), String> {
+    pub async fn import_file(env: &Env, sql:&worker::SqlStorage, session_id: &str, body: Value) -> Result<(), String> {
         let stub = container_stub(env, session_id)?;
-        let request = build_request(
+        let request = build_request(sql,
             session_id,
             Method::Post,
             "/__sandbox/import-file",
@@ -508,14 +515,14 @@ mod wasm {
     }
 
     pub async fn snapshot_output(
-        env: &Env,
+        env: &Env, sql:&worker::SqlStorage,
         session_id: &str,
         path: &str,
         key: &str,
     ) -> Result<(), String> {
         let stub = container_stub(env, session_id)?;
         let body = serde_json::json!({"key":key, "path":path}).to_string();
-        let request = build_request(
+        let request = build_request(sql,
             session_id,
             Method::Post,
             "/__sandbox/attachment",
@@ -530,15 +537,20 @@ mod wasm {
     }
 
     pub async fn read_bytes(
-        env: &Env,
+        env: &Env, sql:&worker::SqlStorage,
         req: &nacho_contracts::workspace::ReadFileReq,
     ) -> Result<Value, String> {
-        if status(env, &req.session_id).await.state != ComputeState::Awake {
+        if status(env,sql, &req.session_id).await.state != ComputeState::Awake {
             return Err("Workspace is not awake; generate the file again before attaching".into());
         }
         let stub = container_stub(env, &req.session_id)?;
         let body = serde_json::to_string(req).map_err(|e| e.to_string())?;
-        let request = build_request(&req.session_id, Method::Post, "/read-bytes", Some(body))?;
+        let request = build_request(sql,
+            &req.session_id,
+            Method::Post,
+            "/read-bytes",
+            Some(body),
+        )?;
         let mut response = stub_fetch(&stub, request).await?;
         match response.status_code() {
             200 => response.json().await.map_err(|e| e.to_string()),
@@ -548,16 +560,16 @@ mod wasm {
     }
 
     async fn select_probe(
-        env: &Env,
+        env: &Env, sql:&worker::SqlStorage,
         req: &ExecRequest,
         git: Option<&GitExecContext<'_>>,
     ) -> Result<ContainerProbe, String> {
         if git.is_some_and(|item| item.handle.is_some()) {
-            fetch_probe(env, &req.session_id, true, 60_000)
+            fetch_probe(env,sql, &req.session_id, true, 60_000)
                 .await
                 .ok_or_else(|| "Container ensure request timed out".to_owned())
         } else {
-            probe(env, &req.session_id)
+            probe(env,sql, &req.session_id)
                 .await
                 .ok_or_else(|| "Container status probe timed out".to_owned())
         }
@@ -593,7 +605,14 @@ mod wasm {
             helper: helper_body(bootstrap.access),
         };
         let payload = serde_json::to_string(&body).map_err(|e| e.to_string())?;
-        let http_req = build_request(&req.session_id, Method::Post, "/exec/stream", Some(payload))?;
+        let http_req = build_request(&ctx.broker.sql(),
+            &req.session_id,
+            Method::Post,
+            "/exec/stream",
+            Some(payload),
+        )?;
+        let logical=crate::worker_app::turns::session_meta(&ctx.broker.sql(),target.session_id).ok_or("Missing session")?;
+        if http_req.headers().get("x-nacho-zone-id").map_err(|e|e.to_string())?.as_deref()!=Some(logical.zone_id.as_str()){return Err("zone identity mismatch".into())}
         let work = async {
             let mut resp = stub
                 .fetch_with_request(http_req)
@@ -622,7 +641,7 @@ mod wasm {
     ) -> Result<ExecResult, String> {
         let git = ctx.git.as_ref();
         let _command = ctx.gates.execution(&req.session_id).await;
-        let probe = select_probe(env, req, git).await?;
+        let probe = select_probe(env,&ctx.broker.sql(), req, git).await?;
         let attach_ctx = crate::workspace_broker::ContainerAttachCtx {
             ctx: git.map(|g| g.ctx),
             hydration: req.hydration.as_ref(),

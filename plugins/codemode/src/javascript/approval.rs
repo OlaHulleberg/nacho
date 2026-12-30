@@ -43,6 +43,11 @@ impl Bridge {
             .await;
         let payload = match response {
             Err(KernelError::ServiceNotFound(id)) if id == services::PERMISSIONS => {
+                let query=Payload::json(&json!({"id":self.session}))?;
+                let meta=self.ctx.call_service(services::SESSION,"get_session",query).await?;
+                if meta.parse_json::<Value>()?["session"]["zone_id"]!="root"{
+                    return Err(denied("Cannot verify zone"));
+                }
                 let key = json!({"namespace":nacho_contracts::permissions::ZONES_NAMESPACE,"key":self.session});
                 let res = self
                     .ctx

@@ -100,6 +100,7 @@ pub(super) async fn section(host: &impl Host) -> UiNode {
             vec![mode, UiNode::Divider, approvals],
         ),
     ];
+    children.extend(zone_card(host).await);
     children.extend(editor);
     UiNode::Column { gap: 16, children }
 }
@@ -230,10 +231,10 @@ fn editor(ctx: &ZoneEditorCtx<'_>, spec: &PermissionSpec) -> UiNode {
     }
     match value {
         PermissionValue::Bool(v) if !permitted(ctx, spec, &PermissionValue::Bool(!v)) => rows.push(
-            nodes::text("Disabled by parent", TextSize::Xs, UiTone::Muted),
+            nodes::text("Capped by parent", TextSize::Xs, UiTone::Muted),
         ),
         PermissionValue::Bool(v) => rows.push(UiNode::ToggleSwitch {
-            id: format!("permission-{}", spec.id),
+            id: format!("permission-{}-{}", ctx.zone.zone_id, spec.id),
             label: None,
             checked: *v,
             service: SERVICE.into(),
@@ -260,12 +261,12 @@ fn permitted(ctx: &ZoneEditorCtx<'_>, spec: &PermissionSpec, value: &PermissionV
 }
 
 fn grant(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) -> Value {
-    json!({"zone_id":ctx.zone.zone_id,"spec_id":s.id,"value":v})
+    json!({"zone_id":ctx.zone.zone_id,"expected_revision":ctx.zone.revision,"spec_id":s.id,"value":v})
 }
 
 fn choice(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, label: &str, v: PermissionValue) -> UiNode {
     let selected = ctx.zone.grants.get(&s.id).unwrap_or(&s.default_value) == &v;
-    Action::new(&format!("grant-{}-{label}", s.id), SERVICE, SET)
+    Action::new(&format!("grant-{}-{}-{label}", ctx.zone.zone_id,s.id), SERVICE, SET)
         .label(label)
         .variant(if selected {
             ButtonVariant::Primary
@@ -321,7 +322,7 @@ fn list_editor(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue)
 }
 
 fn add_item(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) -> UiNode {
-    let id = format!("add-item-{}", s.id);
+    let id = format!("add-item-{}-{}", ctx.zone.zone_id, s.id);
     let input = UiNode::TextInput {
         field_id: id.clone(),
         placeholder: "New item".into(),
@@ -335,7 +336,7 @@ fn add_item(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) ->
     };
     let mut payload = grant(ctx, s, v);
     payload["add_field"] = json!(id);
-    let button = Action::new(&format!("add-{}", s.id), SERVICE, SET)
+    let button = Action::new(&format!("add-{}-{}", ctx.zone.zone_id,s.id), SERVICE, SET)
         .label("Add")
         .payload(payload)
         .fields(&[&id])
@@ -345,7 +346,19 @@ fn add_item(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) ->
 
 async fn change(host: &impl Host, request: UiActionReq) -> Result<UiActionRes, HostError> {
     let mut payload = request.payload;
-    let method = if request.action_id == SET {
+    let method = if payload["zone_action"] == "create" {
+        let id = crate::state::payload_field(&payload, "new-zone-id").unwrap_or_default();
+        let parent = crate::state::payload_field(&payload, "new-zone-parent")
+            .filter(|p| !p.is_empty()).unwrap_or_else(|| "root".into());
+        payload = json!({"zone_id":id,"label":id,"parent_zone_id":parent});
+        "create_zone"
+    } else if payload["zone_action"] == "rename" {
+        let field = payload["label_field"].as_str().unwrap_or_default();
+        payload["label"] = json!(crate::state::payload_field(&payload, field));
+        "update_zone"
+    } else if payload["zone_action"] == "delete" {
+        "delete_zone"
+    } else if request.action_id == SET {
         if let Some(field) = payload["add_field"].as_str() {
             let Some(item) =
                 crate::state::payload_field(&payload, field).filter(|i| !i.trim().is_empty())
@@ -372,4 +385,91 @@ async fn change(host: &impl Host, request: UiActionReq) -> Result<UiActionRes, H
         }),
         Err(e) => Ok(crate::api::failed(e.message)),
     }
+}
+
+async fn zone_card(host: &impl Host) -> Option<UiNode> {
+    let res: nacho_contracts::permissions::ListZonesRes =
+        call_json(host, services::PERMISSIONS, "list_zones", &Value::Null)
+            .await
+            .ok()?;
+    let specs: ListPermissionSpecsRes =
+        call_json(host, services::PERMISSIONS, "list_specs", &Value::Null)
+            .await
+            .ok()?;
+    let subtitle = if res.zones.len() <= 1 {
+        "All threads run in root"
+    } else {
+        "Each zone is capped by its parent"
+    };
+    let mut rows = vec![identity_row(
+        "layers",
+        "Zones",
+        subtitle,
+        Some(new_zone()),
+    )];
+    for zone in res.zones.iter().filter(|z| z.zone_id != "root") {
+        let Ok(data) = call_json::<_, _, GetZoneGrantsRes>(
+            host,
+            services::PERMISSIONS,
+            "get_zone",
+            &json!({"zone_id":zone.zone_id}),
+        )
+        .await
+        else {
+            continue;
+        };
+        let has_children = res.zones.iter().any(|z| z.parent_zone_id.as_ref() == Some(&zone.zone_id));
+        rows.push(identity_row(
+            "layers",
+            &zone.label,
+            zone.parent_zone_id.as_deref().unwrap_or("root"),
+            Some(zone_controls(&data.zone, has_children)),
+        ));
+        rows.push(render_zone_editor(&ZoneEditorCtx {
+            specs: &specs.specs,
+            zone: &data.zone,
+            parent_effective: data.parent_effective.as_ref(),
+        }));
+    }
+    Some(nodes::boxed(settings_group_style(), rows))
+}
+
+fn zone_input(id: &str, hint: &str, value: &str) -> UiNode {
+    UiNode::TextInput {
+        field_id: id.into(),
+        placeholder: hint.into(),
+        value: value.into(),
+        icon: None,
+        shortcut_hint: None,
+        masked: false,
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        submit_action: None,
+    }
+}
+
+fn new_zone() -> UiNode {
+    let create = Action::new("create-zone", SERVICE, SET)
+        .label("New zone")
+        .payload(json!({"zone_action":"create"}))
+        .fields(&["new-zone-id", "new-zone-parent"])
+        .build();
+    nodes::row(6, vec![zone_input("new-zone-id", "Zone ID", ""),
+        zone_input("new-zone-parent", "Parent", "root"), create])
+}
+
+fn zone_controls(zone: &nacho_contracts::permissions::ZoneGrants, has_children: bool) -> UiNode {
+    let field = format!("label-{}", zone.zone_id);
+    let mut controls = vec![zone_input(&field, "Label", &zone.label),
+        Action::new(&format!("rename-{}",zone.zone_id), SERVICE, SET)
+            .label("Rename")
+            .payload(json!({"zone_action":"rename","zone_id":zone.zone_id,"label_field":field,
+                "expected_revision":zone.revision,"grants":zone.grants}))
+            .fields(&[&field]).build()];
+    if !has_children {
+        controls.push(Action::new(&format!("delete-{}",zone.zone_id),SERVICE,SET)
+            .label("Delete").payload(json!({"zone_action":"delete","zone_id":zone.zone_id,
+                "expected_revision":zone.revision})).build());
+    }
+    nodes::row(6, controls)
 }

@@ -531,8 +531,9 @@ async fn code_allowed(host: &impl Host, session: &str) -> bool {
     match host.call(services::PERMISSIONS, "evaluate", req).await {
         Ok(v) => v["allowed"] == true,
         Err(e) if missing_service(&e, services::PERMISSIONS) => {
-            if session == "root" {
-                return true;
+            let meta=host.call(services::SESSION,"get_session",json!({"id":session})).await;
+            if !meta.is_ok_and(|m|m["session"]["zone_id"]=="root") {
+                return false;
             }
             let key =
                 json!({"namespace":nacho_contracts::permissions::ZONES_NAMESPACE,"key":session});

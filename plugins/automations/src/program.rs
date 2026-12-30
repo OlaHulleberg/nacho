@@ -1,8 +1,7 @@
 use nacho_contracts::exec::CodeModeRunRes;
 use nacho_contracts::llm::PermissionMode;
 use nacho_contracts::permissions::{
-    GetZoneGrantsRes, ListPermissionSpecsRes, ROOT_ZONE_ID, ZONES_NAMESPACE, ZoneGrants,
-    is_grants_at_most,
+    GetZoneGrantsRes, ListPermissionSpecsRes, ROOT_ZONE_ID, ZoneGrants, is_grants_at_most,
 };
 use nacho_contracts::services;
 use serde_json::{Value, json};
@@ -69,19 +68,12 @@ pub(crate) async fn snapshot_zone(
     host: &impl Host,
     session: &str,
 ) -> Result<Option<ZoneGrants>, HostError> {
-    let key = json!({"namespace":ZONES_NAMESPACE,"key":session});
-    let record: nacho_contracts::storage::KvGetRes =
-        call_json(host, services::STORAGE, "kv_get", &key).await?;
-    let zone = if record.value.is_some() {
-        session
-    } else {
-        ROOT_ZONE_ID
-    };
+    let zone = crate::api::session_zone(host, session).await?;
     match call_json::<_, _, GetZoneGrantsRes>(
         host,
         services::PERMISSIONS,
         "get_zone",
-        &json!({"zone_id":zone}),
+        &json!({"zone_id":zone,"session_id":session}),
     )
     .await
     {

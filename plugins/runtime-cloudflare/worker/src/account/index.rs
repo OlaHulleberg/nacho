@@ -99,6 +99,11 @@ impl Db {
         let title = meta.as_ref().map(|m| m.title.as_str()).unwrap_or_default();
         let title = title[..title.floor_char_boundary(4096)].to_owned();
         let thread = Thread {
+            zone_id: meta
+                .as_ref()
+                .map_or_else(nacho_contracts::session::default_zone_id, |m| {
+                    m.zone_id.clone()
+                }),
             session_id: id.to_owned(),
             title,
             deleted,
@@ -202,10 +207,11 @@ pub(crate) async fn notify_pool_changed(env: &worker::Env) {
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn list_threads(
+    caller: &nacho_contracts::session::SessionMeta,
     env: &worker::Env,
     body: &serde_json::Value,
 ) -> std::result::Result<serde_json::Value, nacho_kernel::KernelError> {
-    let send = super::edge::internal(env, "/internal/threads/list", None, body);
+    let send = super::edge::scoped(env, "/internal/threads/list", None, body, Some(caller));
     crate::deadline::within(5000, send)
         .await
         .ok_or_else(|| nacho_kernel::KernelError::plugin("timeout", "Account thread list timed out"))?
@@ -214,8 +220,13 @@ pub(crate) async fn list_threads(
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn get_thread(env: &worker::Env, id: &str) -> Option<serde_json::Value> {
+    scoped_thread(env,id,None).await
+}
+
+#[cfg(target_arch="wasm32")]
+pub(crate) async fn scoped_thread(env:&worker::Env,id:&str,caller:Option<&SessionMeta>)->Option<serde_json::Value>{
     let body = serde_json::json!({ "session_id": id });
-    let send = super::edge::internal(env, "/internal/threads/get", None, &body);
+    let send = super::edge::scoped(env, "/internal/threads/get", None, &body,caller);
     crate::deadline::within(3000, send)
         .await
         .and_then(|result| result.ok())
@@ -242,6 +253,7 @@ pub(crate) async fn try_publish(
 ) -> std::result::Result<(), nacho_kernel::KernelError> {
     use nacho_kernel::KernelError;
 
+    let caller=crate::worker_app::turns::session_meta(&sql,&id);
     let mut update = Db(sql)
         .snapshot(&id, publication.deleted, super::edge::now())
         .map_err(|_| KernelError::plugin("account", "Cannot read thread snapshot"))?;
@@ -252,7 +264,7 @@ pub(crate) async fn try_publish(
     };
     update.prepare(publication);
     let body = serde_json::json!(update);
-    let send = super::edge::internal(&env, "/internal/threads/upsert", None, &body);
+    let send = super::edge::scoped(&env, "/internal/threads/upsert", None, &body,caller.as_ref());
     let result = crate::deadline::within(timeout, send)
         .await
         .ok_or_else(|| KernelError::plugin("timeout", "Account thread update timed out"))?

@@ -44,6 +44,7 @@ pub(crate) struct UiResponse {
 #[cfg(target_arch = "wasm32")]
 pub(crate) async fn ui_call(
     env: &worker::Env,
+    caller: Option<&nacho_contracts::session::SessionMeta>,
     path: &str,
     body: Value,
 ) -> Result<UiResponse, AuthorityError> {
@@ -62,6 +63,14 @@ pub(crate) async fn ui_call(
     init.headers
         .set(INTERNAL_HEADER, INTERNAL_VALUE)
         .map_err(|_| ui_unavailable())?;
+    if let Some(caller) = caller {
+        init.headers
+            .set(crate::worker_app::CALLER_ZONE_HEADER, &caller.zone_id)
+            .map_err(|_| ui_unavailable())?;
+        init.headers
+            .set(crate::worker_app::CALLER_SESSION_HEADER, &caller.id)
+            .map_err(|_| ui_unavailable())?;
+    }
     let payload = serde_json::to_string(&body).map_err(|_| ui_unavailable())?;
     init.with_body(Some(payload.into()));
     let url = format!("https://nacho.internal{path}");

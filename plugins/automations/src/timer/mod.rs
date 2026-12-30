@@ -68,10 +68,11 @@ async fn owner_mode(host: &impl Host, session: &str) -> Result<PermissionMode, H
 }
 
 async fn owned(host: &impl Host, session: &str, id: &str) -> Result<Automation, HostError> {
+    let zone=crate::api::session_zone(host,session).await?;
     store::load(host, id)
         .await?
         .filter(|item| {
-            item.kind == KIND
+            item.zone_id==zone && item.kind == KIND
                 && item.target_session_id == session
                 && matches!(item.action, Action::Program(_))
         })

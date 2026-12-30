@@ -63,6 +63,7 @@ pub(crate) struct PeerBootstrap {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PeerLaunchBody {
+    pub zone_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<AgentSource>,
     pub thread_id: String,
@@ -267,6 +268,13 @@ impl CfPeerThreads {
             .get_stub()
             .map_err(worker_failure)?;
         let mut init = RequestInit::new();
+        let caller = authority(&self.state, &self.env)?;
+        init.headers
+            .set(crate::worker_app::CALLER_ZONE_HEADER, &caller.zone_id)
+            .map_err(worker_failure)?;
+        init.headers
+            .set(crate::worker_app::CALLER_SESSION_HEADER, &caller.id)
+            .map_err(worker_failure)?;
         init.with_method(Method::Post);
         init.headers
             .set("content-type", "application/json")
@@ -295,7 +303,7 @@ impl CfPeerThreads {
             if !owner.starts_with("sub-") {
                 return Ok(owner);
             }
-            let row = account::get_thread(&self.env, &owner)
+            let row = account::scoped_thread(&self.env, &owner,Some(&authority(&self.state,&self.env)?))
                 .await
                 .ok_or_else(|| {
                     KernelError::plugin(
@@ -366,7 +374,8 @@ pub(crate) async fn caller_project_id(
     {
         return Some(receipt.project);
     }
-    account::get_thread(env, root_id)
+    let caller=turns::session_meta(sql,root_id)?;
+    account::scoped_thread(env,root_id,Some(&caller))
         .await
         .and_then(|thread| thread["project_id"].as_str().map(str::trim).map(str::to_owned))
         .filter(|id| !id.is_empty())
@@ -420,6 +429,7 @@ impl PeerThreads for CfPeerThreads {
             let model_json =
                 build_thread_model_json(req.provider_id.as_deref(), req.model_config.as_ref());
             let body = PeerLaunchBody {
+                zone_id: req.zone_id,
                 agent: req.agent,
                 thread_id: req.thread_id.clone(),
                 title: req.title,
@@ -441,8 +451,10 @@ impl PeerThreads for CfPeerThreads {
         req: ListThreadsReq,
     ) -> BoxFuture<'static, Result<ListThreadsRes, KernelError>> {
         let env = self.env.clone();
+        let caller = authority(&self.state, &env);
         Box::pin(async move {
-            let value = account::list_threads(&env, &json!(req)).await?;
+            let caller = caller?;
+            let value = account::list_threads(&caller, &env, &json!(req)).await?;
             serde_json::from_value(value).map_err(|err| KernelError::Serialization(err.to_string()))
         })
     }
@@ -486,7 +498,7 @@ impl PeerThreads for CfPeerThreads {
                     format!("thread {} not found", req.thread_id),
                 ));
             }
-            let target = account::get_thread(&client.env, &req.thread_id).await;
+            let target = account::scoped_thread(&client.env, &req.thread_id,Some(&authority(&client.state,&client.env)?)).await;
             check_account_thread(&req.thread_id, target.as_ref())?;
             client
                 .post_session(&req.thread_id, "/internal/orchestration/archive", &json!(req))
@@ -570,6 +582,13 @@ pub(crate) async fn dispatch_internal(
         "/internal/orchestration/launch" => {
             let body: PeerLaunchBody = serde_json::from_str(&text)
                 .map_err(|err| KernelError::Serialization(err.to_string()))?;
+            let caller = req
+                .headers()
+                .get(crate::worker_app::CALLER_ZONE_HEADER)
+                .map_err(worker_failure)?;
+            if caller.as_deref() != Some("root") && (caller.is_none() || caller != body.zone_id) {
+                return json_response(&json!({"code":"zone_forbidden"}), 403);
+            }
             handle_launch(ctx, body).await
         }
         "/internal/orchestration/read" => {
@@ -697,6 +716,7 @@ async fn handle_launch(
     body: PeerLaunchBody,
 ) -> Result<Value, KernelError> {
     let create = CreateSessionReq {
+        zone_id: body.zone_id.clone(),
         id: body.thread_id.clone(),
         title: body.title.clone(),
     };
@@ -1035,3 +1055,22 @@ async fn latest_event_summary(kernel: &Kernel, session_id: &str) -> Option<Strin
         .map(str::to_owned)
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn authority(state: &State, env: &Env) -> Result<SessionMeta, KernelError> {
+    let ns = env
+        .durable_object(SESSION_BINDING)
+        .map_err(worker_failure)?;
+    let sql = state.storage().sql();
+    let rows = sql
+        .exec("SELECT key FROM kv WHERE namespace='sessions'", vec![])
+        .and_then(|c| c.to_array::<Value>())
+        .map_err(worker_failure)?;
+    rows.iter()
+        .filter_map(|r| r["key"].as_str())
+        .find(|id| {
+            ns.id_from_name(id)
+                .is_ok_and(|v| v.to_string() == state.id().to_string())
+        })
+        .and_then(|id| turns::session_meta(&sql, id))
+        .ok_or_else(|| KernelError::plugin("thread_not_found", "Missing authority"))
+}

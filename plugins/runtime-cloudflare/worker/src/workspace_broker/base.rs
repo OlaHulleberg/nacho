@@ -147,14 +147,23 @@ impl<'a> Base<'a> {
     }
 
     async fn authorize(&self) -> Result<Option<&str>> {
+        crate::storage_do::refresh_zones(self.env, &self.db.sql())
+            .await
+            .map_err(|e| e.to_string())?;
+        let db = Db::from_sql(self.db.sql());
+        let zone = db.session_zone(&self.session).map_err(|e| e.message)?;
+        db.authorize_repo(&zone, self.repo.split_once('/'), false)
+            .map_err(|e| e.message)?;
         if self.binding.is_none() {
             return Ok(None);
         }
         self.check_binding()?;
         if self.authorization.get().is_none() {
             let (owner, repo) = self.repo.split_once('/').ok_or("Invalid repository")?;
+            let caller = crate::worker_app::turns::session_meta(&self.db.sql(), &self.session);
             let policy = crate::github_authority::internal::ui_call(
                 self.env,
+                caller.as_ref(),
                 "/internal/github/effective-policy",
                 json!({"owner":owner,"repo":repo}),
             )
@@ -170,8 +179,9 @@ impl<'a> Base<'a> {
             }
             let response = crate::github_authority::internal::ui_call(
                 self.env,
+                caller.as_ref(),
                 "/internal/github/upstream",
-                json!({}),
+                json!({"owner":owner,"repo":repo}),
             )
             .await
             .map_err(|e| e.message)?;

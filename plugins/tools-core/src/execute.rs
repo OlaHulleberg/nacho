@@ -68,6 +68,17 @@ fn decode_args<T: DeserializeOwned>(arguments: &Value) -> Result<T, HostError> {
 }
 
 async fn project_info<H: Host>(host: &H, session_id: &str) -> Option<ProjectInfo> {
+    if !crate::api::permission_allowed(
+        host,
+        session_id,
+        Some(&nacho_contracts::permissions::PermissionReq::enabled(
+            "runtime.allow_local",
+        )),
+    )
+    .await
+    {
+        return None;
+    }
     let request = GetSessionProjectReq {
         session_id: session_id.to_owned(),
     };

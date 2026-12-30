@@ -221,7 +221,7 @@ impl CfExecRouterPlugin {
         if self.mounted_ctx().is_some() && sandbox_cf::has_any_sandbox(&self.env).await {
             return true;
         }
-        is_available(&self.env, session_id).await
+        is_available(&self.env, &self.sql, session_id).await
     }
 
     async fn run_container(
@@ -247,7 +247,7 @@ impl CfExecRouterPlugin {
         mounted: Option<&Context>,
         event_session_id: &str,
     ) -> Result<ExecResult, KernelError> {
-        if !is_available(&self.env, &req.session_id).await {
+        if !is_available(&self.env, &self.sql, &req.session_id).await {
             return Ok(error_exec_result(
                 "No Linux sandbox/container provider is ready. Configure Boat.dev in Settings -> Sandboxes or deploy Cloudflare Containers, or use Tier 1 POSIX/JS isolate tools.".to_owned(),
                 CONTAINER_BACKEND,
@@ -360,6 +360,11 @@ impl CfExecRouterPlugin {
         workspace_session_id: &str,
     ) -> Option<String> {
         let ctx = self.mounted_ctx()?;
+        let meta=turns::session_meta(&self.sql,logical_session_id)?;
+        let query=Payload::json(&json!({"zone_id":meta.zone_id})).ok()?;
+        let response=ctx.call_service(services::PERMISSIONS,"effective_grants",query).await.ok()?;
+        let policy=response.parse_json::<serde_json::Value>().ok()?;
+        if !matches!(policy["grants"]["github.access"]["value"].as_str(),Some("read_only"|"ask"|"full_access")){return None}
         let invocation = req.invocation.as_ref();
         let deadline = req
             .timeout_ms
@@ -523,7 +528,7 @@ async fn read_container_file(
         .mounted_ctx()
         .ok_or_else(|| plugin_err("workspace", "Not mounted"))?;
     if state.owner_kind != "isolate" {
-        return owner_bytes(&plugin.env, &ctx, &req, state).await;
+        return owner_bytes(&plugin.broker,&plugin.env, &ctx, &req, state).await;
     }
     let bytes = View::open(&plugin.broker, &plugin.env, &ctx, &req.session_id)
         .await?

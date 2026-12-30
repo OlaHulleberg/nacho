@@ -40,7 +40,17 @@ fn repo_segment_valid(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
 }
 
-pub(super) fn gh_path_valid(path: &str) -> bool {
+pub(crate) fn gh_path_valid(path: &str) -> bool {
+    let raw = path.split('?').next().unwrap_or_default();
+    if raw.split('/').skip(1).enumerate().any(|(i, s)| {
+        matches!(s, "." | "..")
+            || (i < 3 && s.contains('%'))
+            || ["%25", "%2e", "%2f", "%5c"]
+                .iter()
+                .any(|v| s.to_ascii_lowercase().contains(v))
+    }) {
+        return false;
+    }
     path.starts_with('/')
         && path.len() <= 2048
         && !path.starts_with("//")
@@ -49,7 +59,7 @@ pub(super) fn gh_path_valid(path: &str) -> bool {
         && !path.contains("://")
 }
 
-pub(super) fn gh_graphql_is_mutation(body: Option<&Value>) -> bool {
+pub(crate) fn gh_graphql_is_mutation(body: Option<&Value>) -> bool {
     let Some(query) = body
         .and_then(|value| value.get("query"))
         .and_then(Value::as_str)
@@ -62,8 +72,12 @@ pub(super) fn gh_graphql_is_mutation(body: Option<&Value>) -> bool {
         .filter(|line| !line.trim_start().starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n");
+    let text = without_comments.trim_start();
+    if !text.starts_with('{') && !text.starts_with("query ") && !text.starts_with("query{") {
+        return true;
+    }
     without_comments
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, '{' | '(' | '$'))
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
         .any(|token| token == "mutation")
 }
 
@@ -75,7 +89,7 @@ pub(super) fn is_repo_path(path: &str) -> bool {
         .is_some_and(|segment| segment.eq_ignore_ascii_case("repos"))
 }
 
-pub(super) fn gh_repo_from_path(path: &str) -> Option<(String, String)> {
+pub(crate) fn gh_repo_from_path(path: &str) -> Option<(String, String)> {
     let path_only = path.split('?').next().unwrap_or(path);
     let parts: Vec<&str> = path_only
         .split('/')

@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS config_items (
 );
 CREATE INDEX IF NOT EXISTS config_rev ON config_items(rev);
 CREATE TABLE IF NOT EXISTS threads (
+    zone_id TEXT NOT NULL DEFAULT 'root',
     session_id TEXT PRIMARY KEY, title TEXT NOT NULL, title_source TEXT NOT NULL,
     kind TEXT NOT NULL, parent_session_id TEXT, forked_from_seq INTEGER,
     runtime_id TEXT NOT NULL, project_id TEXT, model_json TEXT,
@@ -29,6 +30,7 @@ CREATE TABLE IF NOT EXISTS active_runs (session_id TEXT PRIMARY KEY, expires_at_
 CREATE INDEX IF NOT EXISTS active_expiry ON active_runs(expires_at_ms);
 
 CREATE TABLE IF NOT EXISTS decision_roots (
+    zone_id TEXT NOT NULL DEFAULT 'root',
     root_session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
     has_pending INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
 );

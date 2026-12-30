@@ -87,7 +87,9 @@ pub(crate) async fn create<H: Host>(
     input.trigger.validate()?;
     let id = store::next_id(host, "auto").await?;
     let now = host.now_ms();
-    let automation = input.build(caller_session_id, id, now)?;
+    let mut automation = input.build(caller_session_id, id, now)?;
+    automation.zone_id = session_zone(host, caller_session_id).await?;
+    check_target(host, &automation).await?;
     store::save(host, &automation).await?;
     emit_changed(host, &automation).await;
     let _ = reschedule_timer(host).await;
@@ -105,6 +107,7 @@ pub(crate) async fn update<H: Host>(
         let expected = current.clone();
         let now = host.now_ms();
         apply_update(&mut current, input.clone(), now)?;
+        check_target(host, &current).await?;
         if store::save_if_match(host, &expected, &current).await? {
             emit_changed(host, &current).await;
             let _ = reschedule_timer(host).await;
@@ -252,11 +255,10 @@ async fn process_due<H: Host>(host: &H, record: Automation, now: u64) {
     }
 }
 
-async fn execute_action<H: Host>(
-    host: &H,
-    record: &Automation,
-    now: u64,
-) -> (String, String) {
+async fn execute_action<H: Host>(host: &H, record: &Automation, now: u64) -> (String, String) {
+    if let Err(e) = check_target(host, record).await {
+        return ("delivery_failed".into(), e.message);
+    }
     match &record.action {
         Action::Prompt { prompt } => match deliver_prompt(host, &record.target_session_id, prompt, source(record)).await {
             Ok(()) => ("delivered".to_owned(), format!("Prompted {}", record.target_session_id)),
@@ -288,7 +290,11 @@ async fn run_code_action<H: Host>(
         compute_tier: None,
         timeout_ms: Some(15_000),
         logical_session_id: None,
-        invocation: None,
+        invocation: Some(nacho_contracts::tools::ToolInvocation {
+            external: true,
+            call_id: Some(format!("automation-{}-{now}", record.id)),
+            turn_id: None,
+        }),
     };
     let result: Result<nacho_contracts::exec::CodeModeRunRes, HostError> =
         call_json(host, services::CODEMODE, "run", &request).await;
@@ -442,4 +448,29 @@ pub(crate) async fn emit_changed<H: Host>(host: &H, automation: &Automation) {
 
 fn not_found(id: &str) -> HostError {
     HostError::new("automation_not_found", format!("automation {id} not found"))
+}
+
+pub(crate) async fn session_zone(host: &impl Host, id: &str) -> Result<String, HostError> {
+    let res: nacho_contracts::session::GetSessionRes =
+        call_json(host, services::SESSION, "get_session", &json!({"id":id})).await?;
+    res.session
+        .filter(|s| s.id == id && !s.archived)
+        .map(|s| s.zone_id)
+        .ok_or_else(|| HostError::new("thread_not_found", "Target unavailable"))
+}
+
+async fn check_target(host: &impl Host, item: &Automation) -> Result<(), HostError> {
+    if session_zone(host, &item.target_session_id).await? != item.zone_id {
+        return Err(not_found(&item.id));
+    }
+    Ok(())
+}
+
+pub(crate) async fn owned(host: &impl Host, session: &str, id: &str) -> Result<(), HostError> {
+    let zone = session_zone(host, session).await?;
+    store::load(host, id)
+        .await?
+        .filter(|a| a.zone_id == zone && a.target_session_id == session)
+        .map(|_| ())
+        .ok_or_else(|| not_found(id))
 }

@@ -806,6 +806,15 @@ fn random_id(prefix: &str) -> Result<String, HostError> {
 async fn create_session<H: Host>(host: &H, prompt: &str) -> Result<String, HostError> {
     let id = random_id("thread")?;
     let request = CreateSessionReq {
+        zone_id: host
+            .call(
+                services::STORAGE,
+                "kv_get",
+                json!({"namespace":"ui_state","key":"sidebar_ui"}),
+            )
+            .await
+            .ok()
+            .and_then(|v| v["value"]["zone_filter"].as_str().map(str::to_owned)),
         id: id.clone(),
         title: title_from(prompt),
     };

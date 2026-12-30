@@ -292,11 +292,18 @@ impl WorkspaceGitPlugin {
         })
     }
 
+    async fn refresh_zone(&self) -> Result<(), GitError> {
+        crate::storage_do::refresh_zones(&self.env, &self.state.storage().sql())
+            .await
+            .map_err(|_| GitError::new(403, "github_disabled", "Permissions unavailable"))
+    }
+
     async fn begin_git(
         &self,
         req: WorkspaceGitAccessReq,
     ) -> Result<WorkspaceGitAccessRes, GitError> {
         let db = self.db();
+        self.refresh_zone().await?;
         let logical = req.logical_session_id.as_deref();
         let now = self.now();
         let (invocation, capability) = db.redeem_handle(
@@ -409,6 +416,7 @@ impl WorkspaceGitPlugin {
         let mut req: MintRequest = serde_json::from_value(input)
             .map_err(|_| GitError::bad_request("Invalid mint request."))?;
         let db = self.db();
+        self.refresh_zone().await?;
         let turn_id = req.turn_id.take().map(TurnId::into_string);
         let session_id = req.workspace();
         let rt = self.fetch_runtime_auth().await;
@@ -849,6 +857,7 @@ impl WorkspaceGitPlugin {
 
     async fn push_exact(&self, req: WorkspaceGitPushReq) -> Result<WorkspaceGitPushRes, GitError> {
         let db = self.db();
+        self.refresh_zone().await?;
         let plan = plan_push(&db, &req)?;
         let now = self.now();
         let handle = self.create_push_dispatch(&db, &plan, &req, now)?;

@@ -28,6 +28,7 @@ pub(crate) struct GitScopes {
 #[derive(Debug, Clone)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) struct InvocationRow {
+    pub zone_id: String,
     pub invocation_id: String,
     pub kind: String,
     pub logical_session_id: String,
@@ -122,6 +123,7 @@ pub(crate) fn constant_time_equal(left: &str, right: &str) -> bool {
 
 fn parse_invocation_row(row: &Value) -> Option<InvocationRow> {
     Some(InvocationRow {
+        zone_id: row["zone_id"].as_str()?.into(),
         invocation_id: row["invocation_id"].as_str()?.to_owned(),
         kind: row["kind"].as_str()?.to_owned(),
         logical_session_id: row["logical_session_id"].as_str()?.to_owned(),
@@ -262,12 +264,15 @@ impl Db {
         (owner, repo): (&str, &str),
         account: (u64, u64),
     ) -> Result<(String, InvocationRow)> {
+        let zone = self.session_zone(req.logical_session_id)?;
+        self.check_binding_zone(&zone, owner, repo)?;
         let invocation_id = format!("giti_{}", &canonical_hex32()?[..16]);
         let handle = format!("{HANDLE_PREFIX}{}", canonical_hex32()?);
         let deadline = req.deadline_ms.unwrap_or(300_000).clamp(1, MAX_DEADLINE_MS);
         self.exec(
-            "INSERT INTO git_invocation(invocation_id,handle_digest,kind,logical_session_id,root_session_id,workspace_session_id,binding_generation,owner,repo,turn_id,call_id,external,scope_read,scope_intent,deadline_ms,state,created_at_ms,credential_generation,policy_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?)",
+            "INSERT INTO git_invocation(zone_id,invocation_id,handle_digest,kind,logical_session_id,root_session_id,workspace_session_id,binding_generation,owner,repo,turn_id,call_id,external,scope_read,scope_intent,deadline_ms,state,created_at_ms,credential_generation,policy_revision) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?,?)",
             vec![
+                zone.as_str().into(),
                 invocation_id.as_str().into(),
                 handle_digest(&handle).into(),
                 req.kind.into(),
@@ -386,6 +391,7 @@ impl Db {
         let Some(row) = self.invocation_by("handle_digest", &digest)? else {
             return Err(GitError::denied("Invalid Cloud Git provider handle."));
         };
+        self.check_invocation(&row)?;
         self.ensure_redeemable(&row, target, logical_session_id, now)?;
         let capability = format!("{CAPABILITY_PREFIX}{}", canonical_hex32()?);
         self.exec(
@@ -444,6 +450,7 @@ impl Db {
         now: i64,
     ) -> Result<(InvocationRow, Option<BindingRow>)> {
         let (row, binding) = self.active_capability(capability)?;
+        self.check_invocation(&row)?;
         if row.deadline_ms <= now as u64
             || row.created_at_ms.saturating_add(MAX_DEADLINE_MS) <= now as u64
         {

@@ -482,6 +482,7 @@ async fn ensure_child(ctx: &Context, child: &SessionMeta) -> Result<(), KernelEr
         .parse_json()?;
     if res.session.is_none() {
         let create = CreateChildSessionReq {
+            zone_id: None,
             id: child.id.clone(),
             title: child.title.clone(),
             parent_session_id: child

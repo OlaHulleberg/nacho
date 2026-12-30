@@ -82,7 +82,8 @@ fn apply_gh_env(
     capability: &str,
     auth: Option<&GithubRuntimeAuthRes>,
 ) {
-    if !auth.is_some_and(|item| item.connected) {
+    let gh_enabled=auth.is_some_and(|item|item.connected)&&!capability.is_empty();
+    if !gh_enabled {
         return;
     }
     if let Some(repo) = canonical_url.and_then(gh_repo_from_canonical_url) {

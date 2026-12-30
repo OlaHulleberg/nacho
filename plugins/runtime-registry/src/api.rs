@@ -128,6 +128,9 @@ async fn get_thread_runtime<H: Host>(
         Some(id) => id,
         None => snapshot(host).await?.1,
     };
+    if runtime_id == LOCAL {
+        zone_gate(host, &request.session_id, "runtime.allow_local", None).await?
+    }
     encode(&ThreadRuntimeRes {
         session_id: request.session_id,
         runtime_id,
@@ -138,6 +141,9 @@ async fn set_thread_runtime<H: Host>(
     host: &H,
     request: SetThreadRuntimeReq,
 ) -> Result<Value, HostError> {
+    if request.runtime_id == LOCAL {
+        zone_gate(host, &request.session_id, "runtime.allow_local", None).await?
+    }
     store::put(
         host,
         THREADS_NAMESPACE,
@@ -208,10 +214,14 @@ where
     let target = match target_for_thread(host, session_id).await {
         Ok(target) => target,
         Err(error) if error.code == "no_runtimes" => {
+            zone_gate(host, session_id, "runtime.allow_local", None).await?;
             return forward(host, services::LOOP, method, request).await;
         }
         Err(error) => return Err(error),
     };
+    if target.id == LOCAL {
+        zone_gate(host, session_id, "runtime.allow_local", None).await?
+    }
     match forward_turn(host, &target, method, encode(request)?).await {
         Err(error) if target.id == LOCAL && is_unknown_method(&error) => {
             forward(host, services::LOOP, method, request).await
@@ -536,4 +546,30 @@ async fn pool_operation<H: Host>(host: &H, input: Value) -> Result<Value, HostEr
         ));
     }
     host.call(&target.service, "pool_operation", input).await
+}
+
+async fn zone_gate(
+    host: &impl Host,
+    id: &str,
+    spec: &str,
+    item: Option<&str>,
+) -> Result<(), HostError> {
+    let query = json!({"session_id":id,"spec_id":spec,"item":item});
+    match host.call(services::PERMISSIONS, "evaluate", query).await {
+        Ok(v) if v["allowed"] == true => return Ok(()),
+        Err(e)
+            if matches!(e.code.as_str(), "service_not_found" | "unknown_service")
+                || e.message
+                    .contains("service 'service.permissions' not found") =>
+        {
+            let meta = host
+                .call(services::SESSION, "get_session", json!({"id":id}))
+                .await?;
+            if meta["session"]["zone_id"] == "root" {
+                return Ok(());
+            }
+        }
+        _ => {}
+    }
+    Err(HostError::new("zone_forbidden", spec))
 }

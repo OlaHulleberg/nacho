@@ -84,7 +84,7 @@ pub(crate) fn status(db: &Store, id: &str) -> Result<Status> {
 }
 
 enum SandboxOwner<'a> {
-    Container(&'a Env),
+    Container(&'a Env,&'a Store),
     Boat(&'a Context, bool),
 }
 impl SandboxOwner<'_> {
@@ -95,7 +95,7 @@ impl SandboxOwner<'_> {
         mut body: Value,
     ) -> Result<T> {
         match self {
-            Self::Container(env) => workspace_call(env, id, method, body).await,
+            Self::Container(env,db) => workspace_call(env,&db.sql(), id, method, body).await,
             Self::Boat(ctx, handoff) => {
                 if *handoff {
                     body["_idle_handoff"] = json!(true);
@@ -116,7 +116,7 @@ impl SandboxOwner<'_> {
     }
     async fn get(&self, id: &str, key: &str) -> Result<Vec<u8>> {
         match self {
-            Self::Container(env) => workspace_blob(env, id, key, None).await,
+            Self::Container(env,db) => workspace_blob(env,&db.sql(), id, key, None).await,
             Self::Boat(..) => {
                 let v: Value = self.call(id, "blob/get", json!({"hash":key})).await?;
                 serde_json::from_value(v["bytes"].clone()).map_err(err)
@@ -128,7 +128,7 @@ impl SandboxOwner<'_> {
             return Ok(Blobs::new());
         }
         match self {
-            Self::Container(_) => self.get_individual(id, keys).await,
+            Self::Container(..) => self.get_individual(id, keys).await,
             Self::Boat(..) => self.boat_get_batch(id, keys).await,
         }
     }
@@ -444,7 +444,7 @@ async fn hydrate_container_repo(
         "env": env_vars,
         "helper": helper,
     });
-    let res: Result<Value> = workspace_call(env, id, "hydrate-repo", body).await;
+    let res: Result<Value> = workspace_call(env,&db.sql(), id, "hydrate-repo", body).await;
     if let (Some(ctx), Some(h)) = (attach.ctx, handle.as_deref()) {
         finish_hydrate_handle(ctx, h).await;
     }
@@ -458,7 +458,7 @@ pub(crate) async fn attach_container(
     id: &str,
     attach: &ContainerAttachCtx<'_>,
 ) -> Result<u64> {
-    let info: WorkspaceInfo = workspace_call(env, id, "info", json!({})).await?;
+    let info: WorkspaceInfo = workspace_call(env,&db.sql(), id, "info", json!({})).await?;
     let binding = Owner {
         kind: "container",
         instance: id,
@@ -467,7 +467,7 @@ pub(crate) async fn attach_container(
     promote(
         env,
         &Broker { db, id },
-        &SandboxOwner::Container(env),
+        &SandboxOwner::Container(env,db),
         binding,
         attach,
     )
@@ -477,8 +477,8 @@ pub(crate) async fn attach_container(
 impl SandboxOwner<'_> {
     async fn put(&self, id: &str, key: &str, bytes: Vec<u8>) -> Result<()> {
         match self {
-            Self::Container(env) => {
-                workspace_blob(env, id, key, Some(bytes)).await?;
+            Self::Container(env,db) => {
+                workspace_blob(env,&db.sql(), id, key, Some(bytes)).await?;
             }
             Self::Boat(..) => {
                 let _: Value = self
@@ -553,9 +553,9 @@ async fn promote(
         info,
     } = owner;
     let Some(seed) = b.reserve(owner)? else {
-        if let SandboxOwner::Container(env) = remote {
+        if let SandboxOwner::Container(env,db) = remote {
             let _: WorkspaceInfo = workspace_call(
-                env,
+                env,&db.sql(),
                 b.id,
                 "info",
                 json!({"owner_do":b.db.owner_do,"epoch":info.epoch}),
@@ -580,7 +580,7 @@ async fn promote(
         ..*attach
     };
     let overlay = match remote {
-        SandboxOwner::Container(env) => hydrate_container_repo(b.db, env, b.id, &target).await?,
+        SandboxOwner::Container(env,_) => hydrate_container_repo(b.db, env, b.id, &target).await?,
         SandboxOwner::Boat(ctx, _) => {
             hydrate_boat_repo(b.db, ctx, b.id, target.hydration, target.logical_id)
                 .await
@@ -651,7 +651,7 @@ pub(crate) async fn demote(db: &Store, env: &Env, ctx: &Context, id: &str) -> Re
     let b = Broker { db, id };
     let state = b.ensure_state()?;
     let remote = match state.owner_kind.as_str() {
-        "container" => SandboxOwner::Container(env),
+        "container" => SandboxOwner::Container(env,db),
         "boat" => SandboxOwner::Boat(ctx, true),
         "isolate" => return Ok(()),
         _ => return Err("owner fenced".into()),
@@ -711,7 +711,7 @@ pub(crate) async fn commit_container(
         return Err("owner fenced".into());
     }
     let res: WorkspaceCommitRes = workspace_call(
-        env,
+        env,&db.sql(),
         id,
         "commit",
         json!({"epoch":epoch,"actor":"container","reason":"exec"}),
@@ -724,7 +724,7 @@ pub(crate) async fn commit_container(
     out.workspace_head_seq = Some(res.head_seq);
     out.workspace_committed = false;
     db.query("UPDATE workspace_state SET head_seq=max(head_seq,CAST(? AS INTEGER)) WHERE session_id=? AND epoch=?",&[&res.head_seq.to_string(),id,&epoch.to_string()])?;
-    b.replay(&SandboxOwner::Container(env), epoch, &res, Some(out))
+    b.replay(&SandboxOwner::Container(env,db), epoch, &res, Some(out))
         .await?;
     out.workspace_committed = true;
     Ok(())
@@ -869,7 +869,7 @@ pub(crate) async fn owner_file(
     let s = b.status().map_err(broker_err)?;
     let remote = match s.owner_kind.as_str() {
         "boat" => SandboxOwner::Boat(target.1, false),
-        "container" => SandboxOwner::Container(target.0),
+        "container" => SandboxOwner::Container(target.0,db),
         _ => return Err(broker_err("owner fenced")),
     };
     let (method, body) = files::request(q, s.epoch)?;
@@ -910,7 +910,7 @@ pub(crate) fn pull(
     Broker { db, id }.delta(cursor, after)
 }
 
-pub(crate) async fn owner_bytes(
+pub(crate) async fn owner_bytes(db:&Store,
     env: &Env,
     ctx: &Context,
     req: &ReadFileReq,
@@ -918,7 +918,7 @@ pub(crate) async fn owner_bytes(
 ) -> std::result::Result<Payload, nacho_kernel::KernelError> {
     let remote = match s.owner_kind.as_str() {
         "boat" => SandboxOwner::Boat(ctx, false),
-        "container" => SandboxOwner::Container(env),
+        "container" => SandboxOwner::Container(env,db),
         _ => return Err(broker_err("owner fenced")),
     };
     let data: WorkspaceFsReadRes = remote

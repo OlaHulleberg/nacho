@@ -170,6 +170,16 @@ pub(crate) async fn sync(
     device: Option<String>,
 ) -> Result<Value> {
     let change: Change = serde_json::from_value(input).map_err(|_| invalid())?;
+    let grants = service::authorize(host, change.repository.split_once('/'), true).await?;
+    if grants.get("github.webhooks")
+        != Some(&nacho_contracts::permissions::PermissionValue::Bool(true))
+    {
+        return Err(AuthorityError::new(
+            403,
+            "github_disabled",
+            "Webhooks disabled",
+        ));
+    }
     validate(db, &change)?;
     let existing = Hook::by_id(db, &change.id)?;
     let retry = existing.is_some();

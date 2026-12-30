@@ -54,7 +54,7 @@ impl CfContainerBackendPlugin {
     }
 
     async fn exec(&self, req: SandboxExecReq) -> Result<SandboxExecRes, KernelError> {
-        if !container_cf::is_available(&self.env, &req.exec.session_id).await {
+        if !container_cf::is_available(&self.env,&self.broker.sql(), &req.exec.session_id).await {
             return Err(KernelError::plugin(
                 "sandbox_unavailable",
                 "Cloudflare container binding is not available on this Worker.",
@@ -92,7 +92,7 @@ impl CfContainerBackendPlugin {
         let elapsed_secs = ((js_sys::Date::now() - start_ms).max(0.0) / 1000.0)
             .ceil()
             .max(1.0) as u64;
-        let compute_status = Some(container_cf::status(&self.env, &req.exec.session_id).await);
+        let compute_status = Some(container_cf::status(&self.env,&self.broker.sql(), &req.exec.session_id).await);
         Ok(SandboxExecRes {
             result,
             provider_id: "cloudflare".to_owned(),
@@ -126,18 +126,18 @@ async fn dispatch(
         }
         "status" => {
             let req: SandboxSessionReq = input.parse_json()?;
-            let status = container_cf::status(&plugin.env, &req.session_id).await;
+            let status = container_cf::status(&plugin.env,&plugin.broker.sql(), &req.session_id).await;
             Payload::json(&status)
         }
         "sleep" => {
             let req: SandboxSessionReq = input.parse_json()?;
-            let status = container_cf::sleep(&plugin.env, &req.session_id)
+            let status = container_cf::sleep(&plugin.env,&plugin.broker.sql(), &req.session_id)
                 .await
                 .map_err(|err| KernelError::plugin("cf_container", err))?;
             Payload::json(&status)
         }
         "read_bytes" => {
-            let data = container_cf::read_bytes(&plugin.env, &input.parse_json()?)
+            let data = container_cf::read_bytes(&plugin.env,&plugin.broker.sql(), &input.parse_json()?)
                 .await
                 .map_err(|err| KernelError::plugin("cf_container", err))?;
             Payload::json(&data)

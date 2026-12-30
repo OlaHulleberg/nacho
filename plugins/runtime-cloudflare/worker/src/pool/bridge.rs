@@ -158,7 +158,12 @@ impl Bridge {
     }
 
     async fn grant_request(&self, input: &Value) -> Result<Value, KernelError> {
-        let mut grant = self.request("/internal/acp-grant", input).await?;
+        let mut stamped = input.clone();
+        let id = input["session_id"].as_str().unwrap_or_default();
+        let meta = crate::worker_app::turns::session_meta(&self.turns.sql(), id)
+            .ok_or_else(|| KernelError::plugin("thread_not_found", "Missing grant session"))?;
+        stamped["zone_id"] = json!(meta.zone_id);
+        let mut grant = self.request("/internal/acp-grant", &stamped).await?;
         if grant["mcp_public_base_url"].is_null() {
             grant["mcp_public_base_url"] = json!(self.origin.get());
         }

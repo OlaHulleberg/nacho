@@ -85,6 +85,8 @@ const WORKER_API_VERSION: u32 = 6;
 #[cfg(target_arch = "wasm32")]
 const SSE_KEEPALIVE_SECS: u64 = 15;
 #[cfg(target_arch = "wasm32")]
+pub(crate) const CALLER_ZONE_HEADER: &str = "x-nacho-caller-zone";
+pub(crate) const CALLER_SESSION_HEADER: &str = "x-nacho-caller-session-id";
 pub(crate) const PUBLIC_ORIGIN_HEADER: &str = "x-nacho-public-origin";
 
 pub(crate) fn project_changes_view(
@@ -344,6 +346,8 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
         return not_found_response();
     }
     req.headers_mut()?.delete(PUBLIC_ORIGIN_HEADER)?;
+    req.headers_mut()?.delete(CALLER_ZONE_HEADER)?;
+    req.headers_mut()?.delete(CALLER_SESSION_HEADER)?;
     if webhooks::route(&req).is_some() {
         req.headers_mut()?.delete(account::edge::DEVICE)?;
         let namespace = env.durable_object(SESSION_BINDING)?;
@@ -413,6 +417,7 @@ pub struct NachoSessionDo {
 async fn bind_repo_id(
     env: &Env,
     body: &crate::workspace::Commit,
+    meta: Option<&nacho_contracts::session::SessionMeta>,
 ) -> Result<Option<u64>, KernelError> {
     let Some(origin) = body.origin.as_deref() else {
         return Ok(None);
@@ -427,6 +432,7 @@ async fn bind_repo_id(
     }
     let response = crate::github_authority::internal::ui_call(
         env,
+        meta,
         "/internal/github/repo-identity",
         json!({"owner": parsed.owner, "repo": parsed.repo}),
     )
@@ -529,6 +535,18 @@ impl NachoSessionDo {
         }
     }
 
+    async fn scope_service(&self,service:&str,method:&str,value:&mut Value)->Result<Option<Response>,KernelError>{
+        if self.role==Role::Session && service==services::ORCHESTRATION && value.is_object(){
+            let meta=crate::peer_threads::authority(&self.state,&self.env)?;
+            value["caller_session_id"]=json!(meta.id);
+        }
+        if service==services::PERMISSIONS && method=="delete_zone" {
+            let result=account::edge::internal(&self.env,"/internal/zone-in-use",None,value).await.map_err(worker_failure)?;
+            if result["in_use"]!=false{return json_response(&json!({"code":"zone_in_use"}),409).map(Some)}
+        }
+        Ok(None)
+    }
+
     async fn call_service(
         &self,
         kernel: &Kernel,
@@ -539,8 +557,12 @@ impl NachoSessionDo {
             return json_response(&json!({ "error": "invalid_service_path" }), 400);
         };
         let input = body_payload(req).await?;
-        let value: Value = input.parse_json()?;
-        if pool::blocked(service, method, &value, self.role == Role::Pool) {
+        let mut value: Value = input.parse_json()?;
+        if let Some(response)=self.scope_service(service,method,&mut value).await?{return Ok(response)}
+        let input=Payload::json(&value)?;
+        if !(self.role == Role::Ui && service == services::PERMISSIONS)
+            && pool::blocked(service, method, &value, self.role == Role::Pool)
+        {
             return json_response(&json!({"error":"use_pool_management"}), 403);
         }
         if self.role == Role::Session
@@ -648,7 +670,13 @@ impl NachoSessionDo {
         let sql = self.state.storage().sql();
         self.ensure_fast_tables(&sql)?;
         let body: crate::workspace::Commit = read_json(req).await?;
-        let repo_id = match bind_repo_id(&self.env, &body).await {
+        let repo_id = match bind_repo_id(
+            &self.env,
+            &body,
+            turns::session_meta(&sql, session_id).as_ref(),
+        )
+        .await
+        {
             Ok(id) => id,
             Err(err) => return error_response(&err, None).map_err(worker_failure),
         };
@@ -762,7 +790,7 @@ impl NachoSessionDo {
         {
             return json_response(&status, 200);
         }
-        let status = container_cf::status(&self.env, session_id).await;
+        let status = container_cf::status(&self.env,&self.state.storage().sql(), session_id).await;
         json_response(&status, 200)
     }
 
@@ -884,7 +912,7 @@ impl NachoSessionDo {
             self.demote(session_id, None, None).await?;
             return self.compute_status(kernel, session_id).await;
         }
-        match container_cf::sleep(&self.env, session_id).await {
+        match container_cf::sleep(&self.env,&self.state.storage().sql(), session_id).await {
             Ok(status) => json_response(&status, 200),
             Err(err) => json_response(&json!({ "error": err }), 400),
         }
@@ -1280,6 +1308,18 @@ impl NachoSessionDo {
         }
         self.remember_origin(req);
         let kernel = self.kernel().await?;
+        if path != "/internal/orchestration/launch" {
+            let zone = req
+                .headers()
+                .get(CALLER_ZONE_HEADER)
+                .map_err(worker_failure)?;
+            if zone.as_deref() != Some("root")
+                && !crate::peer_threads::authority(&self.state, &self.env)
+                    .is_ok_and(|m| Some(m.zone_id) == zone)
+            {
+                return json_response(&json!({"code":"thread_not_found"}), 404);
+            }
+        }
         if path == "/internal/orchestration/file" {
             let exec = self
                 .exec
@@ -1347,6 +1387,18 @@ impl NachoSessionDo {
         }
         if path.starts_with("/internal/git/") {
             return self.git_route(&path, req).await;
+        }
+        if path == "/internal/named-zones" && self.role == Role::Ui {
+            let kernel = self.kernel().await?;
+            let value: Value = kernel
+                .call_service(
+                    services::PERMISSIONS,
+                    "list_zones",
+                    Payload::json(&json!({}))?,
+                )
+                .await?
+                .parse_json()?;
+            return json_response(&value, 200);
         }
         if path.starts_with("/internal/github/") {
             return self.github(&path, req).await;

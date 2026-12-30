@@ -193,8 +193,17 @@ pub(crate) async fn permission_allowed(
                 || e.message
                     .contains(&format!("service '{}' not found", services::PERMISSIONS)) =>
         {
-            if session.is_empty() || session == "root" {
+            if session.is_empty() {
                 return true;
+            }
+            let Ok(meta) = host
+                .call(services::SESSION, "get_session", json!({"id":session}))
+                .await
+            else {
+                return false;
+            };
+            if meta["session"]["zone_id"] != "root" {
+                return false;
             }
             let key =
                 json!({"namespace":nacho_contracts::permissions::ZONES_NAMESPACE,"key":session});

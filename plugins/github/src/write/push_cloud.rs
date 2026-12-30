@@ -98,6 +98,9 @@ async fn resolve_cloud_facts<H: Host>(
     let root_session_id = super::session_display(host, session_id).await.0;
     let info = load_info(host, session_id, &root_session_id).await?;
     let (owner, repo) = bound_repo(&info)?;
+    let grants = crate::tools::grants(host, session_id).await?;
+    crate::policy_rules::require_access(&grants, Some((&owner, &repo)), true)
+        .map_err(|code| HostError::new(code, code))?;
     validate_repo(&owner, &repo)?;
     let branch = resolve_branch(&info, args)?;
     validate_branch(&branch)?;
@@ -709,7 +712,17 @@ async fn authorize_intent<H: Host>(
     let branch = ref_name.strip_prefix("refs/heads/");
     let access = super::policy::access(&view, Some((&req.owner, &req.repo)), branch)?;
     let (_, root) = intent_session_ids(req);
-    let authorization = access.authorization(host, &cfg, &root).await?;
+    let grants = crate::tools::grants(host, &req.logical_session_id).await?;
+    crate::policy_rules::require_access(&grants, Some((&req.owner, &req.repo)), true)
+        .map_err(|code| HostError::new(code, code))?;
+    crate::policy_rules::require_ref(&grants, &ref_name, is_zero_sha(&req.new_oid))
+        .map_err(|code| HostError::new(code, code))?;
+    let authorization = if matches!(grants.get("github.access"),Some(nacho_contracts::permissions::PermissionValue::Enum(v)) if v=="ask")
+    {
+        None
+    } else {
+        access.authorization(host, &cfg, &root).await?
+    };
     if authorization.is_none() && !valid_live_binding(req) {
         return Err(HostError::new(
             "push_requires_tool",

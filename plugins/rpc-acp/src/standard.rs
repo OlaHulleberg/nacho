@@ -82,7 +82,7 @@ impl AcpConnection {
         }
     }
 
-    pub fn accept(self: &Arc<Self>, message: Value) -> impl Future<Output = ()> + Send + 'static {
+    pub fn accept(self: &Arc<Self>, message: Value) -> impl Future<Output = ()> + 'static {
         let prompt = match message["method"].as_str() {
             Some("session/prompt") if message.get("id").is_some() => Some(self.register(&message)),
             Some("session/cancel" | "$/cancel_request") => {

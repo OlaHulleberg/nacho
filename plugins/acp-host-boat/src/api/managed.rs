@@ -248,6 +248,7 @@ async fn apply_foreground<H: Host>(
     cfg: &BoatAcpConfig,
 ) -> Result<Option<provision::Identity>, HostError> {
     let req = EnsureAcpEndpointReq {
+        zone_id: nacho_contracts::session::default_zone_id(),
         session_id: String::new(),
         force_refresh: true,
         idle_timeout_secs: 0,

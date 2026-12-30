@@ -11,7 +11,7 @@ use nacho_contracts::github::{
     GithubCloudWritePolicy, GithubRuntimeAuthRes,
 };
 
-use crate::github_policy::{effective_cloud_policy, validate_github_repo_policy};
+use nacho_github::policy_rules::{effective_cloud_policy,validate_github_repo_policy};
 use crate::http_body::{
     accept_wants_binary, header_value, is_binary_content_type, is_json_content_type,
 };
@@ -1109,6 +1109,7 @@ pub(crate) async fn api_request<H: AuthorityHost>(
     req: GithubAuthorityApiReq,
 ) -> Result<GithubAuthorityApiRes> {
     required_expected(req.expected_generation, req.expected_policy_revision)?;
+    authorize_api(host, &req).await?;
     let method = validate_method(&req.method)?;
     validate_relative_path(&req.relative_path)?;
     let accept = normalize_accept(req.accept.as_deref())?;
@@ -1134,7 +1135,9 @@ pub(crate) async fn upstream_auth<H: AuthorityHost>(
     db: &Db,
     expected_generation: Option<u64>,
     expected_policy_revision: Option<u64>,
+    repo: Option<(&str, &str)>,
 ) -> Result<UpstreamAuth> {
+    authorize(host, repo, false).await?;
     let row = db.load()?;
     check_expected(&row, expected_generation, expected_policy_revision)?;
     if !row.connected {
@@ -1307,4 +1310,48 @@ pub(crate) async fn settings_request<H: AuthorityHost>(
     }
     let view = settings_action(host, db, &action, payload).await?;
     Ok((json!(view), !matches!(action.as_str(), "status" | "get")))
+}
+
+pub(super) async fn authorize(
+    host: &impl AuthorityHost,
+    repo: Option<(&str, &str)>,
+    write: bool,
+) -> Result<nacho_contracts::permissions::Grants> {
+    let denied = || AuthorityError::new(403, "github_disabled", "GitHub is disabled");
+    if !nacho_contracts::permissions::valid_zone_id(host.zone()) {
+        return Err(denied());
+    }
+    let response = host
+        .call(
+            services::PERMISSIONS,
+            "effective_grants",
+            json!({"zone_id":host.zone()}),
+        )
+        .await
+        .map_err(|_| denied())?;
+    let grants: nacho_contracts::permissions::EffectiveGrantsRes =
+        serde_json::from_value(response).map_err(|_| denied())?;
+    nacho_github::policy_rules::require_access(&grants.grants, repo, write)
+        .map_err(|code| AuthorityError::new(403, code, code))?;
+    Ok(grants.grants)
+}
+
+async fn authorize_api(host: &impl AuthorityHost, req: &GithubAuthorityApiReq) -> Result<()> {
+    use crate::git_cf::gh_policy::{gh_path_valid, gh_repo_from_path};
+    if !gh_path_valid(&req.relative_path) {
+        return Err(AuthorityError::new(
+            403,
+            "github_path_not_allowed",
+            "Invalid path",
+        ));
+    }
+    let repo = gh_repo_from_path(&req.relative_path);
+    let write = !matches!(req.method.to_ascii_uppercase().as_str(), "GET" | "HEAD");
+    authorize(
+        host,
+        repo.as_ref().map(|(o, r)| (o.as_str(), r.as_str())),
+        write,
+    )
+    .await?;
+    Ok(())
 }

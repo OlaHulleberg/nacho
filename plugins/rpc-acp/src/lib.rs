@@ -36,6 +36,8 @@ const DEFAULT_MAX_STEPS: u32 = 128;
 #[derive(Deserialize)]
 struct NewSessionParams {
     #[serde(default)]
+    zone_id: Option<String>,
+    #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     title: String,
@@ -160,7 +162,7 @@ impl RpcAcpPlugin {
             Some(id) => id,
             None => self.next_session_id().await?,
         };
-        let payload = json!({ "id": id, "title": request.title });
+        let payload = json!({ "id": id, "title": request.title, "zone_id":request.zone_id });
         self.call(services::SESSION, "create_session", payload)
             .await
     }

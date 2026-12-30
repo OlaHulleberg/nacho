@@ -58,8 +58,15 @@ async fn create_session<S: Store + Sync>(
     store: &S,
     request: CreateSessionReq,
 ) -> Result<Value, Fault> {
+    let zone_id = request
+        .zone_id
+        .unwrap_or_else(nacho_contracts::session::default_zone_id);
+    if !nacho_contracts::permissions::valid_zone_id(&zone_id) {
+        return Err(Fault::new("invalid_zone", "Invalid zone identifier"));
+    }
     let now = codec::next_timestamp_ms();
     let meta = SessionMeta {
+        zone_id,
         id: request.id,
         title: request.title,
         title_source: Default::default(),
@@ -78,8 +85,16 @@ async fn create_child_session<S: Store + Sync>(
     store: &S,
     request: CreateChildSessionReq,
 ) -> Result<Value, Fault> {
+    let zone_id = inherited(store, &request.parent_session_id).await?;
+    if request.zone_id.is_some_and(|id| id != zone_id) {
+        return Err(Fault::new(
+            "zone_forbidden",
+            "Child must inherit parent zone",
+        ));
+    }
     let now = codec::next_timestamp_ms();
     let meta = SessionMeta {
+        zone_id,
         id: request.id,
         title: request.title,
         title_source: Default::default(),
@@ -235,13 +250,19 @@ async fn get_events<S: Store + Sync>(
     codec::encode(&GetEventsRes { events })
 }
 
-async fn fork_session<S: Store + Sync>(
-    store: &S,
-    request: ForkSessionReq,
-) -> Result<Value, Fault> {
+async fn fork_session<S: Store + Sync>(store: &S, request: ForkSessionReq) -> Result<Value, Fault> {
+    let zone_id = inherited(store, &request.source_session_id).await?;
+    if store
+        .kv_get(SESSIONS, &request.new_session_id)
+        .await?
+        .is_some()
+    {
+        return Err(Fault::new("conflict", "Fork destination exists"));
+    }
     let forked_from_seq = copy_events(store, &request).await?;
     let now = codec::next_timestamp_ms();
     let meta = SessionMeta {
+        zone_id,
         id: request.new_session_id.clone(),
         title: request.title,
         title_source: Default::default(),
@@ -286,7 +307,33 @@ async fn save_checkpoint<S: Store + Sync>(
 }
 
 async fn save_meta<S: Store + Sync>(store: &S, meta: &SessionMeta) -> Result<(), Fault> {
-    store.kv_put(SESSIONS, &meta.id, codec::encode(meta)?).await
+    use nacho_contracts::storage::{KvComparePutReq, KvPutReq};
+    let expected = store.kv_get(SESSIONS, &meta.id).await?;
+    if let Some(value) = &expected
+        && serde_json::from_value::<SessionMeta>(value.clone())?.zone_id != meta.zone_id
+    {
+        return Err(Fault::new("zone_forbidden", "Zone is immutable"));
+    }
+    let write = KvPutReq {
+        namespace: SESSIONS.into(),
+        key: meta.id.clone(),
+        value: codec::encode(meta)?,
+    };
+    if !store
+        .kv_compare_put(KvComparePutReq { expected, write })
+        .await?
+    {
+        return Err(Fault::new("conflict", "Session changed"));
+    }
+    Ok(())
+}
+
+async fn inherited<S: Store + Sync>(store: &S, id: &str) -> Result<String, Fault> {
+    let value = store
+        .kv_get(SESSIONS, id)
+        .await?
+        .ok_or_else(|| Fault::new("thread_not_found", "Missing source"))?;
+    Ok(serde_json::from_value::<SessionMeta>(value)?.zone_id)
 }
 
 async fn push_event<S: Store + Sync>(store: &S, request: &AppendEventReq) -> Result<SessionEvent, Fault> {

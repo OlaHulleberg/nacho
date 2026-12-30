@@ -18,6 +18,19 @@ impl Db {
         {
             self.rows(stmt, vec![])?;
         }
+        for table in ["threads", "decision_roots"] {
+            let columns = self.rows(&format!("PRAGMA table_info({table})"), vec![])?;
+            if !columns.iter().any(|v| v["name"] == "zone_id") {
+                self.rows(
+                    &format!("ALTER TABLE {table} ADD COLUMN zone_id TEXT NOT NULL DEFAULT 'root'"),
+                    vec![],
+                )?;
+            }
+            self.rows(
+                &format!("CREATE INDEX IF NOT EXISTS {table}_zone ON {table}(zone_id)"),
+                vec![],
+            )?;
+        }
         self.rows(
             "DELETE FROM config_items WHERE collection='github' AND item_key='config'",
             vec![],

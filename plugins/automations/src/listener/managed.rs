@@ -30,6 +30,9 @@ pub(super) async fn submit(
         request.tool_name.as_str(),
         "listener_create" | "listener_update"
     );
+    if change || request.tool_name == "listener_resume" {
+        check_hook(host, &request.session_id, &config.repository).await?
+    }
     let permission_mode = if change {
         Some(program::mode(host, &request.session_id).await?)
     } else {
@@ -222,4 +225,18 @@ async fn remove(host: &impl Host, id: &str) -> Result<Value, HostError> {
     let result = json!({"deleted":true, "id":id});
     let _ = host.emit(crate::manifest::UI_TOPIC, result.clone()).await;
     Ok(result)
+}
+
+async fn check_hook(host: &impl Host, id: &str, repo: &str) -> Result<(), HostError> {
+    use nacho_contracts::permissions::{PermissionValue as V, allowlist_contains_ci};
+    let zone = crate::program::snapshot_zone(host, id)
+        .await?
+        .ok_or_else(|| invalid("Missing permissions"))?;
+    if !matches!(zone.grants.get("github.access"),Some(V::Enum(v)) if matches!(v.as_str(),"ask"|"full_access"))
+        || zone.grants.get("github.webhooks") != Some(&V::Bool(true))
+        || !matches!(zone.grants.get("github.repos"),Some(V::Allowlist(list)) if allowlist_contains_ci(list,repo))
+    {
+        return Err(invalid("Repository webhooks denied"));
+    }
+    Ok(())
 }
