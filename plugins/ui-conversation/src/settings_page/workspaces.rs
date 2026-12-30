@@ -199,7 +199,9 @@ async fn submit(host: &impl Host, payload: &Value, form: &Form) -> Result<UiActi
                 );
             }
             Err(message) => {
-                current.preferences.insert(form.error.into(), json!(message));
+                current
+                    .preferences
+                    .insert(form.error.into(), json!(message));
             }
         }
     })

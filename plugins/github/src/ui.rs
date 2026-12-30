@@ -29,7 +29,8 @@ pub(crate) async fn register<H: Host>(host: &H) {
         "label": "GitHub",
         "icon": "github",
         "slot": SETTINGS_SLOT,
-        "order": 35
+        "parent": "integrations",
+        "order": 10
     });
     let _ = call_void(host, UI_SHELL, "register_settings_section", &section).await;
     let provider = json!({

@@ -12,70 +12,46 @@ pub(super) fn retention_days(studio: &StudioState) -> u64 {
         .unwrap_or(DEFAULT_RETENTION_DAYS)
 }
 
-pub(super) fn section(studio: &StudioState) -> UiNode {
+pub(super) fn control(studio: &StudioState) -> UiNode {
     let selected = retention_days(studio);
-    let mut choices = Vec::new();
-    for days in RETENTION_DAYS {
-        if !choices.is_empty() {
-            choices.push(UiNode::Divider);
-        }
-        let active = days == selected;
-        let mut choice = retention_choice(days, active);
-        if let UiNode::Clickable { style, .. } = &mut choice {
-            style.action_preview = Some(Box::new(nacho_contracts::ui::ActionPreview::Choice {
-                group: Some("attachment-retention".into()),
-                alternate: retention_choice(days, !active),
-            }));
-        }
-        choices.push(choice);
-    }
+    let items = RETENTION_DAYS
+        .into_iter()
+        .map(|days| nacho_contracts::ui::DropdownItem {
+            id: format!("attachment-retention-{days}"),
+            label: format!("{days} days"),
+            subtitle: None,
+            icon: None,
+            badge: None,
+            group: None,
+            group_icon: None,
+            subgroup: None,
+            subgroup_icon: None,
+            detail: None,
+            divider: nacho_contracts::ui::MenuDivider::None,
+            active: selected == days,
+            disabled: false,
+            tone: UiTone::Default,
+            service: SERVICE.into(),
+            plugin_id: ID.into(),
+            action_id: "set_attachment_retention".into(),
+            payload: json!({"days":days}),
+            pin: None,
+        })
+        .collect();
+    let control =
+        nodes::Dropdown::new("settings-attachment-retention", &format!("{selected} days"))
+            .items(items)
+            .variant(ButtonVariant::Secondary)
+            .build();
     nodes::boxed(
-        NodeStyle {
-            gap: Some(16),
-            ..Default::default()
-        },
-        vec![
-            section_title(
-                "Assistant attachments",
-                "How long to keep new files the assistant shares. Existing files keep their expiration dates.",
-            ),
-            nodes::boxed(settings_group_style(), choices),
-            nodes::text(
-                "Deleting the last thread that uses a file removes it sooner. Forking a thread does not extend the deadline. Files you upload are unaffected.",
-                TextSize::Sm,
-                UiTone::Muted,
-            ),
-        ],
+        settings_group_style(),
+        vec![identity_row(
+            "paperclip",
+            "Assistant files",
+            "How long to keep new files shared by the assistant.",
+            Some(control),
+        )],
     )
-}
-
-fn retention_choice(days: u64, active: bool) -> UiNode {
-    let mut row = vec![nodes::text(
-        format!("{days} days"),
-        TextSize::Sm,
-        UiTone::Default,
-    )];
-    if active {
-        row.push(nodes::icon("check", 16, UiTone::Accent));
-    }
-    UiNode::Clickable {
-        id: format!("attachment-retention-{days}"),
-        active,
-        style: NodeStyle {
-            bg: active.then_some(SurfaceBg::AccentSoft),
-            ..NodeStyle::default()
-        },
-        service: SERVICE.into(),
-        plugin_id: ID.into(),
-        action_id: "set_attachment_retention".into(),
-        payload: json!({"days":days}),
-        context_menu: vec![],
-        children: vec![group_row(vec![nodes::justify_row(
-            8,
-            Justify::Between,
-            row,
-        )])],
-    }
 }
 
 pub(super) async fn apply(host: &impl Host, payload: &Value) -> Result<UiActionRes, HostError> {

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::manifest::{
-    DEFAULT_FEED_URL, ID, SETTINGS_SECTION_ID, SETTINGS_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT,
+    ADVANCED_SLOT, DEFAULT_FEED_URL, ID, SETTINGS_SLOT, SIDEBAR_FOOTER_COMPACT_SLOT,
     SIDEBAR_FOOTER_SLOT, SIDEBAR_UPDATES_COMPACT_ID, SIDEBAR_UPDATES_ID, STATUS_BAR_SLOT,
     UI_SERVICE, UI_SHELL_SERVICE,
 };
@@ -22,21 +22,7 @@ use crate::state::{self, UpdaterState};
 use crate::{managed, ui};
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    let section = json!({
-        "id": SETTINGS_SECTION_ID,
-        "plugin_id": ID,
-        "label": "Updates",
-        "icon": "download",
-        "slot": SETTINGS_SLOT,
-        "order": 95
-    });
-    let _ = call_void(
-        host,
-        UI_SHELL_SERVICE,
-        "register_settings_section",
-        &section,
-    )
-    .await;
+    register_slot(host, "nacho.app-updater.advanced", ADVANCED_SLOT, 100).await;
     register_slot(host, "nacho.app-updater.settings", SETTINGS_SLOT, 100).await;
     register_slot(host, SIDEBAR_UPDATES_ID, SIDEBAR_FOOTER_SLOT, 10).await;
     register_slot(
@@ -164,9 +150,9 @@ pub(crate) async fn dispatch<H: Host>(
 }
 
 async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
-    let slot = input
-        .get("slot")
-        .and_then(Value::as_str)
+    let slot = input["request"]["slot"]
+        .as_str()
+        .or_else(|| input["slot"].as_str())
         .unwrap_or(SETTINGS_SLOT);
     let mut st = state::load(host).await?;
     if slot == STATUS_BAR_SLOT {
@@ -195,6 +181,9 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
     if st.last_env.is_none() {
         st.last_env = state::fetch_env(host).await;
     }
+    if slot == ADVANCED_SLOT {
+        return render_advanced(&st, input);
+    }
     let catalog = inventory::catalog(host, false).await.unwrap_or_default();
     let components = managed::list(host, true, None).await;
     let guard = if !st.is_android() && st.installable_update().is_some() {
@@ -216,6 +205,19 @@ async fn render_ui<H: Host>(host: &H, input: &Value) -> Result<Value, HostError>
         }),
     };
     encode(&surface)
+}
+
+fn render_advanced(st: &UpdaterState, input: &Value) -> Result<Value, HostError> {
+    if st.is_android() || input["client_context"]["form_factor"] == "mobile" {
+        return Ok(Value::Null);
+    }
+    encode(&UiSurface {
+        id: "nacho.app-updater.advanced".into(),
+        plugin_id: ID.into(),
+        service: UI_SERVICE.into(),
+        priority: 100,
+        root: ui::render_config_card(st),
+    })
 }
 
 fn sidebar(
@@ -490,6 +492,7 @@ async fn action_reset_feed<H: Host>(host: &H) -> Result<UiActionRes, HostError> 
 pub(crate) async fn emit_updated<H: Host>(host: &H) {
     for slot in [
         SETTINGS_SLOT,
+        ADVANCED_SLOT,
         SIDEBAR_FOOTER_SLOT,
         SIDEBAR_FOOTER_COMPACT_SLOT,
     ] {

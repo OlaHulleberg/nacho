@@ -36,7 +36,7 @@ pub(crate) async fn mount<H: Host>(host: &H, scoped_invalidation: bool) -> Resul
             shortcut(
                 "cmd+,",
                 "set_view",
-                json!({"view":"settings", "tab":"appearance"}),
+                json!({"view":"settings", "tab":"general"}),
             ),
             UiKeybinding {
                 id: "nacho.ui.shell.toggle-sidebar".to_owned(),
@@ -198,9 +198,9 @@ async fn set_view<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, Hos
     let before = crate::nav::NavEntry::from(&studio);
     if view == "settings"
         && let Some(tab) = state::payload_string(payload, "tab")
-        && studio.settings_tab != tab
+        && studio.settings_tab != state::normalize_settings_tab(&tab)
     {
-        studio.settings_tab = tab;
+        studio.settings_tab = state::normalize_settings_tab(&tab).to_owned();
         studio.status_banner = None;
     }
     studio.navigate(&view);

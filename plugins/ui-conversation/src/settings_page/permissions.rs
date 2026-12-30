@@ -99,24 +99,47 @@ async fn report<H: Host>(host: &H, notice: &Notice) -> Result<(), HostError> {
     .await
 }
 
-pub(super) async fn section<H: Host>(host: &H, studio: &StudioState) -> UiNode {
-    let heading = section_title(
-        "Permissions",
-        "Agent Self-Editing Permissions control which tools agents can use across this app.",
+pub(super) async fn section(host: &impl Host) -> UiNode {
+    let state = crate::providers::get_state(host).await;
+    let (label, description, icon) =
+        chat::composer::permission_mode_meta(state.active_permission_mode);
+    let dropdown = nodes::Dropdown::new("settings-permission-mode", label)
+        .variant(ButtonVariant::Secondary)
+        .items(chat::composer::permission_dropdown_items(&state))
+        .build();
+    let mode = identity_row(icon, "Default permission mode", description, Some(dropdown));
+    let approvals = identity_row(
+        "shield-check",
+        "Remembered approvals",
+        "When you choose to remember an approval, it applies to matching requests.",
+        None,
     );
-    let Some(view) = load_permissions(host).await else {
-        return UiNode::Column {
-            gap: 16,
-            children: vec![
-                heading,
-                nodes::text(
-                    "No devtools permission provider is active.",
-                    TextSize::Sm,
-                    UiTone::Muted,
-                ),
-            ],
-        };
-    };
+    UiNode::Column {
+        gap: 16,
+        children: vec![
+            section_title("Permissions", "Choose when agents need your approval."),
+            nodes::boxed(
+                settings_group_style(),
+                vec![mode, UiNode::Divider, approvals],
+            ),
+        ],
+    }
+}
+
+pub(super) async fn devtools_section(
+    host: &impl Host,
+    studio: &StudioState,
+    client: Option<&UiClientContext>,
+) -> Option<UiNode> {
+    if !client.is_some_and(|c| c.form_factor == nacho_contracts::ui::UiFormFactor::Desktop) {
+        return None;
+    }
+    let view = load_permissions(host).await?;
+    let heading = nodes::bold(
+        "Agent self-editing permissions",
+        TextSize::Base,
+        UiTone::Default,
+    );
     let notice = studio
         .preferences
         .get(FEEDBACK)
@@ -150,7 +173,7 @@ pub(super) async fn section<H: Host>(host: &H, studio: &StudioState) -> UiNode {
     children.push(recovery(
         notice.as_ref().filter(|entry| entry.scope.is_none()),
     ));
-    UiNode::Column { gap: 16, children }
+    Some(UiNode::Column { gap: 16, children })
 }
 
 fn recovery(notice: Option<&Notice>) -> UiNode {

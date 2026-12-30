@@ -1,7 +1,7 @@
 mod activity;
 pub(crate) mod clock;
 mod compact;
-mod composer;
+pub(crate) mod composer;
 pub(crate) mod followups;
 mod history;
 mod images;

@@ -69,7 +69,7 @@ impl Default for StudioState {
             selected_file: None,
             search_query: String::new(),
             selected_provider_id: String::new(),
-            settings_tab: "agents".to_owned(),
+            settings_tab: "general".to_owned(),
             theme_mode: "dark".to_owned(),
             preferences: Default::default(),
             use_system_titlebar: false,
@@ -120,4 +120,14 @@ pub(crate) async fn forget_views<H: Host>(
     }
     crate::nav::forget(host, removed, &studio).await?;
     Ok(studio)
+}
+
+pub(crate) fn normalize_settings_tab(tab: &str) -> &str {
+    match tab {
+        "appearance" | "attachments" | "voice" | "thread-titles" => "general",
+        "accounts" | "devices" => "account",
+        "runtimes" | "compute" | "acp-agents" | "sandboxes" | "agents-md" => "agents",
+        "updates" => "system",
+        other => other,
+    }
 }

@@ -20,7 +20,7 @@ use nacho_contracts::providers::{KeySource, ProviderPreset, RegisterProviderReq}
 use nacho_contracts::services;
 use nacho_contracts::timer::ScheduleTimerReq;
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiActionReq, UiActionRes, UiSurface};
+use nacho_contracts::ui::{UiActionReq, UiActionRes};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -30,14 +30,12 @@ use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 use crate::integrations;
 use crate::manifest::{
     CONFIG_KEY, HARNESSES_KEY, HOSTS_KEY, ID, NAMESPACE, PROVIDER_ID, REFRESH_CLOUD_LIST_TOPIC,
-    SETTINGS_SECTION_ID, SETTINGS_SLOT, STATIC_HOST_ID, SYNC_STALE_STATUS_TOPIC, UI_SERVICE,
-    UI_SHELL_SERVICE,
+    STATIC_HOST_ID, SYNC_STALE_STATUS_TOPIC, UI_SERVICE,
 };
 use crate::models;
 use crate::store;
 use crate::stream;
 use crate::sync;
-use crate::ui;
 use crate::updates;
 use crate::usage;
 
@@ -45,34 +43,12 @@ const ACCESS_ID_HEADER: &str = "CF-Access-Client-Id";
 const ACCESS_SECRET_HEADER: &str = "CF-Access-Client-Secret";
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
-    let section = json!({
-        "id": SETTINGS_SECTION_ID,
-        "plugin_id": ID,
-        "label": "ACP Agents",
-        "icon": "terminal",
-        "slot": SETTINGS_SLOT,
-        "order": 36
-    });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_settings_section", &section).await;
-    register_slot(host, "nacho.acp-remote.settings", SETTINGS_SLOT, 100).await;
     let cfg = load_config(host).await?;
     sync_provider_preset(host, &cfg).await;
     if !cloud::selected(host).await? {
         updates::schedule_startup_check(host).await;
     }
     Ok(())
-}
-
-async fn register_slot<H: Host>(host: &H, id: &str, slot: &str, priority: i32) {
-    let req = json!({
-        "id": id,
-        "plugin_id": ID,
-        "service": UI_SERVICE,
-        "slot": slot,
-        "priority": priority,
-        "scoped_invalidation": true
-    });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &req).await;
 }
 
 const DEFER_SYNC_DELAY_MS: u64 = 10;
@@ -194,7 +170,6 @@ pub(crate) async fn unmount<H: Host>(host: &H) -> Result<(), HostError> {
         },
     )
     .await;
-    let _ = call_void(host, UI_SHELL_SERVICE, "unregister_plugin", &json!({ "plugin_id": ID })).await;
     let _ = call_void(
         host,
         services::PROVIDERS,
@@ -236,9 +211,6 @@ pub(crate) async fn dispatch<H: Host>(
     if service == crate::manifest::UPDATE_SERVICE {
         return managed::dispatch(host, method, input).await;
     }
-    if method == "render_ui" && service != UI_SERVICE {
-        return Err(unknown(service, method));
-    }
     if service == services::ACP_REMOTE && method == "sync_stale_status" && is_deferred_sync(&input)
     {
         return schedule_deferred_stale_sync(host, input).await;
@@ -265,12 +237,6 @@ pub(crate) async fn dispatch<H: Host>(
             | "delete_session"
     ) && let Some(runtime) = cloud::runtime(host).await?
     {
-        if method == "render_ui" {
-            let Some(projection) = cloud::cached(host, &runtime).await? else {
-                return Ok(Value::Null);
-            };
-            return render_ui(&input, &projection.snapshot);
-        }
         return cloud::forward(host, &runtime, service, method, input).await;
     }
     dispatch_local(host, service, method, input).await
@@ -450,31 +416,9 @@ async fn dispatch_ui<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
-        "render_ui" => {
-            let snapshot = build_snapshot(host).await?;
-            render_ui(&input, &snapshot)
-        }
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(UI_SERVICE, method)),
     }
-}
-
-fn render_ui(input: &Value, snapshot: &ListAcpRemoteRes) -> Result<Value, HostError> {
-    let slot = input
-        .get("slot")
-        .and_then(Value::as_str)
-        .unwrap_or(SETTINGS_SLOT);
-    if slot.starts_with("sidebar_footer") {
-        return Ok(Value::Null);
-    }
-    let surface = UiSurface {
-        id: "nacho.acp-remote.settings".to_owned(),
-        plugin_id: ID.to_owned(),
-        service: UI_SERVICE.to_owned(),
-        priority: 100,
-        root: ui::render_settings_page(snapshot),
-    };
-    encode(&surface)
 }
 
 async fn ui_action<H: Host>(host: &H, req: UiActionReq) -> Result<Value, HostError> {
@@ -1575,7 +1519,7 @@ pub(crate) async fn resolve_active_endpoint_opt<H: Host>(
     if cfg.disabled_hosts.contains(&cfg.active_host_id) {
         return Err(HostError::new(
             "acp_host_paused",
-            "Active agent host is paused. Enable it in Settings -> Agents.",
+            "Active agent host is paused. Enable it in Settings → Agents & Models.",
         ));
     }
     if cfg.active_host_id == STATIC_HOST_ID {
@@ -1583,7 +1527,7 @@ pub(crate) async fn resolve_active_endpoint_opt<H: Host>(
         if url.is_empty() {
             return Err(HostError::new(
                 "acp_unconfigured",
-                "Configure an ACP proxy URL or select an on-demand ACP host in Settings -> ACP Agents.",
+                "Configure an ACP proxy URL or select an on-demand ACP host in Settings → Agents & Models.",
             ));
         }
         let mut headers = cfg.static_http.extra_headers.clone();

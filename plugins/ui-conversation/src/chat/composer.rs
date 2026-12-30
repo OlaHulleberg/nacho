@@ -243,7 +243,7 @@ fn composer_right(running: bool, touch: bool, providers: &ProvidersView) -> Vec<
         let perm = Dropdown::new("composer-permission-dd", perm_label)
             .icon(perm_icon)
             .placement(MenuPlacement::Top)
-            .items(permission_dropdown_items(providers))
+            .items(permission_dropdown_items(&providers.state))
             .build();
         controls.push(perm);
     }
@@ -690,7 +690,7 @@ pub(crate) fn reasoning_side_panel(providers: &ProvidersView) -> Option<Dropdown
     let supported = &providers.state.active_reasoning_levels;
     let supported_options = &providers.state.active_reasoning_options;
     let items = if supported.is_empty() && supported_options.is_empty() {
-        permission_dropdown_items(providers)
+        permission_dropdown_items(&providers.state)
     } else {
         let active = providers.state.active_reasoning_effort;
         let active_value = providers.state.active_reasoning_effort_value.as_deref();
@@ -768,7 +768,7 @@ fn speed_picker(providers: &ProvidersView) -> Option<DropdownSegmentPicker> {
     })
 }
 
-fn permission_mode_meta(mode: PermissionMode) -> (&'static str, &'static str, &'static str) {
+pub(crate) fn permission_mode_meta(mode: PermissionMode) -> (&'static str, &'static str, &'static str) {
     match mode {
         PermissionMode::Supervised => (
             "Supervised",
@@ -793,9 +793,11 @@ fn permission_mode_meta(mode: PermissionMode) -> (&'static str, &'static str, &'
     }
 }
 
-fn permission_dropdown_items(providers: &ProvidersView) -> Vec<DropdownItem> {
-    let active = providers.state.active_permission_mode;
-    let supported = &providers.state.active_permission_modes;
+pub(crate) fn permission_dropdown_items(
+    state: &nacho_contracts::providers::ProviderStateRes,
+) -> Vec<DropdownItem> {
+    let active = state.active_permission_mode;
+    let supported = &state.active_permission_modes;
     PermissionMode::ALL
         .into_iter()
         .map(|mode| {

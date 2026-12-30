@@ -16,18 +16,9 @@ pub async fn register(ctx: &Context) -> Result<(), KernelError> {
         "id":SURFACE, "plugin_id":ID, "service":VOICE, "slot":SLOT,
         "priority":100, "scoped_invalidation":true
     });
-    let section = json!({
-        "id":"voice", "plugin_id":ID, "label":"Voice", "icon":"mic", "slot":SLOT, "order":56
-    });
-    if ctx
+    let _ = ctx
         .call_service(SHELL, "register_slot_provider", Payload::json(&provider)?)
-        .await
-        .is_ok()
-    {
-        let _ = ctx
-            .call_service(SHELL, "register_settings_section", Payload::json(&section)?)
-            .await;
-    }
+        .await;
     Ok(())
 }
 

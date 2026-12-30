@@ -146,7 +146,15 @@ fn desktop(client: Option<&UiClientContext>) -> bool {
 
 pub(super) async fn section(host: &impl Host, client: Option<&UiClientContext>) -> UiNode {
     if !desktop(client) {
-        return section_title("Devices", "Open the desktop app to manage devices.");
+        return nodes::boxed(
+            settings_group_style(),
+            vec![identity_row(
+                "smartphone",
+                "This device",
+                "Current session · Manage paired devices on your desktop.",
+                None,
+            )],
+        );
     }
     let account = match workspace(host).await {
         Ok(account) => account,
@@ -180,7 +188,10 @@ pub(super) async fn apply(
     client: Option<&UiClientContext>,
 ) -> Result<UiActionRes, HostError> {
     let studio = crate::state::load(host).await?;
-    if !desktop(client) || studio.active_view != "settings" || studio.settings_tab != "devices" {
+    if !desktop(client)
+        || studio.active_view != "settings"
+        || !matches!(studio.settings_tab.as_str(), "account" | "devices")
+    {
         return Ok(crate::api::failed(STALE.into()));
     }
     let Ok(account) = workspace(host).await else {

@@ -20,9 +20,10 @@ pub(super) fn dock(
     let expanded = studio.sidebar_open;
     let (title, subtitle, tone) = profile_summary(runtimes, accounts);
     let mut settings = menu_item("settings", "Settings", "sliders-horizontal");
-    let in_devices = studio.active_view == "settings" && studio.settings_tab == "devices";
+    let in_devices = studio.active_view == "settings"
+        && matches!(studio.settings_tab.as_str(), "account" | "devices");
     settings.active = studio.active_view == "settings" && !in_devices;
-    settings.payload = json!({"view":"settings","tab":"appearance"});
+    settings.payload = json!({"view":"settings","tab":"general"});
     let mut items = vec![settings, devices(studio)];
     add_views(&mut items, studio, views);
     add_account_items(&mut items, accounts, true);
@@ -62,9 +63,10 @@ pub(super) fn dock(
 }
 
 fn devices(studio: &StudioState) -> DropdownItem {
-    let mut item = menu_item("devices", "Devices", "monitor-smartphone");
-    item.payload = json!({"view":"settings","tab":"devices"});
-    item.active = studio.active_view == "settings" && studio.settings_tab == "devices";
+    let mut item = menu_item("devices", "Account & Devices", "monitor-smartphone");
+    item.payload = json!({"view":"settings","tab":"account"});
+    item.active = studio.active_view == "settings"
+        && matches!(studio.settings_tab.as_str(), "account" | "devices");
     item
 }
 

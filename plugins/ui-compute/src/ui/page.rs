@@ -33,8 +33,8 @@ pub(crate) fn render_page(view: &ComputeView, ui_state: &ComputeUiState) -> UiNo
     if !view.rows.is_empty() {
         children.push(compute_hosts_section(view));
     }
-    if view.sandboxes.is_some() || view.acp.is_some() {
-        children.push(defaults_section(view, ui_state));
+    if let Some(sb) = &view.sandboxes {
+        children.push(spend_limit::render(sb, ui_state));
     }
     if view.is_empty() {
         children.push(empty_state());
@@ -56,7 +56,7 @@ fn header_row(view: &ComputeView) -> UiNode {
                     font_family: Some(nacho_contracts::ui::FontFamily::Serif),
                     ..Default::default()
                 },
-                vec![text("Agents", TextSize::Xl, UiTone::Default)],
+                vec![text("Agents & Models", TextSize::Xl, UiTone::Default)],
             ),
             text(
                 format!(
@@ -277,30 +277,18 @@ fn provider_meter(row: &ComputeRow) -> Option<UiNode> {
         .map(|lbl| text(lbl, TextSize::Xs, UiTone::Muted))
 }
 
-fn defaults_section(view: &ComputeView, ui_state: &ComputeUiState) -> UiNode {
-    let head = boxed(
-        NodeStyle {
-            axis: Axis::Horizontal,
-            align: Some(Align::Center),
-            padding_y: Some(6),
-            border: Some(BorderSide::Bottom),
-            ..NodeStyle::default()
-        },
-        vec![bold("Defaults", TextSize::Sm, UiTone::Default)],
-    );
-    let mut rows = vec![head];
+pub(crate) fn render_advanced(view: &ComputeView) -> Option<UiNode> {
+    let mut rows = Vec::new();
     if let Some(acp) = &view.acp {
         rows.push(idle_sleep_row(acp.idle_timeout_secs));
     }
-    if let Some(sb) = &view.sandboxes {
-        rows.push(spend_limit::render(sb, ui_state));
-        if sb.providers.len() > 1 {
-            rows.push(routing_row(sb));
-        }
+    if let Some(sb) = &view.sandboxes
+        && sb.providers.len() > 1
+    {
+        rows.push(routing_row(sb));
     }
-    vcol(0, rows)
+    (!rows.is_empty()).then(|| vcol(0, rows))
 }
-
 fn idle_sleep_row(current_secs: u64) -> UiNode {
     let items: Vec<SegItem> = IDLE_STEPS
         .iter()

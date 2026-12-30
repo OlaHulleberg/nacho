@@ -48,7 +48,7 @@ impl Report {
         }
         if !self.failed.is_empty() {
             parts.push(format!(
-                "Failed: {}. Retry in Settings → Updates.",
+                "Failed: {}. Retry in Settings → Updates & Advanced.",
                 self.failed.join(" · ")
             ));
         }

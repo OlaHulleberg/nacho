@@ -51,9 +51,9 @@ pub(crate) async fn page<H: Host>(host: &H, studio: &StudioState) -> UiNode {
             .call("service.ui.shell", "list_extensions", Value::Null)
             .await
             .is_ok_and(|ext| {
-                ext["settings_sections"]
+                ext["slot_providers"]
                     .as_array()
-                    .is_some_and(|sections| sections.iter().any(|s| s["id"] == "updates"))
+                    .is_some_and(|sections| sections.iter().any(|s| s["slot"] == "settings:updates"))
             });
     }
     let ctx = identity::load_context(

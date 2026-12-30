@@ -1,7 +1,7 @@
 use nacho_contracts::services::VOICE;
 use nacho_contracts::ui::{
-    Align, Axis, BorderSide, ButtonVariant, DropdownItem, FontFamily, FontWeightSpec, Justify,
-    NodeStyle, SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
+    Align, Axis, BorderSide, ButtonVariant, DropdownItem, FontWeightSpec, Justify, NodeStyle,
+    SurfaceBg, TextSize, UiNode, UiSurface, UiTone,
 };
 use nacho_contracts::voice::VoiceMode;
 use serde_json::{Value, json};
@@ -9,12 +9,10 @@ use serde_json::{Value, json};
 use crate::{ID, SURFACE, model};
 
 pub fn surface(mode: VoiceMode, label: Option<&str>, available: bool) -> UiSurface {
-    let title = UiNode::Box {
-        style: NodeStyle {
-            font_family: Some(FontFamily::Serif),
-            ..Default::default()
-        },
-        children: vec![text("Voice", TextSize::Xl, UiTone::Default)],
+    let title = UiNode::Text {
+        value: "Voice".into(),
+        tone: UiTone::Default,
+        bold: true,
     };
     let group = UiNode::Box {
         style: NodeStyle {

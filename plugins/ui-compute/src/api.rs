@@ -12,8 +12,7 @@ use crate::auth_actions;
 use crate::host::{Host, HostError, call_void, decode, encode};
 use crate::integration_actions;
 use crate::manifest::{
-    ID, OVERLAY_SERVICE, OVERLAY_SLOT, REPLACED_SECTIONS, SETTINGS_ORDER, SETTINGS_SECTION_ID,
-    SETTINGS_SLOT, UI_SERVICE, UI_SHELL_SERVICE,
+    ADVANCED_SLOT, ID, OVERLAY_SERVICE, OVERLAY_SLOT, SETTINGS_SLOT, UI_SERVICE, UI_SHELL_SERVICE,
 };
 use crate::model;
 use crate::provider_actions;
@@ -30,25 +29,20 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         &json!({ "plugin_id": ID }),
     )
     .await;
-    let section = json!({
-        "id": SETTINGS_SECTION_ID,
-        "plugin_id": ID,
-        "label": "Agents",
-        "icon": "sparkles",
-        "slot": SETTINGS_SLOT,
-        "order": SETTINGS_ORDER,
-        "replaces": REPLACED_SECTIONS,
-    });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_settings_section", &section).await;
-    let page_slot = json!({
-        "id": "nacho.ui-compute.settings",
-        "plugin_id": ID,
-        "service": UI_SERVICE,
-        "slot": SETTINGS_SLOT,
-        "priority": 100,
-        "scoped_invalidation": true,
-    });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &page_slot).await;
+    for (id, slot) in [
+        ("nacho.ui-compute.settings", SETTINGS_SLOT),
+        ("nacho.ui-compute.advanced", ADVANCED_SLOT),
+    ] {
+        let page_slot = json!({
+            "id": id,
+            "plugin_id": ID,
+            "service": UI_SERVICE,
+            "slot": slot,
+            "priority": 100,
+            "scoped_invalidation": true,
+        });
+        let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &page_slot).await;
+    }
     let overlay_slot = json!({
         "id": "nacho.ui-compute.overlay",
         "plugin_id": ID,
@@ -57,7 +51,13 @@ pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
         "priority": 120,
         "scoped_invalidation": true,
     });
-    let _ = call_void(host, UI_SHELL_SERVICE, "register_slot_provider", &overlay_slot).await;
+    let _ = call_void(
+        host,
+        UI_SHELL_SERVICE,
+        "register_slot_provider",
+        &overlay_slot,
+    )
+    .await;
     let step = json!({
         "id": "nacho.ui-compute.onboarding", "slot": "onboarding:step",
         "plugin_id": ID, "service": UI_SERVICE, "priority": 30, "scoped_invalidation": true,
@@ -93,22 +93,36 @@ pub(crate) async fn dispatch<H: Host>(
             let response = host.call(services::ACP_REMOTE, "list", input).await?;
             encode(&ui::agents::onboarding_rows(decode(response)?))
         }
-        (UI_SERVICE, "render_ui") => render_page_surface(host).await,
+        (UI_SERVICE, "render_ui") => render_page_surface(host, &input).await,
         (OVERLAY_SERVICE, "render_ui") => render_overlay_surface(host).await,
         (UI_SERVICE | OVERLAY_SERVICE, "ui_action") => ui_action(host, decode(input)?).await,
         _ => Err(unknown(service, method)),
     }
 }
 
-async fn render_page_surface<H: Host>(host: &H) -> Result<Value, HostError> {
+async fn render_page_surface<H: Host>(host: &H, input: &Value) -> Result<Value, HostError> {
     let ui_state = state::load(host).await;
     let view = model::load_cached(host, ui_state.host_check.as_ref()).await;
+    let slot = input["request"]["slot"]
+        .as_str()
+        .or_else(|| input["slot"].as_str());
+    let (id, root) = if slot == Some(ADVANCED_SLOT) {
+        let Some(node) = ui::page::render_advanced(&view) else {
+            return Ok(Value::Null);
+        };
+        ("nacho.ui-compute.advanced", node)
+    } else {
+        (
+            "nacho.ui-compute.settings",
+            ui::page::render_page(&view, &ui_state),
+        )
+    };
     let surface = UiSurface {
-        id: "nacho.ui-compute.settings".to_owned(),
+        id: id.into(),
         plugin_id: ID.to_owned(),
         service: UI_SERVICE.to_owned(),
         priority: 100,
-        root: ui::page::render_page(&view, &ui_state),
+        root,
     };
     encode(&surface)
 }

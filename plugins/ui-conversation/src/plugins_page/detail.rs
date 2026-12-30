@@ -158,7 +158,7 @@ fn actions(row: &PluginRow, ctx: &PluginContext) -> UiNode {
             ConfigureLink::Provider(provider_id) => {
                 json!({"tab":"agents","provider_id":provider_id})
             }
-            ConfigureLink::Runtime => json!({"tab":"runtimes"}),
+            ConfigureLink::Runtime => json!({"tab": "agents"}),
         };
         items.push(
             Action::new(

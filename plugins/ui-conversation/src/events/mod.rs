@@ -1158,7 +1158,7 @@ fn error_note(event: &SessionEvent, retryable: bool) -> UiNode {
         children.push(
             Action::new("error-model-settings", SERVICE, "set_settings_tab")
                 .icon("sliders-horizontal")
-                .label("Open Agents & Compute")
+                .label("Open Agents & Models")
                 .variant(ButtonVariant::Secondary)
                 .payload(json!({ "tab": "agents" }))
                 .build(),
