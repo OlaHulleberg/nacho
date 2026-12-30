@@ -675,11 +675,20 @@ async fn resolve_thread_model<H: Host>(
     host: &H,
     turn: &ExecuteThreadTurnReq,
 ) -> Result<runtime::ResolvedTarget, HostError> {
-    if turn.channel_notice.as_ref().is_some_and(|notice| {
-        notice.kind == nacho_contracts::channels::ChannelKind::Swarm
-    }) && runtime::session_model_config(host, &turn.thread_id).await.is_none()
+    use nacho_contracts::channels::ChannelKind;
+
+    if let Some(notice) = &turn.channel_notice
+        && matches!(notice.kind, ChannelKind::Swarm | ChannelKind::Direct)
+        && runtime::session_model_config(host, &turn.thread_id).await.is_none()
     {
-        return resolve_worker(host, &turn.thread_id).await;
+        let profile = host
+            .call(services::SWARM, "_worker_target", json!({"session_id":turn.thread_id}))
+            .await;
+        match profile {
+            Ok(profile) => return resolve_worker(host, &profile).await,
+            Err(e) if notice.kind == ChannelKind::Direct && not_swarm_worker(&e) => {}
+            Err(e) => return Err(e),
+        }
     }
     let spec = TargetSpec {
         provider_id: turn.provider_id.as_deref(),
@@ -693,13 +702,15 @@ async fn resolve_thread_model<H: Host>(
     runtime::resolve_target(host, turn.caller_session_id.as_deref(), spec).await
 }
 
+fn not_swarm_worker(error: &HostError) -> bool {
+    matches!(error.code.as_str(), "swarm_not_found" | "unknown_service" | "service_not_found")
+        || error.message.contains(&format!("service '{}' not found", services::SWARM))
+}
+
 async fn resolve_worker(
     host: &impl Host,
-    id: &str,
+    profile: &Value,
 ) -> Result<runtime::ResolvedTarget, HostError> {
-    let profile = host
-        .call(services::SWARM, "_worker_target", json!({"session_id":id}))
-        .await?;
     let parent = profile["coordinator_session_id"]
         .as_str()
         .filter(|sid| !sid.is_empty())

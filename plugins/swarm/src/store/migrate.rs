@@ -3,7 +3,8 @@ use nacho_contracts::{
     channels::{Channel, ChannelMessage, ChannelReadRes},
     services,
     storage::{LogEntry, LogReadRes},
-    swarm::SwarmBoard,
+    session::GetSessionRes,
+    swarm::{SwarmBoard, SwarmMember},
 };
 use serde_json::json;
 
@@ -27,8 +28,8 @@ pub(crate) async fn ensure(
     )
     .await?;
     board.channel_id = channel.id;
-    invite(host, &board).await?;
-    copy_history(host, &board).await?;
+    let roster = invite(host, &board).await?;
+    copy_history(host, &board, &roster).await?;
     let (saved, ()) = super::update_board(host, &board.board_id, |current| {
         if current.channel_id.is_empty() {
             current.channel_id.clone_from(&board.channel_id);
@@ -39,7 +40,17 @@ pub(crate) async fn ensure(
     Ok(saved)
 }
 
-async fn invite(host: &impl Host, board: &SwarmBoard) -> Result<(), HostError> {
+fn legacy_handle(name: &str) -> Option<&str> {
+    match name.trim().to_lowercase().as_str() {
+        "" | "user" | "system" | "all" | "coordinator" => None,
+        _ => Some(name),
+    }
+}
+
+async fn invite<'a>(
+    host: &impl Host,
+    board: &'a SwarmBoard,
+) -> Result<Vec<&'a SwarmMember>, HostError> {
     let existing: ChannelReadRes = call_json(
         host,
         services::CHANNELS,
@@ -51,7 +62,19 @@ async fn invite(host: &impl Host, board: &SwarmBoard) -> Result<(), HostError> {
         }),
     )
     .await?;
+    let mut roster = Vec::new();
     for member in &board.members {
+        let session: GetSessionRes = call_json(
+            host,
+            services::SESSION,
+            "get_session",
+            &json!({"id": member.session_id}),
+        )
+        .await?;
+        if session.session.is_none() {
+            continue;
+        }
+        roster.push(member);
         if existing.members.iter().any(|m| m.principal_id == member.session_id) {
             continue;
         }
@@ -62,15 +85,19 @@ async fn invite(host: &impl Host, board: &SwarmBoard) -> Result<(), HostError> {
                 "session_id": board.coordinator_session_id,
                 "channel_id": board.channel_id,
                 "principal_id": member.session_id,
-                "handle": member.name
+                "handle": legacy_handle(&member.name)
             }),
         )
         .await?;
     }
-    Ok(())
+    Ok(roster)
 }
 
-async fn copy_history(host: &impl Host, board: &SwarmBoard) -> Result<(), HostError> {
+async fn copy_history(
+    host: &impl Host,
+    board: &SwarmBoard,
+    roster: &[&SwarmMember],
+) -> Result<(), HostError> {
     let mut cursor = 0;
     loop {
         let page: LogReadRes = call_json(
@@ -97,7 +124,7 @@ async fn copy_history(host: &impl Host, board: &SwarmBoard) -> Result<(), HostEr
                 "session_id": board.coordinator_session_id,
                 "channel_id": board.channel_id,
                 "messages": messages,
-                "roster": done.then_some(&board.members)
+                "roster": done.then_some(roster)
             }),
         )
         .await?;

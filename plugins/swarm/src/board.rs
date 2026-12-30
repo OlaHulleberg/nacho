@@ -315,8 +315,10 @@ pub(crate) async fn list_boards<H: Host>(
         boards.retain(|b| zone == "root" || zone == b.zone_id);
     }
     for board in &mut boards {
-        if board.channel_id.is_empty() {
-            *board = store::migrate::ensure(host, board.clone()).await?;
+        if board.channel_id.is_empty()
+            && let Ok(migrated) = store::migrate::ensure(host, board.clone()).await
+        {
+            *board = migrated;
         }
     }
     Ok(ListSwarmsRes { boards })

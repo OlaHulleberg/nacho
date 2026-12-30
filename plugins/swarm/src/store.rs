@@ -68,6 +68,9 @@ fn roster(board: &SwarmBoard) -> Result<Value, HostError> {
     if let Some(row) = data.as_object_mut() {
         row.remove("next_seq");
     }
+    if board.channel_id.is_empty() {
+        return Ok(data);
+    }
     for member in data["members"]
         .as_array_mut()
         .into_iter()
