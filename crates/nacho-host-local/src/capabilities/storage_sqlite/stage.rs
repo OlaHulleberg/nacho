@@ -122,6 +122,24 @@ impl KvStage {
         ok_payload()
     }
 
+    fn stage_compare(
+        &self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let mutation: KvMutation<KvComparePutReq> = input.parse_json()?;
+        if mutation.lease.is_some() {
+            return Err(KernelError::plugin("staging", "Cannot stage a call lease"));
+        }
+        if mutation.ephemeral {
+            self.pending()
+                .compare_memory(storage, caller, mutation.request)
+        } else {
+            self.pending()
+                .compare(storage, caller, mutation.request, None)
+        }
+    }
     pub(super) fn dispatch(
         &self,
         storage: &SqliteStoragePlugin,
@@ -152,34 +170,32 @@ impl KvStage {
             StorageMethod::KvListPage => self.pending().list_page(storage, caller, input),
             StorageMethod::KvListSizes => self.pending().list_sizes(storage, caller, input),
             StorageMethod::KvListHashes => self.pending().list_hashes(storage, caller, input),
-            StorageMethod::KvComparePut => {
-                let mutation: KvMutation<KvComparePutReq> = input.parse_json()?;
-                if mutation.lease.is_some() {
-                    return Err(KernelError::plugin("staging", "Cannot stage a call lease"));
-                }
-                if mutation.ephemeral {
-                    self.pending()
-                        .compare_memory(storage, caller, mutation.request)
-                } else {
-                    self.pending()
-                        .compare(storage, caller, mutation.request, None)
-                }
-            }
+            StorageMethod::KvComparePut => self.stage_compare(storage, caller, input),
             StorageMethod::LogCompareAppend => {
                 let req: LogCompareAppendReq = input.parse_json()?;
+                check_stream(caller, &req.append.stream)?;
                 self.pending()
                     .compare(storage, caller, req.checkpoint, Some(req.append))
             }
             StorageMethod::LogCompareAppendBatch => {
                 let req: LogCompareAppendBatchReq = input.parse_json()?;
+                for entry in &req.appends {
+                    check_stream(caller, &entry.stream)?;
+                }
                 self.pending().compare_batch(storage, caller, req)
             }
             StorageMethod::LogAppend => {
-                let seq = self.pending().append(storage, input.parse_json()?)?;
+                let req: LogAppendReq = input.parse_json()?;
+                check_stream(caller, &req.stream)?;
+                let seq = self.pending().append(storage, req)?;
                 Payload::json(&LogAppendRes { seq })
             }
-            StorageMethod::LogRead => self.pending().read(storage, input),
-            StorageMethod::LogTail => self.pending().tail(storage, input.parse_json()?),
+            StorageMethod::LogRead => self.pending().read(storage, caller, input),
+            StorageMethod::LogTail => {
+                let req: LogTailQuery = input.parse_json()?;
+                check_stream(caller, &req.tail.stream)?;
+                self.pending().tail(storage, req)
+            }
             StorageMethod::LogComparePutBatch
             | StorageMethod::ScopeNamespace
             | StorageMethod::UnscopeNamespace => Err(KernelError::plugin(
@@ -350,7 +366,9 @@ impl Pending {
         let staged = self.writes.get(&key);
         let matches = match staged {
             Some(value) => value == &req.checkpoint.expected,
-            None => stored_value(&*storage.connection()?, &key.0, &key.1)? == req.checkpoint.expected,
+            None => {
+                stored_value(&*storage.connection()?, &key.0, &key.1)? == req.checkpoint.expected
+            }
         };
         if !matches {
             return Payload::json(&Vec::<u64>::new());
@@ -584,9 +602,14 @@ impl Pending {
         Ok(seq)
     }
 
-    fn read(&self, storage: &SqliteStoragePlugin, input: Payload) -> Result<Payload, KernelError> {
+    fn read(
+        &self,
+        storage: &SqliteStoragePlugin,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
         let req: LogReadReq = input.parse_json()?;
-        let result = storage.log_read(input)?;
+        let result = storage.log_read(caller, input)?;
         let Some(pending) = self.logs.get(&req.stream) else {
             return Ok(result);
         };

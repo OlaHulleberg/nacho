@@ -50,16 +50,7 @@ pub(crate) async fn dispatch<H: Host>(
         | "set_thread_archived"
         | "send_to_thread"
         | "wait_thread" => dispatch_threads(host, method, input).await,
-        "_post_mail" => encode(&mailbox::post(host, decode(input)?).await?),
-        "_claim_mailbox_wake" => {
-            let id: String = decode(input)?;
-            encode(&mailbox::claim_wake(host, &id).await?)
-        }
-        "_rearm_mailbox_wake" => {
-            let id: String = decode(input)?;
-            mailbox::rearm_wake(host, &id).await?;
-            Ok(Value::Null)
-        }
+        "_notify_channel_wake"=>mailbox::notify(host,input["session_id"].as_str().unwrap_or_default()).await,
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
         _ => Err(unknown(service, method)),
@@ -185,4 +176,14 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+pub(crate) fn authorized(caller:Option<&str>,method:&str)->bool{
+ let Some(id)=caller else{return true};
+ match method{
+ "invoke_tool"=>id=="nacho.tools.core",
+ "_notify_channel_wake"=>id=="nacho.channels",
+ "send_to_thread"=>matches!(id,"nacho.decisions"|"nacho.automations"|"nacho.orchestration"),
+ _=>true
+}
 }

@@ -43,11 +43,10 @@ pub(crate) async fn dispatch<H: Host>(
             encode(&board::status(host, req).await?)
         }
         "kill" => encode(&board::kill_member(host, decode(input)?).await?),
-        "list_boards" => encode(&board::list_boards(host, input["session_id"].as_str()).await?),
-        "_wake_member" => {
-            board::wake_member(host, decode(input)?).await?;
-            Ok(Value::Null)
+        "_worker_target" => {
+            board::worker_target(host, input["session_id"].as_str().unwrap_or_default()).await
         }
+        "list_boards" => encode(&board::list_boards(host, input["session_id"].as_str()).await?),
         "run_command" => encode(&commands::run_command(host, decode(input)?).await?),
         "invoke_tool" => encode(&tools::invoke_tool(host, decode(input)?).await?),
         "ui_action" => encode(&ui_action(host, decode(input)?).await?),
@@ -80,16 +79,12 @@ async fn post_action<H: Host>(host: &H, payload: &Value) -> Result<UiActionRes, 
         .get("board_id")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let session_id = payload
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
     match board::post_message(
         host,
         SwarmPostReq {
-            session_id,
+            session_id: None,
             board_id,
-            author: Some("user".to_owned()),
+            author: None,
             body,
         },
     )
@@ -142,4 +137,16 @@ fn unknown(service: &str, method: &str) -> HostError {
         "unknown_method",
         format!("unsupported call {service}.{method}"),
     )
+}
+
+pub(crate) fn authorized(caller: Option<&str>, method: &str) -> bool {
+    let Some(id) = caller else { return true };
+    match method {
+        "invoke_tool" => id == "nacho.tools.core",
+        "run_command" => id == "nacho.commands",
+        "ui_action" => id == "nacho.ui-registry",
+        "_worker_target" => id == "nacho.orchestration",
+        "read" | "status" | "list_boards" => id == "nacho.ui.workbench",
+        _ => false,
+    }
 }

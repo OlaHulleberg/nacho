@@ -8,7 +8,8 @@ use serde_json::Value;
 use crate::cache::SlotCache;
 use crate::host::{Host, call_json, call_void, encode};
 
-pub(crate) const SUBSCRIBED_TOPICS: [&str; 17] = [
+pub(crate) const SUBSCRIBED_TOPICS: [&str; 18] = [
+    topics::CHANNELS_UPDATED,
     topics::PERMISSIONS_UPDATED,
     topics::UI_UPDATED,
     topics::UI_SLOT_UPDATED,
@@ -71,6 +72,9 @@ pub(crate) struct SyncCursor {
 
 pub(crate) fn classify_event(topic: &str, body: &[u8]) -> Option<SyncOp> {
     match topic {
+        topics::CHANNELS_UPDATED => Some(SyncOp::UiUpdated(Some(
+            serde_json::json!({"kind":"channels"}),
+        ))),
         topics::UI_PATCH => {
             let event = serde_json::from_slice::<UiPatchEvent>(body).ok()?;
             (!event.ops.is_empty()).then_some(SyncOp::Patch(event))

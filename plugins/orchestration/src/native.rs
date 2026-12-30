@@ -385,8 +385,9 @@ impl PluginInstance for OrchestrationNativePlugin {
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a nacho_kernel::Caller,
         service: &'a str,
         method: &'a str,
         input: Payload,
@@ -394,6 +395,12 @@ impl PluginInstance for OrchestrationNativePlugin {
         Box::pin(async move {
             let ctx = self.context()?;
             let host = self.host(ctx);
+            if !api::authorized(caller.plugin_id(), method) {
+                return Err(KernelError::plugin(
+                    "forbidden",
+                    "Unauthorized service caller",
+                ));
+            }
             let value = request_json(&input)?;
             let output = api::dispatch(&host, service, method, value)
                 .await

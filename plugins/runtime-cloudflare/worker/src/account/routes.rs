@@ -107,7 +107,7 @@ async fn summary(env: &Env, db: &Db, mut value: Value) -> Result<Value> {
     let count = db.thread_count()?;
     let fetch = crate::sandbox_cf::pool_request::<_, Value>(
         env,
-        "https://nacho.internal/internal/setup",
+        "https:\x2f\x2fnacho.internal/internal/setup",
         &(),
     );
     let setup = crate::deadline::within(3000, fetch)
@@ -248,6 +248,7 @@ pub(super) fn resolve_device(db: &Db, req: &Request) -> Result<String> {
 fn internal_notify(state: &State, method: &str, path: &str) -> Option<Value> {
     let frame = match (method, path) {
         ("POST", "/internal/pool/notify") => json!({"type":"pool_changed"}),
+        ("POST","/internal/notify/channels-updated")=>json!({"type":nacho_contracts::topics::CHANNELS_UPDATED}),
         ("POST", "/internal/notify/github-settings") => {
             json!({"type":"settings_changed","integration":"github"})
         }

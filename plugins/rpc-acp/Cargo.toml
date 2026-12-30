@@ -1,6 +1,6 @@
 [package]
 name = "rpc-acp"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Stateless JSON-RPC and ACP fan-out plugin for the Nacho kernel."

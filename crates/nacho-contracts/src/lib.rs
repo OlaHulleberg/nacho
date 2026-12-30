@@ -2,7 +2,9 @@ pub const CONTRACTS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod voice;
 
+pub mod channels;
 pub mod services {
+    pub const CHANNELS: &str = "service.channels";
     pub const VOICE: &str = "service.voice";
     pub const VOICE_INTERACTIVE: &str = "service.voice.interactive";
     pub const STORAGE: &str = "service.storage";
@@ -53,6 +55,7 @@ pub mod services {
 }
 
 pub mod topics {
+    pub const CHANNELS_UPDATED: &str = "channels.updated";
     pub const HTTP_WATCH_PREFIX: &str = "http.watch.";
     pub const SESSION_EVENT: &str = "session.event";
     pub const THREAD_TITLE_REQUEST: &str = "thread_title.request";

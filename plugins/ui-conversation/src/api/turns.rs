@@ -322,6 +322,7 @@ async fn dispatch_prompt<H: Host>(
     }
     let (session_id, after_seq) = published?;
     let request = RunTurnReq {
+        channel_notice: None,
         queue_if_busy: true,
         automation: None,
         agent: None,

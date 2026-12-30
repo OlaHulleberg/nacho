@@ -82,6 +82,8 @@ nacho-acp-harness-codex = { optional = true, path = "../../plugins/acp-harness-c
 nacho-acp-harness-opencode = { optional = true, path = "../../plugins/acp-harness-opencode", features = ["native"] }
 nacho-acp-harness-vibe = { optional = true, path = "../../plugins/acp-harness-vibe", features = ["native"] }
 nacho-acp-harness-agy = { optional = true, path = "../../plugins/acp-harness-agy", features = ["native"] }
+nacho-channels = { path = "../../plugins/channels", features = ["native"] }
+nacho-ui-channels = { path = "../../plugins/ui-channels", features = ["native"] }
 nacho-swarm = { path = "../../plugins/swarm", features = ["native"] }
 nacho-tools-core = { path = "../../plugins/tools-core", features = ["native"] }
 nacho-web-search = { path = "../../plugins/web-search", features = ["native"] }

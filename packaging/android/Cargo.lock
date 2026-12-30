@@ -3940,6 +3940,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-channels"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-codemode"
 version = "0.1.17"
 dependencies = [
@@ -3987,7 +3998,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-durable-loop"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "js-sys",
  "nacho-contracts",
@@ -4066,6 +4077,7 @@ dependencies = [
  "nacho-app-updater",
  "nacho-automations",
  "nacho-catalog-models-dev",
+ "nacho-channels",
  "nacho-codemode",
  "nacho-commands",
  "nacho-contracts",
@@ -4093,6 +4105,7 @@ dependencies = [
  "nacho-swarm",
  "nacho-thread-titles",
  "nacho-tools-core",
+ "nacho-ui-channels",
  "nacho-ui-compute",
  "nacho-ui-conversation",
  "nacho-ui-onboarding",
@@ -4147,7 +4160,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-orchestration"
-version = "0.1.28"
+version = "0.1.29"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -4310,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-runtime-cloudflare"
-version = "0.1.91"
+version = "0.1.92"
 dependencies = [
  "base64 0.23.1",
  "flate2",
@@ -4351,14 +4364,13 @@ dependencies = [
 
 [[package]]
 name = "nacho-swarm"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -4389,6 +4401,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nacho-ui-channels"
+version = "0.1.0"
+dependencies = [
+ "nacho-contracts",
+ "nacho-kernel",
+ "nacho-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nacho-ui-compute"
 version = "0.1.25"
 dependencies = [
@@ -4401,7 +4424,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.97"
+version = "0.1.98"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",
@@ -4435,7 +4458,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.32"
+version = "0.1.33"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
@@ -5958,7 +5981,7 @@ dependencies = [
 
 [[package]]
 name = "rpc-acp"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

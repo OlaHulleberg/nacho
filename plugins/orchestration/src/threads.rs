@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, encode};
 use crate::limits;
-use crate::mailbox::{self, Delivery, Message};
+use crate::mailbox;
 pub(crate) use crate::peer::{
     ListThreadsReq, ListThreadsRes, PeerLaunchReq, PeerSendReq, ThreadEntry,
 };
@@ -27,6 +27,7 @@ const POLL_INTERVAL_MS: u64 = 50;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ExecuteThreadTurnReq {
+    pub channel_notice: Option<nacho_contracts::channels::ChannelNoticeSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automation: Option<nacho_contracts::agent::AutomationSource>,
     pub thread_id: String,
@@ -239,6 +240,7 @@ async fn launch_local_thread<H: Host>(
         });
     };
     let turn_req = ExecuteThreadTurnReq {
+        channel_notice: None,
         automation: None,
         mailbox_wake: false,
         thread_id: plan.id,
@@ -281,7 +283,17 @@ pub(crate) async fn execute_thread_turn<H: Host>(
     let Some(prompt) = mailbox::claim_wake(host, &id).await? else {
         return Ok(None);
     };
-    request.message = prompt;
+    request.message = mailbox::prompt(&prompt);
+    if prompt.kind == nacho_contracts::channels::ChannelKind::Swarm
+        && runtime::session_model_config(host, &id).await.is_none()
+        && let Ok(profile) = host
+            .call(services::SWARM, "_worker_target", json!({"session_id":id}))
+            .await
+    {
+        request.provider_id = profile["provider_id"].as_str().map(str::to_owned);
+        request.model = profile["model"].as_str().map(str::to_owned);
+    }
+    request.channel_notice = Some(prompt);
     let outcome = run_thread_turn(host, request).await;
     if outcome.as_ref().is_err_and(is_busy_error) {
         mailbox::rearm_wake(host, &id).await?;
@@ -300,6 +312,7 @@ async fn run_thread_turn<H: Host>(
     let resolved = resolve_thread_model(host, &request).await?;
     let revision = tasks::sync_task_on_turn_start(host, &request.thread_id).await?;
     let source = runtime::TurnSource {
+        channel_notice: request.channel_notice,
         automation: request.automation,
         agent: agent_source(host, request.caller_session_id.as_deref(), &request.thread_id).await,
     };
@@ -492,6 +505,9 @@ pub(crate) async fn send_to_thread<H: Host>(
     if body.is_empty() {
         return Err(HostError::new("invalid_message", "message must not be empty"));
     }
+    if caller_session_id.is_some() || request.mode != ThreadSendMode::Auto {
+        return queue_dm(host, &request.thread_id, &body, caller_session_id).await;
+    }
     let local = lookup_local_session(host, &request.thread_id).await?;
     if local.is_none() && host.has_peer_threads() {
         let fallback = runtime::resolve_target(
@@ -545,24 +561,14 @@ async fn send_to_local_thread<H: Host>(
         && request.mode == ThreadSendMode::Auto
         && !host.has_scheduled_turn(id)
         && !tasks::followup_task_busy(host, id).await?
-        && !runtime::is_session_running(host, id).await;
-    let message = if direct_input {
-        body
-    } else {
-        let mail = Message {
-            agent: agent_source(host, caller_session_id.as_deref(), id).await,
-            message: body,
-        };
-        let delivery = Delivery { thread_id: id.clone(), mail };
-        let Some(reminder) = mailbox::post(host, delivery).await? else {
-            return Ok(response);
-        };
-        if runtime::is_session_running(host, id).await {
-            return Ok(response);
-        }
-        reminder
-    };
+        && !runtime::is_session_running(host, id).await
+        && !runtime::session_waiting_approval(host, id).await;
+    if !direct_input {
+        return queue_dm(host, id, &body, caller_session_id).await;
+    }
+    let message = body;
     let turn_req = ExecuteThreadTurnReq {
+        channel_notice: None,
         automation: request.automation,
         mailbox_wake: !direct_input,
         thread_id: id.clone(),
@@ -737,4 +743,23 @@ async fn check_launch(
         }
     }
     Ok(())
+}
+
+async fn queue_dm(
+    h: &impl Host,
+    id: &str,
+    body: &str,
+    caller: Option<String>,
+) -> Result<SendThreadRes, HostError> {
+    h.call(
+        services::CHANNELS,
+        "dm",
+        json!({"session_id":caller,"principal_id":id,"body":body}),
+    )
+    .await?;
+    Ok(SendThreadRes {
+        thread_id: id.into(),
+        dispatched: true,
+        summary: None,
+    })
 }

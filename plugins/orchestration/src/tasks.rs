@@ -311,6 +311,7 @@ async fn run_initial(host: &impl Host, task: DelegatedTask) -> Result<DelegatedT
     let prompt = format_subagent_prompt(&task);
 
     let source = runtime::TurnSource {
+        channel_notice: None,
         automation: None,
         agent: threads::agent_source(host, Some(&task.parent_session_id), &task.child_session_id)
             .await,

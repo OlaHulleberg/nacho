@@ -59,6 +59,9 @@ use stream_cf::{StreamHub, sse_frame};
 
 #[cfg(target_arch = "wasm32")]
 mod boot;
+#[cfg(target_arch = "wasm32")]
+#[path = "channels_hub.rs"]
+mod channels_hub;
 mod client;
 #[cfg(target_arch = "wasm32")]
 mod events;
@@ -239,7 +242,7 @@ fn split_service_path(path: &str) -> Option<(&str, &str)> {
 #[cfg(target_arch = "wasm32")]
 fn sanitize_public_origin(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let (scheme, rest) = trimmed.split_once("://")?;
+    let (scheme, rest) = trimmed.split_once(":\x2f\x2f")?;
     let host = rest.split('/').next()?;
     if host.is_empty()
         || host.contains('@')
@@ -253,7 +256,7 @@ fn sanitize_public_origin(raw: &str) -> Option<String> {
     let secure = scheme.eq_ignore_ascii_case("https");
     let local = scheme.eq_ignore_ascii_case("http")
         && (host.eq_ignore_ascii_case("localhost") || host.starts_with("127.0.0.1"));
-    (secure || local).then(|| format!("{scheme}://{host}"))
+    (secure || local).then(|| format!("{scheme}:\x2f\x2f{host}"))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -287,6 +290,9 @@ fn object_name(path: &str) -> Option<&str> {
         return Some(sandbox_cf::SANDBOX_POOL_OBJECT);
     }
     let (id, endpoint) = split_session_path(path)?;
+    if id.starts_with("zone:") {
+        return None;
+    }
     match id {
         account::edge::OBJECT => None,
         UI_OBJECT | sandbox_cf::SANDBOX_POOL_OBJECT
@@ -346,6 +352,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
         return not_found_response();
     }
     req.headers_mut()?.delete(PUBLIC_ORIGIN_HEADER)?;
+    req.headers_mut()?.delete("x-nacho-internal")?;
     req.headers_mut()?.delete(CALLER_ZONE_HEADER)?;
     req.headers_mut()?.delete(CALLER_SESSION_HEADER)?;
     if webhooks::route(&req).is_some() {
@@ -537,14 +544,19 @@ impl NachoSessionDo {
 
     async fn scope_service(&self,service:&str,method:&str,value:&mut Value)->Result<Option<Response>,KernelError>{
         if self.role == Role::Session
-            && matches!(service, services::ORCHESTRATION | services::GITHUB)
+            && matches!(
+                service,
+                services::ORCHESTRATION | services::GITHUB | services::SWARM
+            )
         {
             if value.is_null() {
                 *value = json!({});
             }
             if value.is_object() {
                 let meta = crate::peer_threads::authority(&self.state, &self.env)?;
-                if service == services::ORCHESTRATION {
+                if service == services::SWARM {
+                    value["session_id"] = json!(meta.id);
+                } else if service == services::ORCHESTRATION {
                     value["caller_session_id"] = json!(meta.id);
                 } else if !value["session_id"].as_str().is_some_and(|id| {
                     turns::session_meta(&self.state.storage().sql(), id).is_some()
@@ -1321,7 +1333,10 @@ impl NachoSessionDo {
         }
         self.remember_origin(req);
         let kernel = self.kernel().await?;
-        if path != "/internal/orchestration/launch" {
+        if !matches!(
+            path,
+            "/internal/orchestration/launch" | "/internal/orchestration/channel-wake"
+        ) {
             let zone = req
                 .headers()
                 .get(CALLER_ZONE_HEADER)
@@ -1703,6 +1718,17 @@ impl DurableObject for NachoSessionDo {
             self.state.wait_until(async move {
                 let _ = ctx.reconcile(true).await;
             });
+        }
+        let path = req.path();
+        if path.starts_with("/internal/channels/")
+            || self.role == Role::Zone
+            || path == "/internal/notify/channels-updated"
+        {
+            return match self.channel_request(&mut req).await {
+                Ok(response) => Ok(response),
+                Err(error) => crate::peer_threads::error_json(error)
+                    .map_err(|e| worker::Error::RustError(e.to_string())),
+            };
         }
         match self.dispatch(&mut req).await {
             Ok(response) => Ok(response),

@@ -193,6 +193,10 @@ impl SlotCache {
             return Vec::new();
         };
         let kind = string_field(val, "kind");
+        if kind.as_deref() == Some("channels") {
+            self.mark_slot_names(&["channels_stage", "sidebar_top", "left_rail"]);
+            return Vec::new();
+        }
         if matches!(kind.as_deref(), Some("stream" | "exec_stream")) {
             return self.on_stream_event();
         }

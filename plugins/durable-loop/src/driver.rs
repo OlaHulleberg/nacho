@@ -105,6 +105,7 @@ async fn run_next(
             return Ok(None);
         };
     let request = RunTurnReq {
+        channel_notice: None,
         queue_if_busy: false,
         automation,
         agent: None,
@@ -301,6 +302,7 @@ async fn append_user_turn<H: Host>(
     prompt: &str,
 ) -> Result<(), HostError> {
     let mut payload = attachments::user_payload(prompt, &request.images, &request.audio, &request.attachments);
+    if let Some(notice)=&request.channel_notice{payload["channel_notice"]=json!(notice);}
     if let Some(source) = &request.automation {
         payload["automation"] = json!(source);
     } else if let Some(source) = &request.agent {

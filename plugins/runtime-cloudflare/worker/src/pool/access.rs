@@ -30,7 +30,15 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
     let lower = namespace.to_ascii_lowercase();
     matches!(
         lower.as_str(),
-        "permissions_specs"
+        "orchestration_mailbox"
+            | "zone_hub"
+            | "channels_meta"
+            | "channels_members"
+            | "channels_member_index"
+            | "channels_dm_index"
+            | "channels_delivery"
+            | "channels_migrated"
+            | "permissions_specs"
             | "permissions_zones"
             | "github"
             | "automation_listeners"
@@ -77,29 +85,13 @@ pub(crate) fn blocked(service: &str, method: &str, input: &Value, pool: bool) ->
                 | "cloud_git_finish"
                 | "cloud_git_account"
         ),
-        services::STORAGE => {
-            input["namespace"]=="sessions" || input["write"]["namespace"]=="sessions" ||
-            matches!(method, "providers_overlay_refresh" | "log_compare_append")
-                || matches!(
-                    input["namespace"].as_str(),
-                    Some(
-                        "boat_lifecycle"
-                            | "acp_host_boat"
-                            | "sandbox_boat"
-                            | "acp_remote"
-                            | "sandbox_registry"
-                            | "runtime_pool_v1"
-                            | "sandbox_usage"
-                            | "runtimes"
-                            | "providers"
-                            | "providers_reg"
-                    )
-                )
-                || input["write"]["namespace"].as_str().is_some_and(protected_namespace)
-                || input["namespace"]
-                    .as_str()
-                    .is_some_and(protected_namespace)
-        }
+        services::CHANNELS | "service.ui.channels" => true,
+        services::SWARM => matches!(method, "ui_action" | "invoke_tool"),
+        services::ORCHESTRATION => matches!(
+            method,
+            "_notify_channel_wake" | "_execute_thread_turn" | "invoke_tool"
+        ),
+        services::STORAGE => storage_blocked(method, input),
         services::PROVIDERS => true,
         HOST | ACP_UI | SANDBOX_UI | services::RUNTIMES | PROXY_UPDATES | HARNESS_UPDATES => true,
         "service.sandbox.boat" => !sandbox_session_method(method),
@@ -217,4 +209,41 @@ fn update_allowed(service: &str, method: &str) -> bool {
         method,
         "list" | "check" | "apply" | "force_pause_update" | "cancel_update" | "set_policy"
     ) || (service == HARNESS_UPDATES && method == "dismiss")
+}
+
+fn storage_blocked(method: &str, input: &Value) -> bool {
+    input["stream"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("channel:"))
+        || input["namespace"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("channels_"))
+        || input["namespace"] == "sessions"
+        || input["write"]["namespace"] == "sessions"
+        || matches!(
+            method,
+            "providers_overlay_refresh"
+                | "log_compare_append"
+                | "log_compare_append_batch"
+                | "log_compare_put_batch"
+        )
+        || matches!(
+            input["namespace"].as_str(),
+            Some(
+                "boat_lifecycle"
+                    | "acp_host_boat"
+                    | "sandbox_boat"
+                    | "acp_remote"
+                    | "sandbox_registry"
+                    | "runtime_pool_v1"
+                    | "sandbox_usage"
+                    | "runtimes"
+                    | "providers"
+                    | "providers_reg"
+            )
+        )
+        || input["write"]["namespace"]
+            .as_str()
+            .is_some_and(protected_namespace)
+        || input["namespace"].as_str().is_some_and(protected_namespace)
 }

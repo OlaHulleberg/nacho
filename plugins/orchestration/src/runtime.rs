@@ -1097,6 +1097,7 @@ pub(crate) async fn parent_runtime_id<H: Host>(
 }
 
 pub(crate) struct TurnSource {
+    pub channel_notice: Option<nacho_contracts::channels::ChannelNoticeSource>,
     pub automation: Option<AutomationSource>,
     pub agent: Option<AgentSource>,
 }
@@ -1109,6 +1110,7 @@ pub(crate) async fn run_session_turn<H: Host>(
     source: TurnSource,
 ) -> Result<TurnRes, HostError> {
     let request = RunTurnReq {
+        channel_notice: source.channel_notice,
         queue_if_busy: false,
         automation: source.automation,
         agent: source.agent,

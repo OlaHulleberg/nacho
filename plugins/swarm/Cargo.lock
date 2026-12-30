@@ -124,14 +124,13 @@ dependencies = [
 
 [[package]]
 name = "nacho-swarm"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",
  "nacho-sdk",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
