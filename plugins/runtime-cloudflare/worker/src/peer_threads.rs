@@ -285,7 +285,7 @@ impl CfPeerThreads {
                 .map_err(worker_failure)?;
         }
         init.with_body(Some(body.to_string().into()));
-        let req = Request::new_with_init(&format!("https:\x2f\x2fnacho.internal{path}"), &init)
+        let req = Request::new_with_init(&format!("https://nacho.internal{path}"), &init)
             .map_err(worker_failure)?;
         let mut resp = stub.fetch_with_request(req).await.map_err(worker_failure)?;
         let status = resp.status_code();

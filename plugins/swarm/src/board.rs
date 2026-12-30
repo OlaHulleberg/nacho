@@ -87,7 +87,6 @@ pub(crate) async fn add_workers<H: Host>(
             caller: &caller,
             name: worker_name,
             brief: worker_brief,
-            provider: &resolved.provider,
             model: request.model.as_deref().unwrap_or(resolved.model.as_str()),
         };
         let (member, seq) = create_worker(host, &board, &request, &spec).await?;
@@ -315,6 +314,11 @@ pub(crate) async fn list_boards<H: Host>(
         let zone = session_zone(host, id).await?;
         boards.retain(|b| zone == "root" || zone == b.zone_id);
     }
+    for board in &mut boards {
+        if board.channel_id.is_empty() {
+            *board = store::migrate::ensure(host, board.clone()).await?;
+        }
+    }
     Ok(ListSwarmsRes { boards })
 }
 
@@ -394,7 +398,11 @@ pub(crate) async fn worker_target(
         .iter()
         .find(|m| m.session_id == id && m.state != SwarmMemberState::Killed)
         .ok_or_else(|| HostError::new("member_not_found", "Unknown worker"))?;
-    Ok(json!({"provider_id":member.provider_id,"model":member.model}))
+    Ok(json!({
+        "provider_id": member.provider_id,
+        "model": member.model,
+        "coordinator_session_id": board.coordinator_session_id
+    }))
 }
 async fn session_zone(host: &impl Host, id: &str) -> Result<String, HostError> {
     let res: nacho_contracts::session::GetSessionRes = call_json(
@@ -450,7 +458,6 @@ async fn resolve_board_required<H: Host>(
 
 struct WorkerSpec<'a> {
     caller: &'a str,
-    provider: &'a str,
     name: &'a str,
     brief: &'a str,
     model: &'a str,
@@ -487,7 +494,7 @@ async fn create_worker<H: Host>(
         is_coordinator: false,
         added_by: spec.caller.to_owned(),
         state: SwarmMemberState::Waiting,
-        provider_id: Some(spec.provider.into()),
+        provider_id: request.provider_id.clone(),
         model: Some(spec.model.to_owned()),
         runtime_id: request.runtime_id.clone(),
         brief: spec.brief.to_owned(),
@@ -559,7 +566,7 @@ fn validate_name(name: &str) -> Result<(), HostError> {
     let chars_ok = name
         .chars()
         .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
-    let reserved = name == "all" || name == COORDINATOR || name.starts_with("coordinator-");
+    let reserved = matches!(name, "all" | "user" | "system" | COORDINATOR) || name.starts_with("coordinator-");
     if !valid_len || !first_ok || !chars_ok || reserved {
         return Err(HostError::new(
             "invalid_worker_name",

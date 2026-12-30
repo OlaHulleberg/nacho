@@ -159,12 +159,24 @@ pub async fn inbox(h: &impl Host, a: &Actor, r: ChannelInboxReq) -> Result<Chann
     }
     Ok(ChannelInboxRes { entries, remaining })
 }
+fn check_size(body: &str) -> Result<()> {
+    if body.len() > 1024 * 1024 {
+        return Err(HostError::new("message_too_large", "Message exceeds 1 MiB"));
+    }
+    Ok(())
+}
+
 pub async fn dm(h: &impl Host, a: &Actor, r: ChannelDmReq) -> Result<ChannelPostRes> {
-    if r.body.trim().is_empty() || r.body.len() > 128 * 1024 || r.principal_id.trim() == a.id {
+    check_size(&r.body)?;
+    send_dm(h, a, r).await
+}
+
+async fn send_dm(h: &impl Host, a: &Actor, r: ChannelDmReq) -> Result<ChannelPostRes> {
+    if r.body.trim().is_empty() || r.principal_id.trim() == a.id {
         return Err(denied());
     }
     let c = crate::members::direct(h, a, r.principal_id.trim()).await?;
-    post(
+    append(
         h,
         a,
         ChannelPostReq {
@@ -173,6 +185,7 @@ pub async fn dm(h: &impl Host, a: &Actor, r: ChannelDmReq) -> Result<ChannelPost
             idempotency_key: r.idempotency_key,
             ..Default::default()
         },
+        None,
     )
     .await
 }
@@ -183,7 +196,7 @@ fn message(
     r: &ChannelPostReq,
     now: u64,
 ) -> Result<ChannelMessage> {
-    if c.archived || r.body.trim().is_empty() || r.body.len() > 128 * 1024 {
+    if c.archived || r.body.trim().is_empty() {
         return Err(denied());
     }
     if !admin(m.role)
@@ -193,7 +206,9 @@ fn message(
         return Err(denied());
     }
     let mut mentions = parse_mentions(&r.body);
-    let mention_all = a.all && admin(m.role) && mentions.iter().any(|s| s == "all");
+    let mention_all = a.all
+        && (admin(m.role) || c.kind == ChannelKind::Swarm)
+        && mentions.iter().any(|s| s == "all");
     mentions.retain(|s| s != "all" || mention_all);
     Ok(ChannelMessage {
         seq: c.next_seq,
@@ -237,13 +252,30 @@ async fn duplicate(
     Ok(None)
 }
 pub async fn post(h: &impl Host, a: &Actor, r: ChannelPostReq) -> Result<ChannelPostRes> {
+    check_size(&r.body)?;
+    append(h, a, r, None).await
+}
+
+async fn append(
+    h: &impl Host,
+    a: &Actor,
+    r: ChannelPostReq,
+    history: Option<&ChannelMessage>,
+) -> Result<ChannelPostRes> {
     let id = &r.channel_id;
     for _ in 0..32 {
         let mut c = channel(h, a, id).await?;
         let me = joined(h, &c, &a.id).await?;
-        let msg = message(a, &c, &me, &r, h.now())?;
+        let msg = match history {
+            Some(row) => ChannelMessage {
+                seq: c.next_seq,
+                ..row.clone()
+            },
+            None => message(a, &c, &me, &r, h.now())?,
+        };
         let key = r.idempotency_key.as_ref().map(|s| format!("idem:{id}:{s}"));
-        if let Some(k) = &key
+        if history.is_none_or(|row| row.seq != c.next_seq)
+            && let Some(k) = &key
             && let Some(old) = duplicate(h, &c, &msg, k).await?
         {
             return Ok(ChannelPostRes {
@@ -260,6 +292,12 @@ pub async fn post(h: &impl Host, a: &Actor, r: ChannelPostReq) -> Result<Channel
         }
         if let Some(k) = key {
             cas(h, DELIVERY, &k, None, &msg).await?;
+        }
+        if history.is_some() {
+            return Ok(ChannelPostRes {
+                message: msg,
+                woken: vec![],
+            });
         }
         edit(h, id, &a.id, |old| {
             let mut m = old.ok_or_else(missing)?;
@@ -278,19 +316,57 @@ pub async fn post(h: &impl Host, a: &Actor, r: ChannelPostReq) -> Result<Channel
     }
     Err(conflict())
 }
+pub async fn import_swarm(h: &impl Host, a: &Actor, v: &Value) -> Result<Value> {
+    let c = channel(h, a, text(v, "channel_id")).await?;
+    if !a.swarm || c.kind != ChannelKind::Swarm || c.created_by != a.id {
+        return Err(denied());
+    }
+    for row in decode::<Vec<ChannelMessage>>(v["messages"].clone())? {
+        let request = ChannelPostReq {
+            channel_id: c.id.clone(),
+            idempotency_key: row.idempotency_key.clone(),
+            ..Default::default()
+        };
+        if row.channel_id != c.id || request.idempotency_key.is_none() {
+            return Err(denied());
+        }
+        append(h, a, request, Some(&row)).await?;
+    }
+    if let Some(roster) = v["roster"].as_array() {
+        for row in roster {
+            edit(h, &c.id, text(row, "session_id"), |old| {
+                let mut member = old.ok_or_else(missing)?;
+                let read = row["last_read_seq"].as_u64().unwrap_or_default();
+                member.last_read_seq = member.last_read_seq.max(read);
+                member.last_post_seq = member.last_post_seq.max(row["last_post_seq"].as_u64());
+                if row["state"] == "killed" {
+                    member.state = MemberState::Banned;
+                }
+                Ok(member)
+            })
+            .await?;
+        }
+    }
+    Ok(Value::Null)
+}
+
 pub async fn migrate(h: &impl Host, a: &Actor, v: &Value) -> Result<Value> {
     if let Some(rows) = v["messages"].as_array() {
         for (i, row) in rows.iter().enumerate() {
             let agent = &row["agent"];
             let sender = Actor {
-                id: agent["session_id"].as_str().unwrap_or("user").into(),
+                id: agent["session_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && *id != a.id)
+                    .unwrap_or("user")
+                    .into(),
                 zone: a.zone.clone(),
                 target: a.target.clone(),
                 label: agent["title"].as_str().map(String::from),
                 all: false,
                 swarm: false,
             };
-            dm(
+            send_dm(
                 h,
                 &sender,
                 ChannelDmReq {

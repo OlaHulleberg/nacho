@@ -1147,7 +1147,7 @@ impl PluginInstance for DoSqliteStoragePlugin {
             {
                 let result: serde_json::Value = crate::sandbox_cf::pool_request(
                     &self.env,
-                    "https:\x2f\x2fnacho.internal/internal/workspace-proof",
+                    "https://nacho.internal/internal/workspace-proof",
                     &json!({"method":method,"input":data}),
                 )
                 .await
@@ -1180,7 +1180,7 @@ pub(crate) async fn refresh_zones(env: &worker::Env, sql: &SqlStorage) -> Result
     };
     let stub = fetch().map_err(storage_failure)?;
     let mut response = stub
-        .fetch_with_str("https:\x2f\x2fnacho.internal/internal/named-zones")
+        .fetch_with_str("https://nacho.internal/internal/named-zones")
         .await
         .map_err(storage_failure)?;
     let list: ListZonesRes = response.json().await.map_err(storage_failure)?;

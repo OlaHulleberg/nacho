@@ -126,7 +126,7 @@ async fn post(
         init.headers.set(k, v).map_err(worker_failure)?;
     }
     init.with_body(Some(body.to_string().into()));
-    let url = format!("https:\x2f\x2fnacho.internal{path}");
+    let url = format!("https://nacho.internal{path}");
     let req = Request::new_with_init(&url, &init).map_err(worker_failure)?;
     let mut res = stub.fetch_with_request(req).await.map_err(worker_failure)?;
     let status = res.status_code();

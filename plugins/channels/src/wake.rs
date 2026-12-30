@@ -22,17 +22,6 @@ fn matches(m: &ChannelMember, c: &Channel, msg: &ChannelMessage) -> bool {
 }
 pub async fn deliver(h: &impl Host, c: &Channel, msg: &ChannelMessage) -> Result<Vec<String>> {
     let mut out = vec![];
-    let parent = get::<Value>(h, DELIVERY, &format!("wake:{}", msg.author_id))
-        .await?
-        .unwrap_or_default();
-    let depth = if parent["claimed"].is_number() {
-        parent["depth"].as_u64().unwrap_or_default() + 1
-    } else {
-        0
-    };
-    if depth >= MAX_REWAKE_DEPTH {
-        return Ok(out);
-    }
     for m in members(h, &c.id)
         .await?
         .into_iter()
@@ -48,7 +37,7 @@ pub async fn deliver(h: &impl Host, c: &Channel, msg: &ChannelMessage) -> Result
             sender_label: msg.author_label.clone(),
         };
         let key = format!("wake:{}", m.principal_id);
-        save_pending(h, &key, &notice, depth).await?;
+        save_pending(h, &key, &notice).await?;
         let body = json!({"session_id":m.principal_id,"notice":notice,"zone_id":c.zone_id});
         let result = if h.hub() {
             h.call("channel_router", "wake", body).await
@@ -66,19 +55,30 @@ async fn save_pending(
     h: &impl Host,
     key: &str,
     notice: &ChannelNoticeSource,
-    depth: u64,
 ) -> Result<()> {
     for _ in 0..24 {
         let old = get::<Value>(h, DELIVERY, key).await?;
         let mut next = old.clone().unwrap_or(json!({}));
         next["pending"] = json!(notice);
-        next["depth"] = json!(depth);
+        next["depth"] = json!(0);
         if cas(h, DELIVERY, key, old, next).await? {
             return Ok(());
         }
     }
     Err(conflict())
 }
+fn retry_source(next: &mut Value) {
+    if next["pending"].is_object() || !next["source"].is_object() {
+        return;
+    }
+    let depth = next["depth"].as_u64().unwrap_or_default();
+    if depth < MAX_REWAKE_DEPTH {
+        next["pending"] = next["source"].clone();
+        next["depth"] = json!(depth + 1);
+    }
+    next["source"] = Value::Null;
+}
+
 pub async fn change(h: &impl Host, a: &Actor, op: &str) -> Result<Value> {
     let key = format!("wake:{}", a.id);
     for _ in 0..24 {
@@ -101,14 +101,11 @@ pub async fn change(h: &impl Host, a: &Actor, op: &str) -> Result<Value> {
             if active && op == "claim" {
                 return Ok(Value::Null);
             }
-            if next["pending"].is_null() {
-                next["pending"] = old["source"].clone();
-            }
+            retry_source(&mut next);
             next["claimed"] = Value::Null;
-            if op == "claim" {
-                let Some(id) = next["pending"]["channel_id"].as_str() else {
-                    return Ok(Value::Null);
-                };
+            if op == "claim"
+                && let Some(id) = next["pending"]["channel_id"].as_str()
+            {
                 let c: Channel = get(h, META, id).await?.ok_or_else(missing)?;
                 if !can_access_zone(&a.zone, &c.zone_id) {
                     return Err(missing());

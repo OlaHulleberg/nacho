@@ -18,6 +18,7 @@ async fn command(h: &impl Host, id: &str, method: &str) -> Result<Value, HostErr
         .await
 }
 pub(crate) async fn wake_pending(h: &impl Host, id: &str) -> Result<bool, HostError> {
+    let _ = command(h, id, "migrate").await;
     Ok(command(h, id, "pending").await.unwrap_or_default() == true)
 }
 pub(crate) async fn rearm_wake(h: &impl Host, id: &str) -> Result<(), HostError> {
@@ -175,6 +176,7 @@ fn page(inbox: ChannelInboxRes, args: &ReadArgs) -> ReadMailboxRes {
     }
 }
 async fn notice(host: &impl Host, id: &str) -> Option<String> {
+    let _ = command(host, id, "migrate").await;
     let res = host
         .call(
             services::CHANNELS,

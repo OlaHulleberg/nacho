@@ -12,6 +12,17 @@ async fn reserve(h: &impl Host, zone: &str) -> Result<String> {
     }
     Err(conflict())
 }
+async fn indexed_id(h: &impl Host, zone: &str, ns: &str, key: &str) -> Result<String> {
+    if let Some(id) = get(h, ns, key).await? {
+        return Ok(id);
+    }
+    let id = reserve(h, zone).await?;
+    if cas(h, ns, key, None, &id).await? {
+        return Ok(id);
+    }
+    get(h, ns, key).await?.ok_or_else(conflict)
+}
+
 pub async fn create(h: &impl Host, a: &Actor, r: ChannelCreateReq) -> Result<Channel> {
     if r.kind == ChannelKind::Direct
         || r.name.trim().is_empty()
@@ -19,8 +30,22 @@ pub async fn create(h: &impl Host, a: &Actor, r: ChannelCreateReq) -> Result<Cha
     {
         return Err(denied());
     }
+    let id = match (r.kind, &r.external_ref) {
+        (ChannelKind::Swarm, Some(board)) => {
+            let key = format!("swarm:{}:{board}", a.target);
+            let id = indexed_id(h, &a.target, DELIVERY, &key).await?;
+            if let Some(existing) = get::<Channel>(h, META, &id).await? {
+                if existing.created_by != a.id {
+                    return Err(denied());
+                }
+                return Ok(existing);
+            }
+            id
+        }
+        _ => reserve(h, &a.target).await?,
+    };
     let c = Channel {
-        id: reserve(h, &a.target).await?,
+        id,
         zone_id: a.target.clone(),
         kind: r.kind,
         name: r.name,
@@ -58,18 +83,7 @@ pub async fn direct(h: &impl Host, a: &Actor, p: &str) -> Result<Channel> {
         ids[0].replace('%', "%25").replace(':', "%3A"),
         ids[1].replace('%', "%25").replace(':', "%3A")
     );
-    let ns = "channels_dm_index";
-    let id = match get::<String>(h, ns, &key).await? {
-        Some(id) => id,
-        None => {
-            let id = reserve(h, &a.target).await?;
-            if cas(h, ns, &key, None, &id).await? {
-                id
-            } else {
-                get(h, ns, &key).await?.ok_or_else(conflict)?
-            }
-        }
-    };
+    let id = indexed_id(h, &a.target, "channels_dm_index", &key).await?;
     if get::<Channel>(h, META, &id).await?.is_none() {
         let c = Channel {
             id: id.clone(),
@@ -90,6 +104,34 @@ pub async fn direct(h: &impl Host, a: &Actor, p: &str) -> Result<Channel> {
     joined(h, &c, p).await?;
     Ok(c)
 }
+async fn reserve_handle(
+    h: &impl Host,
+    c: &Channel,
+    principal: &str,
+    handle: &str,
+) -> Result<()> {
+    let name = handle.to_lowercase();
+    if matches!(name.as_str(), "" | "user" | "system" | "all")
+        || name == "coordinator" && principal != c.created_by
+    {
+        return Err(HostError::new("invalid_handle", "Reserved channel handle"));
+    }
+    let taken = || HostError::new("handle_taken", "Channel handle already in use");
+    if members(h, &c.id).await?.iter().any(|m| {
+        m.principal_id != principal
+            && m.handle.as_ref().is_some_and(|s| s.to_lowercase() == name)
+    }) {
+        return Err(taken());
+    }
+    let key = format!("handle:{}:{name}", c.id);
+    if !cas(h, DELIVERY, &key, None, principal).await?
+        && get::<String>(h, DELIVERY, &key).await?.as_deref() != Some(principal)
+    {
+        return Err(taken());
+    }
+    Ok(())
+}
+
 async fn add(
     h: &impl Host,
     c: &Channel,
@@ -97,6 +139,16 @@ async fn add(
     handle: Option<String>,
     role: ChannelRole,
 ) -> Result<ChannelMember> {
+    let handle = handle.map(|s| s.trim().to_owned());
+    if let Some(name) = &handle {
+        if let Some(existing) = member(h, &c.id, p).await?
+            && (existing.state == MemberState::Banned
+                || existing.handle.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case(name)))
+        {
+            return Err(denied());
+        }
+        reserve_handle(h, c, p, name).await?;
+    }
     edit(h, &c.id, p, |old| {
         if let Some(m) = old {
             if m.state == MemberState::Banned {
@@ -104,6 +156,7 @@ async fn add(
             }
             return Ok(ChannelMember {
                 state: MemberState::Joined,
+                handle: m.handle.or_else(|| handle.clone()),
                 ..m
             });
         }
@@ -119,6 +172,25 @@ async fn add(
     })
     .await
 }
+async fn leave(h: &impl Host, me: &ChannelMember) -> Result<Value> {
+    if me.role == ChannelRole::Owner
+        && !members(h, &me.channel_id).await?.iter().any(|m| {
+            m.principal_id != me.principal_id
+                && m.state == MemberState::Joined
+                && m.role == ChannelRole::Owner
+        })
+    {
+        return Err(HostError::new("last_owner", "Promote another owner before leaving"));
+    }
+    let member = edit(h, &me.channel_id, &me.principal_id, |old| {
+        let mut member = old.filter(|m| m.role == me.role).ok_or_else(conflict)?;
+        member.state = MemberState::Left;
+        Ok(member)
+    })
+    .await?;
+    encode(&member)
+}
+
 pub async fn update(h: &impl Host, a: &Actor, method: &str, v: Value) -> Result<Value> {
     let c = channel(h, a, text(&v, "channel_id")).await?;
     if method == "join" && c.kind == ChannelKind::Public {
@@ -150,15 +222,7 @@ pub async fn update(h: &impl Host, a: &Actor, method: &str, v: Value) -> Result<
         return Err(denied());
     }
     if method == "leave" {
-        return encode(
-            &edit(h, &c.id, &a.id, |old| {
-                Ok(ChannelMember {
-                    state: MemberState::Left,
-                    ..old.ok_or_else(missing)?
-                })
-            })
-            .await?,
-        );
+        return leave(h, &me).await;
     }
     if !admin(me.role) && !(c.kind == ChannelKind::Swarm && a.swarm) {
         return Err(denied());
@@ -194,11 +258,11 @@ async fn manage(
         SetMemberRole {
             principal_id,
             role: new,
-        } if role == ChannelRole::Owner && new != ChannelRole::Owner => {
+        } if role == ChannelRole::Owner => {
             return encode(
                 &edit(h, &c.id, &principal_id, |old| {
                     let m = old
-                        .filter(|m| m.role != ChannelRole::Owner)
+                        .filter(|m| m.state == MemberState::Joined && m.role != ChannelRole::Owner)
                         .ok_or_else(denied)?;
                     Ok(ChannelMember { role: new, ..m })
                 })

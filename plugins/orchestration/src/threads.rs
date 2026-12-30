@@ -284,15 +284,6 @@ pub(crate) async fn execute_thread_turn<H: Host>(
         return Ok(None);
     };
     request.message = mailbox::prompt(&prompt);
-    if prompt.kind == nacho_contracts::channels::ChannelKind::Swarm
-        && runtime::session_model_config(host, &id).await.is_none()
-        && let Ok(profile) = host
-            .call(services::SWARM, "_worker_target", json!({"session_id":id}))
-            .await
-    {
-        request.provider_id = profile["provider_id"].as_str().map(str::to_owned);
-        request.model = profile["model"].as_str().map(str::to_owned);
-    }
     request.channel_notice = Some(prompt);
     let outcome = run_thread_turn(host, request).await;
     if outcome.as_ref().is_err_and(is_busy_error) {
@@ -684,6 +675,12 @@ async fn resolve_thread_model<H: Host>(
     host: &H,
     turn: &ExecuteThreadTurnReq,
 ) -> Result<runtime::ResolvedTarget, HostError> {
+    if turn.channel_notice.as_ref().is_some_and(|notice| {
+        notice.kind == nacho_contracts::channels::ChannelKind::Swarm
+    }) && runtime::session_model_config(host, &turn.thread_id).await.is_none()
+    {
+        return resolve_worker(host, &turn.thread_id).await;
+    }
     let spec = TargetSpec {
         provider_id: turn.provider_id.as_deref(),
         model: turn.model.as_deref(),
@@ -694,6 +691,28 @@ async fn resolve_thread_model<H: Host>(
         return Ok(resolved);
     }
     runtime::resolve_target(host, turn.caller_session_id.as_deref(), spec).await
+}
+
+async fn resolve_worker(
+    host: &impl Host,
+    id: &str,
+) -> Result<runtime::ResolvedTarget, HostError> {
+    let profile = host
+        .call(services::SWARM, "_worker_target", json!({"session_id":id}))
+        .await?;
+    let parent = profile["coordinator_session_id"]
+        .as_str()
+        .filter(|sid| !sid.is_empty())
+        .ok_or_else(|| HostError::new("missing_coordinator", "Missing swarm coordinator"))?;
+    let spec = TargetSpec {
+        provider_id: profile["provider_id"].as_str(),
+        model: profile["model"].as_str(),
+        permission_mode: runtime::session_model_config(host, parent)
+            .await
+            .and_then(|cfg| cfg.permission_mode),
+        ..Default::default()
+    };
+    runtime::resolve_target(host, Some(parent), spec).await
 }
 
 pub(crate) async fn zone(host: &impl Host, id: &str) -> Result<String, HostError> {
@@ -751,6 +770,7 @@ async fn queue_dm(
     body: &str,
     caller: Option<String>,
 ) -> Result<SendThreadRes, HostError> {
+    let caller = caller.filter(|sender| sender != id);
     h.call(
         services::CHANNELS,
         "dm",

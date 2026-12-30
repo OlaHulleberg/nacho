@@ -83,6 +83,7 @@ async fn apply(h: &impl Host, a: &Actor, method: &str, v: Value) -> Result<Value
         "post" => encode(&messages::post(h, a, decode(v)?).await?)?,
         "invite" | "join" | "leave" | "manage" => members::update(h, a, method, v).await?,
         "pending" | "claim" | "rearm" | "complete" => return wake::change(h, a, method).await,
+        "import_swarm" if a.swarm => messages::import_swarm(h, a, &v).await?,
         "migrate" => messages::migrate(h, a, &v["legacy"]).await?,
         _ => return Err(HostError::new("unknown_method", method)),
     };

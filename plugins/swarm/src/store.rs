@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 
 use crate::host::{Host, HostError, call_json, call_void, decode, encode};
 
+pub(crate) mod migrate;
+
 const NS_BOARDS: &str = "swarm_boards";
 const NS_SESSION_INDEX: &str = "swarm_session_board";
 const NS_META: &str = "swarm_meta";
@@ -146,7 +148,7 @@ pub(crate) async fn load_board<H: Host>(
     let req = board_key(board_id);
     let res: KvGetRes = call_json(host, services::STORAGE, "kv_get", &req).await?;
     match res.value {
-        Some(value) => Ok(Some(decode(value)?)),
+        Some(value) => migrate::ensure(host, decode(value)?).await.map(Some),
         None => Ok(None),
     }
 }

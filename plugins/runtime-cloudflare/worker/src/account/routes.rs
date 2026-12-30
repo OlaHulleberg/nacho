@@ -107,7 +107,7 @@ async fn summary(env: &Env, db: &Db, mut value: Value) -> Result<Value> {
     let count = db.thread_count()?;
     let fetch = crate::sandbox_cf::pool_request::<_, Value>(
         env,
-        "https:\x2f\x2fnacho.internal/internal/setup",
+        "https://nacho.internal/internal/setup",
         &(),
     );
     let setup = crate::deadline::within(3000, fetch)

@@ -242,7 +242,7 @@ fn split_service_path(path: &str) -> Option<(&str, &str)> {
 #[cfg(target_arch = "wasm32")]
 fn sanitize_public_origin(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let (scheme, rest) = trimmed.split_once(":\x2f\x2f")?;
+    let (scheme, rest) = trimmed.split_once("://")?;
     let host = rest.split('/').next()?;
     if host.is_empty()
         || host.contains('@')
@@ -256,7 +256,7 @@ fn sanitize_public_origin(raw: &str) -> Option<String> {
     let secure = scheme.eq_ignore_ascii_case("https");
     let local = scheme.eq_ignore_ascii_case("http")
         && (host.eq_ignore_ascii_case("localhost") || host.starts_with("127.0.0.1"));
-    (secure || local).then(|| format!("{scheme}:\x2f\x2f{host}"))
+    (secure || local).then(|| format!("{scheme}://{host}"))
 }
 
 #[cfg(target_arch = "wasm32")]
