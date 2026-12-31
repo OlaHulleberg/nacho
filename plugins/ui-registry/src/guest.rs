@@ -98,7 +98,8 @@ impl UiRegistryPlugin {
             version: plan.version,
             meta,
             rendered_providers: providers,
-            snapshot: built.clone(),
+            snapshot: std::sync::Arc::new(built.clone()),
+            bytes: None,
             include_surfaces,
         });
         Ok(built)

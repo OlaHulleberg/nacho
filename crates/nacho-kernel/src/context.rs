@@ -2,9 +2,9 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::kernel::{KernelInner, ServiceCall, ServiceRegistration};
-use crate::plugin::PluginInstance;
+use crate::plugin::{PluginInstance, ServiceOutput};
 use crate::scope::{DisposeFn, ScopeId};
-use crate::types::{Caller, CallerPolicy, Handle, KernelError, Payload, PluginId};
+use crate::types::{Caller, CallerPolicy, Handle, KernelError, Payload};
 
 #[derive(Clone)]
 pub struct Context {
@@ -12,7 +12,7 @@ pub struct Context {
     pub(crate) mailbox: Arc<crate::kernel::events::Mailbox>,
     pub(crate) inner: Arc<KernelInner>,
     pub(crate) scope: ScopeId,
-    pub(crate) owner: PluginId,
+    pub(crate) caller: Arc<Caller>,
     pub(crate) instance: Weak<dyn PluginInstance>,
 }
 
@@ -20,7 +20,7 @@ impl Context {
     fn instance(&self) -> Result<Arc<dyn PluginInstance>, KernelError> {
         self.instance
             .upgrade()
-            .ok_or_else(|| KernelError::PluginNotFound(self.owner.clone()))
+            .ok_or_else(|| KernelError::PluginNotFound(self.owner().to_owned()))
     }
 
     pub fn scope(&self) -> ScopeId {
@@ -28,7 +28,10 @@ impl Context {
     }
 
     pub fn owner(&self) -> &str {
-        &self.owner
+        match self.caller.as_ref() {
+            Caller::Plugin(id) => id,
+            Caller::Host => "",
+        }
     }
 
     pub fn fork(&self) -> Result<Context, KernelError> {
@@ -38,7 +41,7 @@ impl Context {
             #[cfg(not(target_arch = "wasm32"))]
             mailbox: self.mailbox.clone(),
             scope: child_scope,
-            owner: self.owner.clone(),
+            caller: Arc::clone(&self.caller),
             instance: self.instance.clone(),
         })
     }
@@ -54,7 +57,7 @@ impl Context {
     ) -> Result<Handle, KernelError> {
         self.inner.provide_service(ServiceRegistration {
             scope: self.scope,
-            owner: &self.owner,
+            owner: self.owner(),
             service: service.into(),
             instance: self.instance()?,
             policy,
@@ -67,9 +70,8 @@ impl Context {
         method: &str,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        let caller = Caller::Plugin(self.owner.clone());
         self.inner
-            .call_service(&caller, service, method, input)
+            .call_service(&self.caller, service, method, input)
             .await
     }
 
@@ -80,10 +82,38 @@ impl Context {
         input: Payload,
         timeout: Option<Duration>,
     ) -> Result<Payload, KernelError> {
-        let caller = Caller::Plugin(self.owner.clone());
         self.inner
             .call_service_with_timeout(ServiceCall {
-                caller: &caller,
+                caller: &self.caller,
+                service,
+                method,
+                input,
+                timeout,
+            })
+            .await
+    }
+
+    pub async fn call_service_native(
+        &self,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<ServiceOutput, KernelError> {
+        self.inner
+            .call_service_native(&self.caller, service, method, input)
+            .await
+    }
+
+    pub async fn call_service_native_with_timeout(
+        &self,
+        service: &str,
+        method: &str,
+        input: Payload,
+        timeout: Option<Duration>,
+    ) -> Result<ServiceOutput, KernelError> {
+        self.inner
+            .call_service_native_with_timeout(ServiceCall {
+                caller: &self.caller,
                 service,
                 method,
                 input,

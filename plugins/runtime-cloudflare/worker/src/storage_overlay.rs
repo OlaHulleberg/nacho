@@ -97,12 +97,27 @@ impl ProviderOverlay {
         self.entries.get(key).cloned()
     }
 
-    pub(crate) fn list(&self, prefix: &str) -> Vec<KvEntry> {
+    pub(crate) fn iter_range<'a>(
+        &'a self,
+        prefix: &'a str,
+        after: Option<&'a str>,
+    ) -> impl Iterator<Item = (&'a str, &'a Value)> + 'a {
+        use std::ops::Bound;
+        let start = match after {
+            Some(cursor) if cursor >= prefix => Bound::Excluded(cursor),
+            _ if !prefix.is_empty() => Bound::Included(prefix),
+            _ => Bound::Unbounded,
+        };
         self.entries
-            .iter()
-            .filter(|(key, _)| key.starts_with(prefix))
+            .range::<str, _>((start, Bound::Unbounded))
+            .take_while(move |(key, _)| key.starts_with(prefix))
+            .map(|(key, value)| (key.as_str(), value))
+    }
+
+    pub(crate) fn list(&self, prefix: &str) -> Vec<KvEntry> {
+        self.iter_range(prefix, None)
             .map(|(key, value)| KvEntry {
-                key: key.clone(),
+                key: key.to_owned(),
                 value: value.clone(),
             })
             .collect()

@@ -163,11 +163,15 @@ pub trait Store {
             let mut cursor = after_seq;
             loop {
                 let page = self.log_read(stream, cursor, Some(READ_PAGE)).await?;
+                let short = page.len() < READ_PAGE;
                 let Some(last) = page.last().filter(|entry| entry.seq > cursor) else {
                     break;
                 };
                 cursor = last.seq;
                 entries.extend(page);
+                if short {
+                    break;
+                }
             }
             Ok(entries)
         }
@@ -201,9 +205,13 @@ impl GuestStore {
     }
 
     pub(crate) fn log_tail_seq(&self, stream: &str) -> Result<Option<u64>, Fault> {
-        let request = nacho_contracts::storage::LogTailReq {
-            stream: stream.to_owned(),
-            limit: 1,
+        let request = nacho_contracts::storage::LogTailQuery {
+            tail: nacho_contracts::storage::LogTailReq {
+                stream: stream.to_owned(),
+                limit: 1,
+            },
+            sequence_only: true,
+            before_seq: None,
         };
         let response: LogReadRes = self.call("log_tail", &request)?;
         Ok(response.entries.last().map(|entry| entry.seq))

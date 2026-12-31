@@ -14,7 +14,7 @@ mod tools;
 mod turns;
 mod web;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use nacho_contracts::agent::{AgentSource, AutomationSource};
 use nacho_contracts::llm::ImageAttachment;
@@ -64,13 +64,13 @@ pub(super) struct ToolResult {
 
 #[derive(Debug, Default)]
 pub(super) struct ToolIndex<'a> {
-    image_results: BTreeMap<u64, &'a SessionEvent>,
-    attachment_results: BTreeMap<u64, attachments::Output>,
-    revisions: BTreeMap<u64, BTreeMap<&'a str, &'a Value>>,
-    streamed: BTreeMap<u64, String>,
-    pub(super) results: BTreeMap<u64, ToolResult>,
-    pub(super) duplicate_calls: BTreeSet<u64>,
-    pub(super) duplicate_ids: BTreeSet<u64>,
+    image_results: HashMap<u64, &'a SessionEvent>,
+    attachment_results: HashMap<u64, attachments::Output>,
+    revisions: HashMap<u64, HashMap<&'a str, &'a Value>>,
+    streamed: HashMap<u64, String>,
+    pub(super) results: HashMap<u64, ToolResult>,
+    pub(super) duplicate_calls: HashSet<u64>,
+    pub(super) duplicate_ids: HashSet<u64>,
 }
 
 impl ToolIndex<'_> {
@@ -687,8 +687,8 @@ fn apply_native_result<'a>(index: &mut ToolIndex<'a>, event: &'a SessionEvent, s
 
 fn collect_tools(events: &[SessionEvent]) -> ToolIndex<'_> {
     let mut index = ToolIndex::default();
-    let mut pending = BTreeMap::new();
-    let mut used_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut pending = HashMap::new();
+    let mut used_ids: HashSet<&str> = HashSet::new();
     for event in events {
         let id = event_call_id(event);
         let external = event.payload["source"] == "external";

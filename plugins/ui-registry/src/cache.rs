@@ -55,7 +55,7 @@ struct CachedSnapshot {
     version: u64,
     include_surfaces: bool,
     built_at_ms: u64,
-    data: UiSnapshot,
+    data: Arc<UiSnapshot>,
     bytes: Option<Arc<[u8]>>,
 }
 
@@ -71,7 +71,8 @@ pub(crate) struct CompletedBuild {
     pub(crate) version: u64,
     pub(crate) meta: RegistryMeta,
     pub(crate) rendered_providers: BTreeMap<String, UiSurface>,
-    pub(crate) snapshot: UiSnapshot,
+    pub(crate) snapshot: Arc<UiSnapshot>,
+    pub(crate) bytes: Option<Arc<[u8]>>,
     pub(crate) include_surfaces: bool,
 }
 
@@ -253,13 +254,14 @@ impl RegistryCache {
         if !is_fresh(snap.built_at_ms) {
             return false;
         }
-        let Some(root) = snap.data.root.as_mut() else {
+        let data = Arc::make_mut(&mut snap.data);
+        let Some(root) = data.root.as_mut() else {
             return false;
         };
         if !apply_patch_ops(root, ops) {
             return false;
         }
-        for surface in &mut snap.data.surfaces {
+        for surface in &mut data.surfaces {
             let _ = apply_patch_ops(&mut surface.root, ops);
         }
         for surface in self.rendered_providers.values_mut() {
@@ -269,7 +271,7 @@ impl RegistryCache {
         self.version += 1;
         let next_version = self.version;
         snap.version = next_version;
-        snap.data.version = next_version;
+        data.version = next_version;
         snap.built_at_ms = now_epoch_ms();
         snap.bytes = None;
         self.push_patch(UiPatch {
@@ -365,7 +367,7 @@ impl RegistryCache {
         if let Some(bytes) = &snap.bytes {
             return Some(bytes.to_vec());
         }
-        let serialized = serde_json::to_vec(&snap.data).ok()?;
+        let serialized = serde_json::to_vec(snap.data.as_ref()).ok()?;
         snap.bytes = Some(Arc::from(serialized.as_slice()));
         Some(serialized)
     }
@@ -404,7 +406,7 @@ impl RegistryCache {
         let raw = if let Some(bytes) = &snap.bytes {
             bytes.clone()
         } else {
-            let serialized = serde_json::to_vec(&snap.data).ok()?;
+            let serialized = serde_json::to_vec(snap.data.as_ref()).ok()?;
             let arc: Arc<[u8]> = Arc::from(serialized.as_slice());
             snap.bytes = Some(Arc::clone(&arc));
             arc
@@ -416,7 +418,22 @@ impl RegistryCache {
         Some(out)
     }
 
-    #[cfg_attr(feature = "native", allow(dead_code))]
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn try_get_snapshot(
+        &self,
+        include_surfaces: bool,
+        client_context: Option<&UiClientContext>,
+    ) -> Option<Arc<UiSnapshot>> {
+        if self.client_context.as_ref() != client_context || self.dirty != DirtyState::Clean {
+            return None;
+        }
+        let snap = self.snapshot.as_ref()?;
+        if snap.include_surfaces != include_surfaces || !is_fresh(snap.built_at_ms) {
+            return None;
+        }
+        Some(Arc::clone(&snap.data))
+    }
+
     pub(crate) fn try_get_update(
         &self,
         since_version: Option<u64>,
@@ -443,7 +460,7 @@ impl RegistryCache {
             }
         }
         Some(UiUpdateRes::Snapshot {
-            snapshot: Box::new(snap.data.clone()),
+            snapshot: Box::new((*snap.data).clone()),
         })
     }
 
@@ -509,10 +526,19 @@ impl RegistryCache {
                 },
             ),
         };
+        let cached_providers = match &dirty_providers {
+            Some(dirty) => self
+                .rendered_providers
+                .iter()
+                .filter(|(id, _)| !dirty.contains(id.as_str()))
+                .map(|(id, surface)| (id.clone(), surface.clone()))
+                .collect(),
+            None => BTreeMap::new(),
+        };
         BuildPlan {
             version: self.version,
             cached_meta,
-            cached_providers: self.rendered_providers.clone(),
+            cached_providers,
             dirty_providers,
             render_req,
         }
@@ -535,7 +561,7 @@ impl RegistryCache {
             include_surfaces: done.include_surfaces,
             built_at_ms: now,
             data: done.snapshot,
-            bytes: None,
+            bytes: done.bytes,
         });
     }
 }

@@ -45,6 +45,7 @@ struct CachedMetaEntry {
 
 struct CachedExtensionsEntry {
     extensions: ListExtensionsRes,
+    bytes: Option<std::sync::Arc<[u8]>>,
     loaded_at_ms: u64,
 }
 
@@ -132,6 +133,7 @@ impl SlotCache {
             .map(|entry| entry.meta.clone())
     }
 
+    #[cfg_attr(feature = "native", allow(dead_code))]
     pub(crate) fn cached_extensions(&self) -> Option<ListExtensionsRes> {
         self.extensions
             .as_ref()
@@ -139,12 +141,45 @@ impl SlotCache {
             .map(|entry| entry.extensions.clone())
     }
 
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn cached_extensions_bytes(&mut self) -> Option<Vec<u8>> {
+        let entry = self.extensions.as_mut()?;
+        if !is_fresh(entry.loaded_at_ms) {
+            return None;
+        }
+        if let Some(bytes) = &entry.bytes {
+            return Some(bytes.to_vec());
+        }
+        let serialized = serde_json::to_vec(&entry.extensions).ok()?;
+        entry.bytes = Some(std::sync::Arc::from(serialized.as_slice()));
+        Some(serialized)
+    }
+
+    #[cfg_attr(feature = "native", allow(dead_code))]
     pub(crate) fn store_extensions(&mut self, meta_version: u64, extensions: ListExtensionsRes) {
         if self.meta_version != meta_version {
             return;
         }
         self.extensions = Some(CachedExtensionsEntry {
             extensions,
+            bytes: None,
+            loaded_at_ms: now_epoch_ms(),
+        });
+    }
+
+    #[cfg_attr(not(feature = "native"), allow(dead_code))]
+    pub(crate) fn store_extensions_bytes(
+        &mut self,
+        meta_version: u64,
+        extensions: ListExtensionsRes,
+        bytes: std::sync::Arc<[u8]>,
+    ) {
+        if self.meta_version != meta_version {
+            return;
+        }
+        self.extensions = Some(CachedExtensionsEntry {
+            extensions,
+            bytes: Some(bytes),
             loaded_at_ms: now_epoch_ms(),
         });
     }

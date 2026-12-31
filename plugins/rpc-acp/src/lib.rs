@@ -399,24 +399,27 @@ impl PluginInstance for RpcAcpPlugin {
         })
     }
 
+    fn try_on_event_sync(&self, topic: &str, data: &Payload) -> bool {
+        if self.notifications.receiver_count() == 0 {
+            return true;
+        }
+        let payload = serde_json::from_slice(&data.body).unwrap_or(Value::Null);
+        let notification = RpcNotification {
+            jsonrpc: "2.0".to_owned(),
+            method: NOTIFICATION_METHOD.to_owned(),
+            params: json!({ "topic": topic, "data": payload }),
+        };
+        let _ = self.notifications.send(notification);
+        true
+    }
+
     fn on_event<'a>(
         &'a self,
         topic: &'a str,
         data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        Box::pin(async move {
-            if self.notifications.receiver_count() == 0 {
-                return Ok(());
-            }
-            let payload = serde_json::from_slice(&data.body).unwrap_or(Value::Null);
-            let notification = RpcNotification {
-                jsonrpc: "2.0".to_owned(),
-                method: NOTIFICATION_METHOD.to_owned(),
-                params: json!({ "topic": topic, "data": payload }),
-            };
-            let _ = self.notifications.send(notification);
-            Ok(())
-        })
+        let _ = self.try_on_event_sync(topic, &data);
+        Box::pin(async { Ok(()) })
     }
 }
 

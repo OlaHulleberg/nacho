@@ -6,14 +6,16 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use gpui::{AssetSource, Image, ImageFormat, Result, SharedString};
 
+type ColorSvgBucket = Vec<(Box<str>, Box<str>, Arc<Image>)>;
+
 static PLUGIN_SVGS: OnceLock<RwLock<HashMap<String, Vec<u8>>>> = OnceLock::new();
-static COLOR_SVGS: OnceLock<RwLock<HashMap<String, Arc<Image>>>> = OnceLock::new();
+static COLOR_SVGS: OnceLock<RwLock<HashMap<u64, ColorSvgBucket>>> = OnceLock::new();
 
 fn svg_registry() -> &'static RwLock<HashMap<String, Vec<u8>>> {
     PLUGIN_SVGS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
-fn color_svg_registry() -> &'static RwLock<HashMap<String, Arc<Image>>> {
+fn color_svg_registry() -> &'static RwLock<HashMap<u64, ColorSvgBucket>> {
     COLOR_SVGS.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
@@ -46,42 +48,74 @@ pub fn icon_label(icon: &str) -> Option<String> {
     (!label.is_empty()).then(|| label.to_owned())
 }
 
-fn has_explicit_color(svg: &str) -> bool {
-    let lower = svg.to_ascii_lowercase();
-    lower.contains("fill=\"#")
-        || lower.contains("fill='#")
-        || lower.contains("stroke=\"#")
-        || lower.contains("stroke='#")
-        || lower.contains("stop-color=\"#")
-        || lower.contains("stop-color='#")
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - needle_lower.len();
+    for idx in 0..=limit {
+        if haystack[idx].to_ascii_lowercase() == first
+            && haystack[idx..idx + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return Some(idx);
+        }
+    }
+    None
 }
 
-fn replace_current_color(svg: &str, hex: &str) -> String {
-    let lower = svg.to_ascii_lowercase();
-    let needle = "currentcolor";
+fn has_explicit_color(svg: &str) -> bool {
+    let bytes = svg.as_bytes();
+    find_ascii_ci(bytes, b"fill=\"#").is_some()
+        || find_ascii_ci(bytes, b"fill='#").is_some()
+        || find_ascii_ci(bytes, b"stroke=\"#").is_some()
+        || find_ascii_ci(bytes, b"stroke='#").is_some()
+        || find_ascii_ci(bytes, b"stop-color=\"#").is_some()
+        || find_ascii_ci(bytes, b"stop-color='#").is_some()
+}
+
+fn replace_current_color<'a>(svg: &'a str, hex: &str) -> Cow<'a, str> {
+    const NEEDLE: &[u8] = b"currentcolor";
+    let bytes = svg.as_bytes();
+    let Some(first) = find_ascii_ci(bytes, NEEDLE) else {
+        return Cow::Borrowed(svg);
+    };
     let mut out = String::with_capacity(svg.len());
-    let mut rest_idx = 0;
-    while let Some(rel) = lower[rest_idx..].find(needle) {
+    out.push_str(&svg[..first]);
+    out.push_str(hex);
+    let mut rest_idx = first + NEEDLE.len();
+    while let Some(rel) = find_ascii_ci(&bytes[rest_idx..], NEEDLE) {
         let start = rest_idx + rel;
         out.push_str(&svg[rest_idx..start]);
         out.push_str(hex);
-        rest_idx = start + needle.len();
+        rest_idx = start + NEEDLE.len();
     }
     out.push_str(&svg[rest_idx..]);
-    out
+    Cow::Owned(out)
+}
+
+fn color_svg_hash(svg: &str, hex: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    svg.hash(&mut hasher);
+    hex.hash(&mut hasher);
+    hasher.finish()
 }
 
 pub fn resolve_color_svg(icon: &str, current_color_hex: &str) -> Option<Arc<Image>> {
     let svg = inline_svg(icon)?;
+    let key_hash = color_svg_hash(svg, current_color_hex);
+    if let Ok(map) = color_svg_registry().read()
+        && let Some(bucket) = map.get(&key_hash)
+        && let Some((_, _, image)) = bucket
+            .iter()
+            .find(|(s, h, _)| s.as_ref() == svg && h.as_ref() == current_color_hex)
+    {
+        return Some(Arc::clone(image));
+    }
     if !has_explicit_color(svg) {
         return None;
     }
     let resolved = replace_current_color(svg, current_color_hex);
-    if let Ok(map) = color_svg_registry().read()
-        && let Some(image) = map.get(&resolved)
-    {
-        return Some(Arc::clone(image));
-    }
     if !self_contained_svg(&resolved) {
         return None;
     }
@@ -90,7 +124,14 @@ pub fn resolve_color_svg(icon: &str, current_color_hex: &str) -> Option<Arc<Imag
         resolved.as_bytes().to_vec(),
     ));
     if let Ok(mut map) = color_svg_registry().write() {
-        return Some(Arc::clone(map.entry(resolved).or_insert_with(|| image)));
+        let bucket = map.entry(key_hash).or_default();
+        if let Some((_, _, existing)) = bucket
+            .iter()
+            .find(|(s, h, _)| s.as_ref() == svg && h.as_ref() == current_color_hex)
+        {
+            return Some(Arc::clone(existing));
+        }
+        bucket.push((svg.into(), current_color_hex.into(), Arc::clone(&image)));
     }
     Some(image)
 }

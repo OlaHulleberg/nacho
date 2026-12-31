@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,6 +11,19 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 #[cfg(target_arch = "wasm32")]
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+pub type NativeValue = Arc<dyn Any + Send + Sync>;
+
+pub enum NativeInvoke<'a> {
+    Ready(Result<NativeValue, KernelError>),
+    Pending(BoxFuture<'a, Result<NativeValue, KernelError>>),
+    Unsupported(Payload),
+}
+
+pub enum ServiceOutput {
+    Native(NativeValue),
+    Payload(Payload),
+}
 
 pub trait PluginInstance: Send + Sync {
     fn describe(&self) -> Manifest;
@@ -51,6 +65,28 @@ pub trait PluginInstance: Send + Sync {
         })
     }
 
+    fn try_invoke_sync(
+        &self,
+        caller: &Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<Result<Payload, KernelError>, Payload> {
+        let _ = (caller, service, method);
+        Err(input)
+    }
+
+    fn invoke_native<'a>(
+        &'a self,
+        caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> NativeInvoke<'a> {
+        let _ = (caller, service, method);
+        NativeInvoke::Unsupported(input)
+    }
+
     fn invoke_service_with_caller<'a>(
         &'a self,
         caller: &'a Caller,
@@ -60,6 +96,11 @@ pub trait PluginInstance: Send + Sync {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         let _ = caller;
         self.invoke_service(service, method, input)
+    }
+
+    fn try_on_event_sync(&self, topic: &str, data: &Payload) -> bool {
+        let _ = (topic, data);
+        false
     }
 
     fn on_event<'a>(

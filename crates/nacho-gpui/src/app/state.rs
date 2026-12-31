@@ -356,7 +356,8 @@ impl NachoApp {
         {
             entry.last_used = tick;
             if entry.raw_text != raw_text {
-                entry.raw_text = raw_text.to_owned();
+                entry.raw_text.clear();
+                entry.raw_text.push_str(raw_text);
                 let content = format_text_view_content(raw_text, is_markdown);
                 entry.entity.update(cx, |s, cx| s.set_text(&content, cx));
             }
@@ -395,8 +396,9 @@ impl NachoApp {
             .values()
             .map(|entry| entry.last_used)
             .collect();
-        ticks.sort_unstable();
-        let cutoff = ticks[ticks.len() / 2];
+        let mid = ticks.len() / 2;
+        let (_, cutoff, _) = ticks.select_nth_unstable(mid);
+        let cutoff = *cutoff;
         self.text_view_states
             .retain(|_, entry| entry.last_used >= cutoff);
     }

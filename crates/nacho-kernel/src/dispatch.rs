@@ -288,7 +288,7 @@ impl DispatchPolicy {
 
 pub(crate) struct DispatchCall<'a> {
     pub(crate) work: Option<crate::work::ActiveWork>,
-    pub(crate) caller: Caller,
+    pub(crate) caller: &'a Caller,
     pub(crate) instance: Arc<dyn PluginInstance>,
     pub(crate) service: &'a str,
     pub(crate) method: &'a str,
@@ -298,14 +298,18 @@ pub(crate) struct DispatchCall<'a> {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_lane {
+    use std::future::Future;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::{Context as TaskContext, Poll};
     use std::time::Duration;
 
-    use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
-    use tokio::task::JoinHandle;
-    use tokio::time::Instant;
+    use tokio::sync::{Semaphore, SemaphorePermit};
+    use tokio::time::{Instant, Sleep, sleep_until};
 
     use super::{DispatchCall, PluginQueuePolicy};
+    use crate::plugin::{BoxFuture, NativeInvoke, ServiceOutput};
     use crate::types::{Caller, KernelError, Payload, PluginId};
 
     const CHILD_HEADROOM: Duration = Duration::from_millis(100);
@@ -328,7 +332,7 @@ mod native_lane {
                 stack
                     .ids
                     .iter()
-                    .filter(|id| id.as_str() == plugin_id)
+                    .filter(|id| id.as_ref() == plugin_id)
                     .count()
             })
             .unwrap_or(0)
@@ -339,7 +343,7 @@ mod native_lane {
             return call.await;
         }
         ACTIVE_PLUGINS
-            .scope(next_call_stack(&Caller::Host, id), call)
+            .scope(next_call_stack(&Caller::Host, &Arc::from(id)), call)
             .await
     }
 
@@ -373,7 +377,7 @@ mod native_lane {
 
     #[derive(Default)]
     struct CallStack {
-        ids: Vec<PluginId>,
+        ids: Vec<Arc<str>>,
         parent: std::sync::Weak<CallDisposables>,
         disposables: Arc<CallDisposables>,
     }
@@ -392,46 +396,28 @@ mod native_lane {
         Ok(())
     }
 
-    fn next_call_stack(caller: &Caller, target_plugin: &str) -> CallStack {
-        let mut stack = CallStack::default();
+    fn next_call_stack(caller: &Caller, target_plugin: &Arc<str>) -> CallStack {
+        let mut ids: Vec<Arc<str>> = Vec::new();
+        let mut parent = std::sync::Weak::new();
         let _ = ACTIVE_PLUGINS.try_with(|current| {
-            stack.ids.clone_from(&current.ids);
+            ids.reserve(current.ids.len() + 2);
+            ids.extend(current.ids.iter().cloned());
             if let Caller::Plugin(id) = caller
-                && current.ids.last() == Some(id)
+                && current.ids.last().map(AsRef::as_ref) == Some(id.as_str())
             {
-                stack.parent = Arc::downgrade(&current.disposables);
+                parent = Arc::downgrade(&current.disposables);
             }
         });
         if let Caller::Plugin(id) = caller
-            && !stack.ids.contains(id)
+            && !ids.iter().any(|existing| existing.as_ref() == id.as_str())
         {
-            stack.ids.push(id.clone());
+            ids.push(Arc::from(id.as_str()));
         }
-        stack.ids.push(target_plugin.to_owned());
-        stack
-    }
-
-    struct AbortOnDrop {
-        handle: Option<JoinHandle<()>>,
-    }
-
-    impl AbortOnDrop {
-        fn new(handle: JoinHandle<()>) -> Self {
-            Self {
-                handle: Some(handle),
-            }
-        }
-
-        fn disarm(&mut self) {
-            self.handle = None;
-        }
-    }
-
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                handle.abort();
-            }
+        ids.push(Arc::clone(target_plugin));
+        CallStack {
+            ids,
+            parent,
+            disposables: Arc::new(CallDisposables::default()),
         }
     }
 
@@ -452,6 +438,14 @@ mod native_lane {
             }
         }
 
+        fn effective(service: &'a str, method: &'a str, mut timeout: Option<Duration>) -> Self {
+            if let Some(budget) = child_budget() {
+                timeout = Some(timeout.map_or(budget, |limit| limit.min(budget)));
+            }
+            let has_runtime = tokio::runtime::Handle::try_current().is_ok();
+            Self::new(service, method, has_runtime.then_some(timeout).flatten())
+        }
+
         fn timeout_error(&self) -> KernelError {
             KernelError::CallTimeout {
                 service: self.service.to_owned(),
@@ -459,12 +453,57 @@ mod native_lane {
                 timeout_ms: self.timeout_ms,
             }
         }
+
+        fn aborted_error(&self) -> KernelError {
+            call_aborted(self.service, self.method)
+        }
+    }
+
+    fn call_aborted(service: &str, method: &str) -> KernelError {
+        KernelError::plugin(
+            "call_aborted",
+            format!("service call '{service}.{method}' aborted before completion"),
+        )
+    }
+
+    struct TimedCatchUnwind<'a, F> {
+        inner: Pin<&'a mut F>,
+        deadline: Option<Instant>,
+        sleep: Option<Pin<Box<Sleep>>>,
+        spec: &'a CallSpec<'a>,
+    }
+
+    impl<F, T> Future for TimedCatchUnwind<'_, F>
+    where
+        F: Future<Output = Result<T, KernelError>>,
+    {
+        type Output = Result<T, KernelError>;
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+            let polled = catch_unwind(AssertUnwindSafe(|| self.inner.as_mut().poll(cx)));
+            match polled {
+                Ok(Poll::Ready(result)) => return Poll::Ready(result),
+                Err(_) => return Poll::Ready(Err(self.spec.aborted_error())),
+                Ok(Poll::Pending) => {}
+            }
+            let Some(deadline) = self.deadline else {
+                return Poll::Pending;
+            };
+            let sleep = self
+                .sleep
+                .get_or_insert_with(|| Box::pin(sleep_until(deadline)));
+            if sleep.as_mut().poll(cx).is_ready() {
+                Poll::Ready(Err(self.spec.timeout_error()))
+            } else {
+                Poll::Pending
+            }
+        }
     }
 
     pub(crate) struct PluginLane {
-        plugin_id: PluginId,
-        admission: Arc<Semaphore>,
-        exec_slots: Arc<Semaphore>,
+        plugin_id: Arc<str>,
+        admission: Semaphore,
+        exec_slots: Semaphore,
     }
 
     impl PluginLane {
@@ -472,9 +511,9 @@ mod native_lane {
             let max_in_flight = policy.max_in_flight.max(1);
             let total_capacity = policy.total_capacity();
             Self {
-                plugin_id,
-                admission: Arc::new(Semaphore::new(total_capacity)),
-                exec_slots: Arc::new(Semaphore::new(max_in_flight)),
+                plugin_id: Arc::from(plugin_id),
+                admission: Semaphore::new(total_capacity),
+                exec_slots: Semaphore::new(max_in_flight),
             }
         }
 
@@ -482,107 +521,165 @@ mod native_lane {
             &self,
             mut call: DispatchCall<'_>,
         ) -> Result<Payload, KernelError> {
-            if let Some(budget) = child_budget() {
-                call.timeout = Some(call.timeout.map_or(budget, |limit| limit.min(budget)));
-            }
             let depth = plugin_call_depth(&self.plugin_id);
             if depth >= MAX_REENTRY_DEPTH {
                 return Err(self.overloaded(call.service, call.method));
             }
             let reentrant = depth > 0;
-            let admission = if reentrant {
+            let _admission = if reentrant {
                 None
             } else {
                 Some(self.try_admit(call.service, call.method)?)
             };
-            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-                return self.dispatch_inline(admission, reentrant, call).await;
+            let exec = if reentrant {
+                None
+            } else {
+                self.exec_slots.try_acquire().ok()
             };
-            self.dispatch_isolated(runtime, admission, reentrant, call)
+            if reentrant || exec.is_some() {
+                let sync_res = catch_unwind(AssertUnwindSafe(|| {
+                    call.instance.try_invoke_sync(
+                        call.caller,
+                        call.service,
+                        call.method,
+                        call.input,
+                    )
+                }));
+                match sync_res {
+                    Ok(Ok(result)) => return result,
+                    Err(_) => return Err(call_aborted(call.service, call.method)),
+                    Ok(Err(input)) => call.input = input,
+                }
+            }
+            self.dispatch_async(reentrant, exec, call).await
+        }
+
+        pub(crate) async fn dispatch_native(
+            &self,
+            call: DispatchCall<'_>,
+        ) -> Result<ServiceOutput, KernelError> {
+            let depth = plugin_call_depth(&self.plugin_id);
+            if depth >= MAX_REENTRY_DEPTH {
+                return Err(self.overloaded(call.service, call.method));
+            }
+            let reentrant = depth > 0;
+            let _admission = if reentrant {
+                None
+            } else {
+                Some(self.try_admit(call.service, call.method)?)
+            };
+            let exec = if reentrant {
+                None
+            } else {
+                self.exec_slots.try_acquire().ok()
+            };
+            self.dispatch_native_inner(reentrant, exec, call).await
+        }
+
+        async fn dispatch_native_inner(
+            &self,
+            reentrant: bool,
+            mut exec: Option<SemaphorePermit<'_>>,
+            call: DispatchCall<'_>,
+        ) -> Result<ServiceOutput, KernelError> {
+            let DispatchCall {
+                work,
+                caller,
+                instance,
+                service,
+                method,
+                mut input,
+                timeout,
+            } = call;
+            let mut spec_opt = None;
+            if !reentrant && exec.is_none() {
+                let spec = CallSpec::effective(service, method, timeout);
+                exec = Some(self.acquire_exec(&spec).await?);
+                spec_opt = Some(spec);
+            }
+            let _exec = exec;
+            let native = catch_unwind(AssertUnwindSafe(|| {
+                instance.invoke_native(caller, service, method, input)
+            }));
+            match native {
+                Err(_) => return Err(call_aborted(service, method)),
+                Ok(NativeInvoke::Ready(res)) => return res.map(ServiceOutput::Native),
+                Ok(NativeInvoke::Pending(fut)) => {
+                    let spec = spec_opt.unwrap_or_else(|| CallSpec::effective(service, method, timeout));
+                    let _work = work;
+                    return self.run_scoped(&spec, caller, fut).await.map(ServiceOutput::Native);
+                }
+                Ok(NativeInvoke::Unsupported(returned)) => input = returned,
+            }
+            let sync_res = catch_unwind(AssertUnwindSafe(|| {
+                instance.try_invoke_sync(caller, service, method, input)
+            }));
+            match sync_res {
+                Ok(Ok(result)) => return result.map(ServiceOutput::Payload),
+                Err(_) => return Err(call_aborted(service, method)),
+                Ok(Err(returned)) => input = returned,
+            }
+            let spec = spec_opt.unwrap_or_else(|| CallSpec::effective(service, method, timeout));
+            let _work = work;
+            let invoke = instance.invoke_service_with_caller(caller, service, method, input);
+            self.run_scoped(&spec, caller, invoke)
                 .await
+                .map(ServiceOutput::Payload)
+        }
+
+        async fn dispatch_async(
+            &self,
+            reentrant: bool,
+            mut exec: Option<SemaphorePermit<'_>>,
+            call: DispatchCall<'_>,
+        ) -> Result<Payload, KernelError> {
+            let spec = CallSpec::effective(call.service, call.method, call.timeout);
+            if !reentrant && exec.is_none() {
+                exec = Some(self.acquire_exec(&spec).await?);
+            }
+            let _exec = exec;
+            let _work = call.work;
+            let invoke = call.instance.invoke_service_with_caller(
+                call.caller,
+                call.service,
+                call.method,
+                call.input,
+            );
+            self.run_scoped(&spec, call.caller, invoke).await
+        }
+
+        async fn run_scoped<T>(
+            &self,
+            spec: &CallSpec<'_>,
+            caller: &Caller,
+            invoke: BoxFuture<'_, Result<T, KernelError>>,
+        ) -> Result<T, KernelError> {
+            let stack = next_call_stack(caller, &self.plugin_id);
+            let scoped = std::pin::pin!(DEADLINE.scope(
+                spec.deadline,
+                ACTIVE_PLUGINS.scope(stack, invoke),
+            ));
+            TimedCatchUnwind {
+                inner: scoped,
+                deadline: spec.deadline,
+                sleep: None,
+                spec,
+            }
+            .await
         }
 
         fn try_admit(
             &self,
             service: &str,
             method: &str,
-        ) -> Result<OwnedSemaphorePermit, KernelError> {
-            Arc::clone(&self.admission)
-                .try_acquire_owned()
-                .map_err(|_| KernelError::PluginOverloaded {
-                    plugin: self.plugin_id.clone(),
-                    service: service.to_owned(),
-                    method: method.to_owned(),
-                })
+        ) -> Result<SemaphorePermit<'_>, KernelError> {
+            self.admission
+                .try_acquire()
+                .map_err(|_| self.overloaded(service, method))
         }
 
-        async fn dispatch_inline(
-            &self,
-            _admission: Option<OwnedSemaphorePermit>,
-            reentrant: bool,
-            call: DispatchCall<'_>,
-        ) -> Result<Payload, KernelError> {
-            let _exec = if reentrant {
-                None
-            } else {
-                Some(
-                    Arc::clone(&self.exec_slots)
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| self.overloaded(call.service, call.method))?,
-                )
-            };
-            let stack = next_call_stack(&call.caller, &self.plugin_id);
-            let invoke = call.instance.invoke_service_with_caller(
-                &call.caller,
-                call.service,
-                call.method,
-                call.input,
-            );
-            ACTIVE_PLUGINS.scope(stack, invoke).await
-        }
-
-        async fn dispatch_isolated(
-            &self,
-            runtime: tokio::runtime::Handle,
-            admission: Option<OwnedSemaphorePermit>,
-            reentrant: bool,
-            call: DispatchCall<'_>,
-        ) -> Result<Payload, KernelError> {
-            let spec = CallSpec::new(call.service, call.method, call.timeout);
-            let exec = if reentrant {
-                None
-            } else {
-                Some(self.acquire_exec(&spec).await?)
-            };
-            let (tx, rx) = oneshot::channel();
-            let service_owned = call.service.to_owned();
-            let method_owned = call.method.to_owned();
-            let stack = next_call_stack(&call.caller, &self.plugin_id);
-            let caller = call.caller;
-            let instance = call.instance;
-            let input = call.input;
-            let stage = STAGE.try_with(Clone::clone).ok().flatten();
-            let task = async move {
-                let work = call.work;
-                let _admission = admission;
-                let _exec = exec;
-                let invoke = instance.invoke_service_with_caller(
-                    &caller,
-                    &service_owned,
-                    &method_owned,
-                    input,
-                );
-                let result = ACTIVE_PLUGINS.scope(stack, invoke).await;
-                drop(work);
-                let _ = tx.send(result);
-            };
-            let join = runtime.spawn(STAGE.scope(stage, DEADLINE.scope(spec.deadline, task)));
-            await_isolated(join, rx, &spec).await
-        }
-
-        async fn acquire_exec(&self, spec: &CallSpec<'_>) -> Result<OwnedSemaphorePermit, KernelError> {
-            let fut = Arc::clone(&self.exec_slots).acquire_owned();
+        async fn acquire_exec(&self, spec: &CallSpec<'_>) -> Result<SemaphorePermit<'_>, KernelError> {
+            let fut = self.exec_slots.acquire();
             let acquired = match spec.deadline {
                 Some(at) => tokio::time::timeout_at(at, fut)
                     .await
@@ -594,35 +691,11 @@ mod native_lane {
 
         fn overloaded(&self, service: &str, method: &str) -> KernelError {
             KernelError::PluginOverloaded {
-                plugin: self.plugin_id.clone(),
+                plugin: self.plugin_id.to_string(),
                 service: service.to_owned(),
                 method: method.to_owned(),
             }
         }
-    }
-
-    async fn await_isolated(
-        join: JoinHandle<()>,
-        rx: oneshot::Receiver<Result<Payload, KernelError>>,
-        spec: &CallSpec<'_>,
-    ) -> Result<Payload, KernelError> {
-        let mut guard = AbortOnDrop::new(join);
-        let received = match spec.deadline {
-            Some(at) => tokio::time::timeout_at(at, rx)
-                .await
-                .map_err(|_| spec.timeout_error())?,
-            None => rx.await,
-        };
-        guard.disarm();
-        received.unwrap_or_else(|_| {
-            Err(KernelError::plugin(
-                "call_aborted",
-                format!(
-                    "service call '{}.{}' aborted before completion",
-                    spec.service, spec.method
-                ),
-            ))
-        })
     }
 
     fn duration_ms(duration: Duration) -> u64 {
@@ -636,6 +709,7 @@ mod wasm_lane {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::{DispatchCall, PluginQueuePolicy};
+    use crate::plugin::{NativeInvoke, ServiceOutput};
     use crate::types::{KernelError, Payload, PluginId};
 
     struct AdmissionGuard {
@@ -668,8 +742,29 @@ mod wasm_lane {
             let _ = call.timeout;
             let _guard = self.try_admit(call.service, call.method)?;
             call.instance
-                .invoke_service_with_caller(&call.caller, call.service, call.method, call.input)
+                .invoke_service_with_caller(call.caller, call.service, call.method, call.input)
                 .await
+        }
+
+        pub(crate) async fn dispatch_native(
+            &self,
+            call: DispatchCall<'_>,
+        ) -> Result<ServiceOutput, KernelError> {
+            let _work = call.work;
+            let _ = call.timeout;
+            let _guard = self.try_admit(call.service, call.method)?;
+            match call
+                .instance
+                .invoke_native(call.caller, call.service, call.method, call.input)
+            {
+                NativeInvoke::Ready(res) => res.map(ServiceOutput::Native),
+                NativeInvoke::Pending(fut) => fut.await.map(ServiceOutput::Native),
+                NativeInvoke::Unsupported(input) => call
+                    .instance
+                    .invoke_service_with_caller(call.caller, call.service, call.method, input)
+                    .await
+                    .map(ServiceOutput::Payload),
+            }
         }
 
         fn try_admit(&self, service: &str, method: &str) -> Result<AdmissionGuard, KernelError> {

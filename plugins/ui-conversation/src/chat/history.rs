@@ -21,7 +21,7 @@ use crate::host::{Host, call_json};
 use crate::manifest::SERVICE;
 use crate::nodes::{self, Action};
 
-const PAGE: usize = 16;
+const PAGE: usize = 64;
 const INITIAL_TAIL_THRESHOLD: u64 = 64;
 const FETCH_CHUNK_EVENTS: usize = 128;
 const INITIAL_TARGET_VISIBLE: usize = 10;

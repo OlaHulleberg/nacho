@@ -10,7 +10,9 @@ mod work;
 pub use context::Context;
 pub use dispatch::{CallClass, DispatchPolicy, PluginQueuePolicy};
 pub use kernel::{Kernel, KernelStatus, PluginSnapshot};
-pub use plugin::{BoxFuture, PluginInstance, PluginLoader};
+pub use plugin::{
+    BoxFuture, NativeInvoke, NativeValue, PluginInstance, PluginLoader, ServiceOutput,
+};
 pub use scope::ScopeId;
 pub use types::{
     Caller, CallerPolicy, Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId,

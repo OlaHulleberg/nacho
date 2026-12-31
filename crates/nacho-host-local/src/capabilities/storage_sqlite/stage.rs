@@ -279,7 +279,10 @@ impl Pending {
         }
         for (stream, entries) in &self.logs {
             if let Some(cached) = cache.logs.get_mut(stream) {
-                cached.extend_from_slice(entries);
+                cached.extend(entries.iter().map(|entry| RawLogEntry {
+                    seq: entry.seq,
+                    data: std::sync::Arc::from(entry.data.to_string()),
+                }));
             }
             cache.log_full_bytes.remove(stream);
         }

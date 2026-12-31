@@ -12,7 +12,7 @@ use nacho_contracts::services;
 use nacho_contracts::storage::{
     KvCallLease, KvComparePutReq, KvDeleteReq, KvEntry, KvEntryHash, KvEntrySize, KvGetReq,
     KvGetRes, KvListHashesReq, KvListHashesRes, KvListKeysReq, KvListKeysRes, KvListPageReq,
-    KvListPageRes, KvListReq, KvListRes, KvListSizesReq, KvListSizesRes, KvMutation, KvPutReq,
+    KvListReq, KvListRes, KvListSizesReq, KvListSizesRes, KvMutation, KvPutReq,
     LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes, NamespaceScopeReq,
     NamespaceUnscopeReq,
 };
@@ -22,7 +22,7 @@ use nacho_kernel::{
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-use cache::MemoryCache;
+use cache::{MemoryCache, RawLogEntry};
 
 const PLUGIN_ID: &str = "nacho.host.storage-sqlite";
 const DEFAULT_LOG_LIMIT: usize = 1_000;
@@ -53,14 +53,53 @@ enum StorageMethod {
 
 impl StorageMethod {
     fn parse(method: &str) -> Result<Self, KernelError> {
-        use serde::de::value::{Error, StrDeserializer};
-        serde::Deserialize::deserialize(StrDeserializer::<Error>::new(method)).map_err(|_| {
-            KernelError::plugin(
+        match method {
+            "meta" => Ok(Self::Meta),
+            "kv_get" => Ok(Self::KvGet),
+            "kv_put" => Ok(Self::KvPut),
+            "kv_compare_put" => Ok(Self::KvComparePut),
+            "kv_delete" => Ok(Self::KvDelete),
+            "kv_list" => Ok(Self::KvList),
+            "kv_list_keys" => Ok(Self::KvListKeys),
+            "kv_list_page" => Ok(Self::KvListPage),
+            "kv_list_sizes" => Ok(Self::KvListSizes),
+            "kv_list_hashes" => Ok(Self::KvListHashes),
+            "log_append" => Ok(Self::LogAppend),
+            "log_compare_append" => Ok(Self::LogCompareAppend),
+            "log_compare_append_batch" => Ok(Self::LogCompareAppendBatch),
+            "log_compare_put_batch" => Ok(Self::LogComparePutBatch),
+            "log_read" => Ok(Self::LogRead),
+            "log_tail" => Ok(Self::LogTail),
+            "scope_namespace" => Ok(Self::ScopeNamespace),
+            "unscope_namespace" => Ok(Self::UnscopeNamespace),
+            _ => Err(KernelError::plugin(
                 "unknown_method",
                 format!("unknown storage method: {method}"),
-            )
-        })
+            )),
+        }
     }
+}
+
+#[derive(serde::Serialize)]
+struct KvGetResRef<'a> {
+    value: Option<&'a serde_json::Value>,
+}
+
+#[derive(serde::Serialize)]
+struct KvEntryRef<'a> {
+    key: &'a str,
+    value: &'a serde_json::Value,
+}
+
+#[derive(serde::Serialize)]
+struct KvListResRef<'a> {
+    entries: Vec<KvEntryRef<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct KvListPageResRef<'a> {
+    entries: Vec<KvEntryRef<'a>>,
+    next: Option<String>,
 }
 
 struct NamespacePolicyEntry {
@@ -143,12 +182,12 @@ impl SqliteStoragePlugin {
         })
     }
 
-    pub(crate) fn authorize_namespace(
+    pub(crate) fn authorize_namespace_policy(
         &self,
         caller: &Caller,
         namespace: &str,
     ) -> Result<(), KernelError> {
-        check_channel_namespace(caller,namespace)?;
+        check_channel_namespace(caller, namespace)?;
         let allowed = self
             .namespace_policies
             .read()
@@ -161,6 +200,15 @@ impl SqliteStoragePlugin {
                 caller: caller.clone(),
             });
         }
+        Ok(())
+    }
+
+    pub(crate) fn authorize_namespace(
+        &self,
+        caller: &Caller,
+        namespace: &str,
+    ) -> Result<(), KernelError> {
+        self.authorize_namespace_policy(caller, namespace)?;
         self.index_namespace(namespace)
     }
 
@@ -293,9 +341,9 @@ impl SqliteStoragePlugin {
         let mut loaded = Vec::new();
         for row in rows {
             let (seq, data) = row.map_err(storage_err)?;
-            loaded.push(LogEntry {
+            loaded.push(RawLogEntry {
                 seq: seq as u64,
-                data: serde_json::from_str(&data).map_err(json_err)?,
+                data: std::sync::Arc::from(data),
             });
         }
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
@@ -315,21 +363,25 @@ impl SqliteStoragePlugin {
     }
 
     fn cached_get(&self, req: &KvGetReq) -> Result<Option<Payload>, KernelError> {
-        let cache_key = (req.namespace.clone(), req.key.clone());
-        let (value, observed_gen) = {
+        let (payload, observed_gen) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(bytes) = guard.kv_get_bytes.get(&cache_key) {
+            if let Some(bytes) = guard.get_kv_bytes(&req.namespace, &req.key) {
                 return Ok(Some(json_payload(bytes)));
             }
             let value = guard.value(&req.namespace, &req.key);
             if value.is_none() && guard.cold_key(&req.namespace, &req.key) {
                 return Ok(None);
             }
-            (value.cloned(), guard.generation)
+            let payload = Payload::json(&KvGetResRef { value })?;
+            (payload, guard.generation)
         };
-        let payload = Payload::json(&KvGetRes { value })?;
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.cache_kv_get_bytes(cache_key, observed_gen, payload.body.as_slice());
+        guard.cache_kv_get_bytes(
+            req.namespace.clone(),
+            req.key.clone(),
+            observed_gen,
+            payload.body.as_slice(),
+        );
         Ok(Some(payload))
     }
 
@@ -392,24 +444,33 @@ impl SqliteStoragePlugin {
                 Payload::json(&false)
             };
         }
+        let log_text = append
+            .as_ref()
+            .map(|entry| serde_json::to_string(&entry.data).map_err(json_err))
+            .transpose()?;
         let seq = append
             .as_ref()
-            .map(|entry| insert_log(&tx, &entry.stream, &entry.data.to_string()))
+            .zip(log_text.as_deref())
+            .map(|(entry, text)| insert_log(&tx, &entry.stream, text))
             .transpose()?;
-        tx.execute(
-            "INSERT INTO kv (namespace, key, value) VALUES (?1, ?2, ?3)
-             ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
-            params![req.namespace, req.key, req.value.to_string()],
-        )
-        .map_err(storage_err)?;
+        {
+            let mut stmt = tx
+                .prepare_cached(
+                    "INSERT INTO kv (namespace, key, value) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value",
+                )
+                .map_err(storage_err)?;
+            stmt.execute(params![req.namespace, req.key, req.value.to_string()])
+                .map_err(storage_err)?;
+        }
         tx.commit().map_err(storage_err)?;
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.write(&req.namespace, &req.key, Some(req.value), false);
-        if let (Some(entry), Some(seq)) = (append, seq) {
+        if let (Some(entry), Some(seq), Some(text)) = (append, seq, log_text) {
             if let Some(entries) = guard.logs.get_mut(&entry.stream) {
-                entries.push(LogEntry {
+                entries.push(RawLogEntry {
                     seq,
-                    data: entry.data,
+                    data: std::sync::Arc::from(text),
                 });
             }
             guard.log_full_bytes.remove(&entry.stream);
@@ -521,9 +582,9 @@ impl SqliteStoragePlugin {
         guard.write(&req.namespace, &req.key, Some(req.value), false);
         for (entry, &seq) in request.appends.into_iter().zip(&seqs) {
             if let Some(entries) = guard.logs.get_mut(&entry.stream) {
-                entries.push(LogEntry {
+                entries.push(RawLogEntry {
                     seq,
-                    data: entry.data,
+                    data: std::sync::Arc::from(entry.data.to_string()),
                 });
             }
             guard.log_full_bytes.remove(&entry.stream);
@@ -554,40 +615,44 @@ impl SqliteStoragePlugin {
     fn kv_list(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvListReq = input.parse_json()?;
         self.authorize_namespace(caller, &req.namespace)?;
-        let cache_key = (req.namespace.clone(), req.prefix.clone());
+        self.kv_list_req(req)
+    }
+
+    pub(super) fn kv_list_req(&self, req: KvListReq) -> Result<Payload, KernelError> {
         {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(bytes) = guard.kv_list_bytes.get(&cache_key) {
+            if let Some(bytes) = guard.get_kv_list_bytes(&req.namespace, &req.prefix) {
                 return Ok(json_payload(bytes));
             }
         }
         self.ensure_namespace(&req.namespace)?;
-        let (entries, observed_gen): (Vec<KvEntry>, u64) = {
+        let (payload, observed_gen) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let items = guard.entries(&req.namespace, &req.prefix);
-            (items, guard.generation)
+            let entries = guard
+                .entries_refs(&req.namespace, &req.prefix)
+                .into_iter()
+                .map(|(key, value)| KvEntryRef { key, value })
+                .collect();
+            let payload = Payload::json(&KvListResRef { entries })?;
+            (payload, guard.generation)
         };
-        let payload = Payload::json(&KvListRes { entries })?;
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
-        guard.cache_kv_list_bytes(cache_key, observed_gen, payload.body.as_slice());
+        guard.cache_kv_list_bytes(req.namespace, req.prefix, observed_gen, payload.body.as_slice());
         Ok(payload)
     }
 
     fn kv_list_keys(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvListKeysReq = input.parse_json()?;
         self.authorize_namespace(caller, &req.namespace)?;
+        self.kv_list_keys_req(&req)
+    }
+
+    pub(super) fn kv_list_keys_req(&self, req: &KvListKeysReq) -> Result<Payload, KernelError> {
         let after = req.after.as_deref();
         let limit = req.limit.unwrap_or(1024).clamp(1, 10_000);
         let (keys, next) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let matching = guard.keys(&req.namespace, &req.prefix);
-            let mut keys = matching
-                .into_iter()
-                .filter(|key| after.is_none_or(|cursor| key.as_str() > cursor))
-                .collect::<Vec<_>>();
-            let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
-            keys.truncate(limit);
-            (keys, next)
+            guard.keys_page(&req.namespace, &req.prefix, after, limit)
         };
         Payload::json(&KvListKeysRes { keys, next })
     }
@@ -596,42 +661,39 @@ impl SqliteStoragePlugin {
         let req: KvListPageReq = input.parse_json()?;
         self.authorize_namespace(caller, &req.namespace)?;
         self.ensure_namespace(&req.namespace)?;
+        self.kv_list_page_warm(&req)
+    }
+
+    pub(super) fn kv_list_page_warm(&self, req: &KvListPageReq) -> Result<Payload, KernelError> {
         let after = req.after.as_deref();
         let limit = req.limit.unwrap_or(32).clamp(1, 512);
-        let (entries, next) = {
-            let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let mut entries = guard
-                .entries(&req.namespace, &req.prefix)
-                .into_iter()
-                .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
-                .collect::<Vec<_>>();
-            let next = (entries.len() > limit).then(|| entries[limit - 1].key.clone());
-            entries.truncate(limit);
-            (entries, next)
-        };
-        Payload::json(&KvListPageRes { entries, next })
+        let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
+        let (rows, next) = guard.entries_page_refs(&req.namespace, &req.prefix, after, limit);
+        let entries = rows
+            .into_iter()
+            .map(|(key, value)| KvEntryRef { key, value })
+            .collect();
+        Payload::json(&KvListPageResRef { entries, next })
     }
 
     fn kv_list_sizes(&self, caller: &Caller, input: Payload) -> Result<Payload, KernelError> {
         let req: KvListSizesReq = input.parse_json()?;
         self.authorize_namespace(caller, &req.namespace)?;
         self.ensure_namespace(&req.namespace)?;
+        self.kv_list_sizes_warm(&req)
+    }
+
+    pub(super) fn kv_list_sizes_warm(&self, req: &KvListSizesReq) -> Result<Payload, KernelError> {
         let after = req.after.as_deref();
         let limit = req.limit.unwrap_or(1024).clamp(1, 10_000);
         let (entries, next) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let mut rows = guard
-                .entries(&req.namespace, &req.prefix)
-                .into_iter()
-                .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
-                .collect::<Vec<_>>();
-            let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
-            rows.truncate(limit);
+            let (rows, next) = guard.entries_page_refs(&req.namespace, &req.prefix, after, limit);
             let entries = rows
                 .into_iter()
-                .filter_map(|entry| {
-                    entry.value.as_str().map(|content| KvEntrySize {
-                        key: entry.key,
+                .filter_map(|(key, value)| {
+                    value.as_str().map(|content| KvEntrySize {
+                        key: key.to_owned(),
                         size_bytes: content.len(),
                     })
                 })
@@ -645,23 +707,21 @@ impl SqliteStoragePlugin {
         let req: KvListHashesReq = input.parse_json()?;
         self.authorize_namespace(caller, &req.namespace)?;
         self.ensure_namespace(&req.namespace)?;
+        self.kv_list_hashes_warm(&req)
+    }
+
+    pub(super) fn kv_list_hashes_warm(&self, req: &KvListHashesReq) -> Result<Payload, KernelError> {
         let after = req.after.as_deref();
         let limit = req.limit.unwrap_or(64).clamp(1, 512);
         let (entries, next) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let mut rows = guard
-                .entries(&req.namespace, &req.prefix)
-                .into_iter()
-                .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
-                .collect::<Vec<_>>();
-            let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
-            rows.truncate(limit);
+            let (rows, next) = guard.entries_page_refs(&req.namespace, &req.prefix, after, limit);
             let entries = rows
                 .into_iter()
-                .map(|entry| {
-                    let (sha256, size_bytes) = value_fingerprint(&entry.value);
+                .map(|(key, value)| {
+                    let (sha256, size_bytes) = value_fingerprint(value);
                     KvEntryHash {
-                        key: entry.key,
+                        key: key.to_owned(),
                         sha256,
                         size_bytes,
                     }
@@ -681,9 +741,9 @@ impl SqliteStoragePlugin {
         let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
         guard.bump_generation();
         if let Some(entries) = guard.logs.get_mut(&req.stream) {
-            entries.push(LogEntry {
+            entries.push(RawLogEntry {
                 seq,
-                data: req.data,
+                data: std::sync::Arc::from(data_text),
             });
         }
         guard.log_full_bytes.remove(&req.stream);
@@ -739,7 +799,7 @@ impl SqliteStoragePlugin {
             if let Some(all) = guard.logs.get(stream) {
                 let end = all.partition_point(|entry| entry.seq <= through);
                 let start = end.saturating_sub(limit);
-                return Ok(copy_entries(&all[start..end], sequence_only));
+                return decode_raw_entries(&all[start..end], sequence_only);
             }
         }
         let sql = if sequence_only {
@@ -792,8 +852,7 @@ impl SqliteStoragePlugin {
             if let Some(all) = guard.logs.get(stream) {
                 let end = all.partition_point(|entry| entry.seq <= through);
                 let start = end.saturating_sub(limit);
-                let entries = copy_entries(&all[start..end], sequence_only);
-                return Payload::json(&LogReadRes { entries });
+                return Ok(raw_log_entries_payload(&all[start..end], sequence_only));
             }
         }
         let sql = if sequence_only {
@@ -891,18 +950,18 @@ impl SqliteStoragePlugin {
         }
         self.ensure_stream(&req.stream)?;
         let limit = req.limit.unwrap_or(DEFAULT_LOG_LIMIT);
-        let (entries, observed_gen): (Vec<LogEntry>, u64) = {
+        let (payload, observed_gen) = {
             let guard = self.cache.read().unwrap_or_else(|e| e.into_inner());
-            let items = match guard.logs.get(&req.stream) {
+            let payload = match guard.logs.get(&req.stream) {
                 Some(all) => {
                     let start = all.partition_point(|entry| entry.seq <= req.after_seq);
-                    all[start..].iter().take(limit).cloned().collect()
+                    let end = all.len().min(start.saturating_add(limit));
+                    raw_log_entries_payload(&all[start..end], false)
                 }
-                None => Vec::new(),
+                None => json_payload(br#"{"entries":[]}"#),
             };
-            (items, guard.generation)
+            (payload, guard.generation)
         };
-        let payload = Payload::json(&LogReadRes { entries })?;
         if cacheable {
             let mut guard = self.cache.write().unwrap_or_else(|e| e.into_inner());
             guard.cache_log_full_bytes(req.stream, observed_gen, payload.body.as_slice());
@@ -1005,6 +1064,19 @@ impl PluginInstance for SqliteStoragePlugin {
         self.invoke_service_with_caller(&Caller::Host, service, method, input)
     }
 
+    fn try_invoke_sync(
+        &self,
+        caller: &Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<Result<Payload, KernelError>, Payload> {
+        if service != services::STORAGE {
+            return Ok(Err(KernelError::ServiceNotFound(service.to_owned())));
+        }
+        self.try_execute_sync(caller, method, input)
+    }
+
     fn invoke_service_with_caller<'a>(
         &'a self,
         caller: &'a Caller,
@@ -1021,12 +1093,19 @@ impl PluginInstance for SqliteStoragePlugin {
     }
 }
 
-fn check_channel_namespace(caller:&Caller,namespace:&str)->Result<(),KernelError>{
- if (namespace.to_ascii_lowercase().starts_with("channels_")||namespace=="orchestration_mailbox")
-    &&!caller.is_host()&&caller.plugin_id()!=Some("nacho.channels"){
-    return Err(KernelError::plugin("forbidden_namespace","Private channel namespace"))
- }
- Ok(())
+fn check_channel_namespace(caller: &Caller, namespace: &str) -> Result<(), KernelError> {
+    let is_channels = namespace.len() >= 9
+        && namespace.as_bytes()[..9].eq_ignore_ascii_case(b"channels_");
+    if (is_channels || namespace == "orchestration_mailbox")
+        && !caller.is_host()
+        && caller.plugin_id() != Some("nacho.channels")
+    {
+        return Err(KernelError::plugin(
+            "forbidden_namespace",
+            "Private channel namespace",
+        ));
+    }
+    Ok(())
 }
 
 fn check_stream(caller: &Caller, stream: &str) -> Result<(), KernelError> {
@@ -1106,6 +1185,45 @@ fn copy_entries(entries: &[LogEntry], sequence_only: bool) -> Vec<LogEntry> {
         .collect()
 }
 
+fn decode_raw_entries(entries: &[RawLogEntry], sequence_only: bool) -> Result<Vec<LogEntry>, KernelError> {
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let data = if sequence_only {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&entry.data).map_err(json_err)?
+        };
+        out.push(LogEntry { seq: entry.seq, data });
+    }
+    Ok(out)
+}
+
+fn raw_log_entries_payload(entries: &[RawLogEntry], sequence_only: bool) -> Payload {
+    if entries.is_empty() {
+        return json_payload(br#"{"entries":[]}"#);
+    }
+    let estimated: usize = if sequence_only {
+        entries.len() * 28 + 16
+    } else {
+        entries.iter().map(|e| e.data.len() + 24).sum::<usize>() + 16
+    };
+    let mut body = Vec::with_capacity(estimated);
+    body.extend_from_slice(br#"{"entries":["#);
+    for (idx, entry) in entries.iter().enumerate() {
+        let data = if sequence_only {
+            "null"
+        } else {
+            entry.data.as_ref()
+        };
+        append_raw_log_entry(&mut body, idx > 0, entry.seq, data);
+    }
+    body.extend_from_slice(b"]}");
+    Payload {
+        content_type: JSON_CT.to_owned(),
+        body,
+    }
+}
+
 fn next_log_seq(current: u64) -> Result<u64, KernelError> {
     if current >= i64::MAX as u64 {
         return Err(KernelError::plugin("storage", "log sequence exhausted"));
@@ -1156,7 +1274,7 @@ fn json_payload(bytes: &[u8]) -> Payload {
 }
 
 fn ok_payload() -> Result<Payload, KernelError> {
-    Payload::json(&serde_json::json!({ "ok": true }))
+    Ok(json_payload(br#"{"ok":true}"#))
 }
 
 fn storage_err(error: rusqlite::Error) -> KernelError {
@@ -1176,11 +1294,12 @@ fn value_fingerprint(value: &serde_json::Value) -> (String, usize) {
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
-    use std::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize]);
+        out.push(HEX[(byte & 0x0f) as usize]);
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }

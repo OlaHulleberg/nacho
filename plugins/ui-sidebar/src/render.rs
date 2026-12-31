@@ -14,7 +14,7 @@ use nacho_contracts::accounts::ListAccountsRes;
 use nacho_contracts::providers::ProviderStateRes;
 use nacho_contracts::services;
 use nacho_contracts::session::{
-    ListSessionsRes, SessionMeta, TitleActivity, TitleActivityRes, TitlePhase, TitleSource,
+    SessionMeta, TitleActivity, TitleActivityRes, TitlePhase, TitleSource,
 };
 use nacho_contracts::storage::{KvListReq, KvListRes};
 use nacho_contracts::ui::{
@@ -94,11 +94,7 @@ impl ShellExtRes {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct RenderSlotRes {
-    #[serde(default)]
-    nodes: Vec<UiNode>,
-}
+
 
 struct ShellSlots {
     extensions: ShellExtRes,
@@ -135,40 +131,13 @@ pub(crate) async fn surface<H: Host>(host: &H, input: Value) -> Result<UiSurface
     let drawer = uses_drawer(slots.client_context.as_ref());
     let expanded = drawer || studio.sidebar_open;
     let needs_data = expanded || sidebar_ui.search_open || sidebar_ui.rename.is_some();
-    let (mut sessions, projects) = if needs_data {
-        join2(load_sessions(host), projects::load(host)).await
+    let (mut root, sessions, projects) = if expanded {
+        render_expanded(host, (&studio, &sidebar_ui, &runtimes, &accounts), (&slots, drawer)).await
     } else {
-        Default::default()
-    };
-    let zones = filter_zones(host, &sidebar_ui, &mut sessions).await;
-    let mut root = if expanded {
-        let ((icons, (can_regenerate_title, activity)), (updates, running_ids)) = join2(
-            join2(ThreadIcons::load(host, drawer), load_titles(host)),
-            join2(
-                navigation::updates(host),
-                load_running_sessions(host, &sessions),
-            ),
-        )
-        .await;
-        let list_input = ThreadListInput {
-            zones: &zones,
-            drawer,
-            now: host.now_ms(),
-            studio: &studio,
-            sidebar_ui: &sidebar_ui,
-            sessions: &sessions,
-            runtimes: &runtimes,
-            projects: &projects,
-            icons: &icons,
-            running_ids: &running_ids,
-            activity: &activity,
-            can_regenerate_title,
-        };
-        expanded_rail(host, &list_input, updates, &accounts, &slots).await
-    } else {
+        let (sessions, projects) = load_compact_data(host, needs_data, &sidebar_ui).await;
         let compact_footer = footer::load(host, &slots, "sidebar_footer_compact").await;
         let dock = profile::dock(&studio, &runtimes, &accounts, &slots.extensions.views);
-        compact_rail(compact_footer, dock)
+        (compact_rail(compact_footer, dock), sessions, projects)
     };
     attach_modal(&mut root, &studio, &sidebar_ui, &sessions, &projects);
     Ok(UiSurface {
@@ -178,6 +147,73 @@ pub(crate) async fn surface<H: Host>(host: &H, input: Value) -> Result<UiSurface
         priority: PRIORITY,
         root,
     })
+}
+
+
+async fn load_compact_data<H: Host>(
+    host: &H,
+    needs_data: bool,
+    sidebar_ui: &SidebarUiState,
+) -> (Vec<SessionMeta>, ProjectView) {
+    if !needs_data {
+        return Default::default();
+    }
+    let (mut sessions, projects) = join2(load_sessions(host), projects::load(host)).await;
+    let _ = filter_zones(host, sidebar_ui, &mut sessions).await;
+    (sessions, projects)
+}
+
+async fn render_expanded<H: Host>(
+    host: &H,
+    (studio, sidebar_ui, runtimes, accounts): (
+        &StudioState,
+        &SidebarUiState,
+        &RuntimeView,
+        &ListAccountsRes,
+    ),
+    (slots, drawer): (&ShellSlots, bool),
+) -> (UiNode, Vec<SessionMeta>, ProjectView) {
+    let (
+        ((mut sessions, projects), (icons, (can_regenerate_title, activity))),
+        ((updates, running_kv), (zones, (top_ext, footer_ext))),
+    ) = join2(
+        join2(
+            join2(load_sessions(host), projects::load(host)),
+            join2(ThreadIcons::load(host, drawer), load_titles(host)),
+        ),
+        join2(
+            join2(navigation::updates(host), load_running_kv(host)),
+            join2(
+                load_zones(host),
+                join2(
+                    load_optional_shell_slot(host, slots, "sidebar_top"),
+                    footer::load(host, slots, "sidebar_footer"),
+                ),
+            ),
+        ),
+    )
+    .await;
+    apply_zone_filter(&zones, sidebar_ui, &mut sessions);
+    let running_ids = match running_kv {
+        Some(ids) => ids,
+        None => load_running_sessions_fallback(host, &sessions).await,
+    };
+    let list_input = ThreadListInput {
+        zones: &zones,
+        drawer,
+        now: host.now_ms(),
+        studio,
+        sidebar_ui,
+        sessions: &sessions,
+        runtimes,
+        projects: &projects,
+        icons: &icons,
+        running_ids: &running_ids,
+        activity: &activity,
+        can_regenerate_title,
+    };
+    let root = expanded_rail(&list_input, updates, accounts, slots, (top_ext, footer_ext));
+    (root, sessions, projects)
 }
 
 fn attach_modal(
@@ -197,18 +233,13 @@ fn attach_modal(
     }
 }
 
-async fn expanded_rail<H: Host>(
-    host: &H,
+fn expanded_rail(
     input: &ThreadListInput<'_>,
     updates: u64,
     accounts: &ListAccountsRes,
     slots: &ShellSlots,
+    (top_ext, footer_ext): (Vec<UiNode>, Vec<UiNode>),
 ) -> UiNode {
-    let (top_ext, footer_ext) = join2(
-        load_optional_shell_slot(host, slots, "sidebar_top"),
-        footer::load(host, slots, "sidebar_footer"),
-    )
-    .await;
     let views = &slots.extensions.views;
     if input.drawer {
         let desktop = slots.client_context.as_ref().is_some_and(|client| {
@@ -248,14 +279,10 @@ async fn load_optional_shell_slot<H: Host>(
 }
 
 async fn load_shell_slot<H: Host>(host: &H, slots: &ShellSlots, slot: &str) -> Vec<UiNode> {
-    call_json::<_, _, RenderSlotRes>(
-        host,
-        "service.ui.shell",
-        "render_slot",
-        &slots.request(slot),
-    )
-    .await
-    .map_or_else(|_| Vec::new(), |res| res.nodes)
+    let Ok(body) = serde_json::to_vec(&slots.request(slot)) else {
+        return Vec::new();
+    };
+    host.call_slot(body).await.unwrap_or_default()
 }
 
 async fn load_shell_views<H: Host>(host: &H) -> ShellExtRes {
@@ -271,21 +298,19 @@ async fn load_shell_views<H: Host>(host: &H) -> ShellExtRes {
 }
 
 async fn load_titles<H: Host>(host: &H) -> (bool, TitleActivityRes) {
-    let active = host
-        .call(services::KERNEL_CONTROL, "status", Value::Null)
+    match call_json::<_, _, TitleActivityRes>(host, services::THREAD_TITLES, "activity", &Value::Null)
         .await
-        .is_ok_and(|status| {
-            status["active_services"]
-                .as_array()
-                .is_some_and(|keys| keys.iter().any(|key| key == services::THREAD_TITLES))
-        });
-    if !active {
-        return Default::default();
+    {
+        Ok(activity) => (true, activity),
+        Err(error)
+            if error.code == "service_not_found"
+                || error.message.contains("not found")
+                || error.code == "unknown_method" =>
+        {
+            Default::default()
+        }
+        Err(_) => (true, TitleActivityRes::default()),
     }
-    let activity = call_json(host, services::THREAD_TITLES, "activity", &Value::Null)
-        .await
-        .unwrap_or_default();
-    (true, activity)
 }
 
 async fn load_accounts<H: Host>(host: &H) -> ListAccountsRes {
@@ -347,29 +372,32 @@ pub(crate) fn compare_sessions_newest_first(left: &SessionMeta, right: &SessionM
 }
 
 pub(crate) async fn load_sessions<H: Host>(host: &H) -> Vec<SessionMeta> {
-    let mut sessions =
-        call_json::<_, _, ListSessionsRes>(host, services::SESSION, "list_sessions", &Value::Null)
-            .await
-            .map_or_else(|_| Vec::new(), |response| response.sessions);
+    let mut sessions = host.call_list_sessions().await.unwrap_or_default();
     sessions.sort_by(compare_sessions_newest_first);
     sessions
 }
 
-async fn load_running_sessions<H: Host>(host: &H, sessions: &[SessionMeta]) -> BTreeSet<String> {
+async fn load_running_kv<H: Host>(host: &H) -> Option<BTreeSet<String>> {
     let list_req = KvListReq {
         namespace: "loop_status".to_owned(),
         prefix: String::new(),
     };
-    if let Ok(res) =
-        call_json::<_, _, KvListRes>(host, services::STORAGE, "kv_list", &list_req).await
-    {
-        return res
-            .entries
+    let res = call_json::<_, _, KvListRes>(host, services::STORAGE, "kv_list", &list_req)
+        .await
+        .ok()?;
+    Some(
+        res.entries
             .into_iter()
             .filter(|entry| entry.value.get("running").and_then(Value::as_bool) == Some(true))
             .map(|entry| entry.key)
-            .collect();
-    }
+            .collect(),
+    )
+}
+
+async fn load_running_sessions_fallback<H: Host>(
+    host: &H,
+    sessions: &[SessionMeta],
+) -> BTreeSet<String> {
     let mut running = BTreeSet::new();
     for session in sessions.iter().take(64) {
         if runtime::turn_running(host, &session.id).await {
@@ -1158,21 +1186,33 @@ fn copy_id(session: &SessionMeta) -> DropdownItem {
     }
 }
 
+async fn load_zones(host: &impl Host) -> Vec<nacho_contracts::permissions::ZoneGrants> {
+    let result: Result<nacho_contracts::permissions::ListZonesRes, _> =
+        call_json(host, services::PERMISSIONS, "list_zones", &Value::Null).await;
+    result.map_or_else(|_| Vec::new(), |list| list.zones)
+}
+
+fn apply_zone_filter(
+    zones: &[nacho_contracts::permissions::ZoneGrants],
+    ui: &SidebarUiState,
+    sessions: &mut Vec<SessionMeta>,
+) {
+    if zones.len() > 1
+        && let Some(id) = ui.zone_filter.as_ref()
+        && zones.iter().any(|z| z.zone_id == *id)
+    {
+        sessions.retain(|s| s.zone_id == *id);
+    }
+}
+
 async fn filter_zones(
     host: &impl Host,
     ui: &SidebarUiState,
     sessions: &mut Vec<SessionMeta>,
 ) -> Vec<nacho_contracts::permissions::ZoneGrants> {
-    let result: Result<nacho_contracts::permissions::ListZonesRes, _> =
-        call_json(host, services::PERMISSIONS, "list_zones", &Value::Null).await;
-    let Ok(list) = result else { return Vec::new() };
-    if list.zones.len() > 1
-        && let Some(id) = ui.zone_filter.as_ref()
-        && list.zones.iter().any(|z| z.zone_id == *id)
-    {
-        sessions.retain(|s| s.zone_id == *id)
-    }
-    list.zones
+    let zones = load_zones(host).await;
+    apply_zone_filter(&zones, ui, sessions);
+    zones
 }
 
 fn zone_filter(input: &ThreadListInput<'_>) -> Option<UiNode> {

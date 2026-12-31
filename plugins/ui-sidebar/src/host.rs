@@ -1,6 +1,8 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use nacho_contracts::session::{ListSessionsRes, SessionMeta};
+use nacho_contracts::ui::UiNode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -69,6 +71,46 @@ pub(crate) trait Host: Sync {
             let output = self.call(service, method, value).await?;
             serde_json::to_vec(&output)
                 .map_err(|error| HostError::new("serialize", error.to_string()))
+        })
+    }
+
+    fn call_slot<'a>(
+        &'a self,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<UiNode>, HostError>> {
+        Box::pin(async move {
+            #[derive(serde::Deserialize)]
+            struct SlotRes {
+                #[serde(default)]
+                nodes: Vec<UiNode>,
+            }
+            let bytes = self
+                .call_bytes("service.ui.shell", "render_slot", input)
+                .await?;
+            if bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let parsed: SlotRes = serde_json::from_slice(&bytes)
+                .map_err(|error| HostError::new("deserialize", error.to_string()))?;
+            Ok(parsed.nodes)
+        })
+    }
+
+    fn call_list_sessions<'a>(&'a self) -> HostFuture<'a, Result<Vec<SessionMeta>, HostError>> {
+        Box::pin(async move {
+            let bytes = self
+                .call_bytes(
+                    nacho_contracts::services::SESSION,
+                    "list_sessions",
+                    b"null".to_vec(),
+                )
+                .await?;
+            if bytes.is_empty() {
+                return Ok(Vec::new());
+            }
+            let parsed: ListSessionsRes = serde_json::from_slice(&bytes)
+                .map_err(|error| HostError::new("deserialize", error.to_string()))?;
+            Ok(parsed.sessions)
         })
     }
 

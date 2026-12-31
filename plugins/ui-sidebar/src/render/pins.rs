@@ -37,8 +37,8 @@ pub(super) fn cards(meta: &ThreadMeta<'_>, input: &ThreadListInput<'_>) -> Vec<U
     if pinned.is_empty() && threads.is_empty() {
         return empty_threads(&query);
     }
-    let mut children = Vec::new();
     let pin_count = pinned.len();
+    let mut children = Vec::with_capacity(pin_count + threads.len() + 2);
     if pin_count > 0 {
         children.push(heading("Pinned", pin_count > 1));
         children.extend(

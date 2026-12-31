@@ -21,6 +21,8 @@ pub struct RenderCtx<'a, 'b> {
     pub layer_base: usize,
     pub overlay_depth: usize,
     pub overlays: Option<Vec<AnyElement>>,
+    pub frame_now: std::time::Instant,
+    pub reduce_motion: bool,
 }
 
 pub fn render_ui_root(
@@ -39,6 +41,7 @@ pub fn render_ui_root(
         app.ui.layout.use_system_titlebar.unwrap_or(false),
         window,
     );
+    let reduce_motion = cx.reduce_motion();
     let mut rctx = RenderCtx {
         titlebar,
         app,
@@ -52,6 +55,8 @@ pub fn render_ui_root(
         layer_base: 0,
         overlay_depth: 0,
         overlays: Some(Vec::new()),
+        frame_now: std::time::Instant::now(),
+        reduce_motion,
     };
     let gestures = crate::render_layout::responsive::gesture_listener(&rctx);
     let drawer = render_drawer(&mut rctx, &panes);
@@ -185,8 +190,8 @@ pub(crate) fn render_siblings(
     let retained = rctx.app.exits.retained_for_parent(
         path,
         children,
-        std::time::Instant::now(),
-        rctx.cx.reduce_motion(),
+        rctx.frame_now,
+        rctx.reduce_motion,
     );
     let mut rendered = Vec::with_capacity(children.len() + retained.len());
     let mut ret_iter = retained

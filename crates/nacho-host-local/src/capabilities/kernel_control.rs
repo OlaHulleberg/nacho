@@ -118,7 +118,7 @@ impl KernelControlPlugin {
         }
     }
 
-    async fn status(&self, input: Payload) -> Result<Payload, KernelError> {
+    fn status_sync(&self, input: Payload) -> Result<Payload, KernelError> {
         let include_icons = !input.body.is_empty()
             && input
                 .parse_json::<serde_json::Value>()
@@ -274,6 +274,19 @@ impl PluginInstance for KernelControlPlugin {
         self.invoke_service_with_caller(&Caller::Host, service, method, input)
     }
 
+    fn try_invoke_sync(
+        &self,
+        _caller: &Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<Result<Payload, KernelError>, Payload> {
+        if service == services::KERNEL_CONTROL && method == "status" {
+            return Ok(self.status_sync(input));
+        }
+        Err(input)
+    }
+
     fn invoke_service_with_caller<'a>(
         &'a self,
         caller: &'a Caller,
@@ -289,7 +302,7 @@ impl PluginInstance for KernelControlPlugin {
                 ));
             }
             match method {
-                "status" => return self.status(input).await,
+                "status" => return self.status_sync(input),
                 "call_parallel" => return self.call_parallel(caller, input).await,
                 "list_persisted" => return self.list_persisted().await,
                 _ => {}

@@ -167,7 +167,7 @@ impl ConversationCache {
     pub(crate) fn cached_tail_plan(&self) -> Option<(u64, CacheMode, CachedChatFrame)> {
         if !matches!(
             self.mode,
-            CacheMode::Clean | CacheMode::TailFromMemory | CacheMode::TailReloadDrafts
+            CacheMode::TailFromMemory | CacheMode::TailReloadDrafts
         ) {
             return None;
         }
