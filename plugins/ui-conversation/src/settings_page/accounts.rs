@@ -18,17 +18,6 @@ pub(super) struct PendingSignOut {
     action_id: String,
 }
 
-pub(super) fn signed_in_workspace(list: &ListAccountsRes) -> Option<&AccountProvider> {
-    list.accounts
-        .iter()
-        .filter(|a| {
-            a.scope == AccountScope::Workspace
-                && a.status == AccountStatus::SignedIn
-                && a.sign_out_action.is_some()
-        })
-        .max_by_key(|a| list.primary_id.as_ref() == Some(&a.id))
-}
-
 pub(super) fn section(list: &ListAccountsRes) -> UiNode {
     let heading = section_title(
         "Account & Devices",
@@ -252,7 +241,7 @@ pub(super) fn confirm_modal(pending: &PendingSignOut) -> UiNode {
     }
 }
 
-pub(super) fn sign_out_button(provider: &AccountProvider, id: &str) -> Option<UiNode> {
+fn sign_out_button(provider: &AccountProvider, id: &str) -> Option<UiNode> {
     let action = provider.sign_out_action.as_deref()?;
     Some(
         Action::new(id, SERVICE, "request_account_sign_out")

@@ -44,7 +44,7 @@ pub(super) fn render(view: &View, can_show: bool) -> UiNode {
         ));
         children.push(rows(list, view.pending.as_deref()));
         children.push(nodes::text(
-            "To sign out of this desktop, use Sign out at the bottom of Settings.",
+            "To sign out of this desktop, use Sign out above or the account menu.",
             TextSize::Xs,
             UiTone::Muted,
         ));
