@@ -390,6 +390,9 @@ async fn resume_with_fallback<H: Host>(
     for (idx, machine) in candidates.iter().enumerate() {
         match client::resume_sandbox(host, cfg, sandbox_id, machine, ttl_seconds).await {
             Ok(rec) => return Ok((machine.clone(), rec)),
+            Err(err) if nacho_boat_client::http::is_starting_conflict_error(&err) => {
+                return Ok((machine.clone(), None));
+            }
             Err(err) if idx + 1 < candidates.len() && is_tier_fallback_error(&err) => {
                 last_err = Some(err);
             }
