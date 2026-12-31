@@ -68,15 +68,16 @@ async fn owner_mode(host: &impl Host, session: &str) -> Result<PermissionMode, H
 }
 
 async fn owned(host: &impl Host, session: &str, id: &str) -> Result<Automation, HostError> {
-    let zone=crate::api::session_zone(host,session).await?;
-    store::load(host, id)
+    let item = store::load(host, id)
         .await?
         .filter(|item| {
-            item.zone_id==zone && item.kind == KIND
+            item.kind == KIND
                 && item.target_session_id == session
                 && matches!(item.action, Action::Program(_))
         })
-        .ok_or_else(|| invalid("Timer not found in this thread"))
+        .ok_or_else(|| invalid("Timer not found in this thread"))?;
+    crate::api::check_target(host, &item).await?;
+    Ok(item)
 }
 
 pub(crate) async fn check_access(

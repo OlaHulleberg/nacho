@@ -9,6 +9,7 @@ use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REQUIRES, TICK_TOPIC, VERSION};
 
 pub struct AutomationsNativePlugin {
+    permissions_only: bool,
     ctx: Mutex<Option<Context>>,
     origin: Arc<OnceLock<String>>,
 }
@@ -17,10 +18,17 @@ impl AutomationsNativePlugin {
     pub fn new() -> Self {
         Self {
             ctx: Mutex::new(None),
+            permissions_only: false,
             origin: Arc::default(),
         }
     }
 
+    pub fn permissions_only() -> Self {
+        Self {
+            permissions_only: true,
+            ..Self::new()
+        }
+    }
     pub fn with_origin(mut self, origin: Arc<OnceLock<String>>) -> Self {
         self.origin = origin;
         self
@@ -115,8 +123,16 @@ impl PluginInstance for AutomationsNativePlugin {
         Manifest {
             id: ID.to_owned(),
             version: VERSION.to_owned(),
-            provides: PROVIDES.map(str::to_owned).to_vec(),
-            requires: REQUIRES.map(str::to_owned).to_vec(),
+            provides: if self.permissions_only {
+                vec![]
+            } else {
+                PROVIDES.map(str::to_owned).to_vec()
+            },
+            requires: if self.permissions_only {
+                vec![services::PERMISSIONS.into()]
+            } else {
+                REQUIRES.map(str::to_owned).to_vec()
+            },
         }
     }
 
@@ -126,6 +142,10 @@ impl PluginInstance for AutomationsNativePlugin {
         _config: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
         Box::pin(async move {
+            if self.permissions_only {
+                crate::tools::register_permission(&self.host(ctx)).await;
+                return Ok(());
+            }
             let _ = ctx.provide_service(services::AUTOMATIONS)?;
             ctx.subscribe(TICK_TOPIC)?;
             ctx.subscribe(crate::listener::TOPIC)?;
@@ -167,7 +187,9 @@ impl PluginInstance for AutomationsNativePlugin {
                 if caller.plugin_id() != Some("nacho.decisions") {
                     return Err(KernelError::plugin("forbidden_caller", "Decision required"));
                 }
-                let output = crate::timer::resolve(&host, value).await.map_err(kernel_error)?;
+                let output = crate::timer::resolve(&host, value)
+                    .await
+                    .map_err(kernel_error)?;
                 return Payload::json(&output);
             }
             if service == services::AUTOMATIONS && method == "apply_listener" {

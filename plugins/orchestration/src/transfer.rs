@@ -130,13 +130,18 @@ async fn authorize(host: &impl Host, caller: &str, peer: &str) -> Result<(), Hos
     let row = grant.value.unwrap_or_default();
     let launched = row["caller"] == caller && row["owner_created"] == owner.created_at_ms;
     let cloud = host.has_peer_threads();
-    if cloud && launched && (owner.zone_id == "root" || row["zone_id"] == owner.zone_id) {
-        return Ok(());
+    if cloud && launched {
+        return crate::threads::authorize_zone(
+            host,
+            caller,
+            row["zone_id"].as_str().ok_or_else(denied)?,
+            "orchestration.transfer_file",
+        )
+        .await;
     }
     let target = session(host, peer).await?;
-    if owner.zone_id != "root" && owner.zone_id != target.zone_id {
-        return Err(denied());
-    }
+    crate::threads::authorize_zone(host, caller, &target.zone_id, "orchestration.transfer_file")
+        .await?;
     if target.is_subagent() {
         if target.parent_session_id.as_deref() != Some(caller) {
             return Err(denied());

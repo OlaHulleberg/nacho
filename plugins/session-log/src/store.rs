@@ -173,7 +173,8 @@ pub trait Store {
         }
     }
 
-    fn emit(&self, topic: &str, data: Value) -> impl Future<Output = Result<(), Fault>> + MaybeSend;
+    fn emit(&self, topic: &str, data: Value)
+    -> impl Future<Output = Result<(), Fault>> + MaybeSend;
 }
 
 pub struct GuestStore {

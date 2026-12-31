@@ -1,16 +1,9 @@
 use crate::{host::*, manifest::ID, store::*};
+use nacho_contracts::channels::channel_permission;
 use nacho_contracts::{llm::ToolDef, permissions::*, services, tools::*};
 use serde_json::{Value, json};
-pub fn gate<'a>(op: &'a str, v: &Value) -> Option<&'a str> {
-    match op {
-        "invite" => Some("manage"),
-        "manage" if v["action"] == "set_notify_mode" => None,
-        "post" | "manage" | "dm" | "create" => Some(op),
-        _ => None,
-    }
-}
 pub async fn register(h: &impl Host) {
-    for (i, key) in ["create", "post", "dm", "manage", "mention_all"]
+    for (i, key) in ["read", "create", "post", "dm", "manage", "mention_all"]
         .into_iter()
         .enumerate()
     {
@@ -21,6 +14,7 @@ pub async fn register(h: &impl Host) {
             &format!("Channels: {}", key.replace('_', " ")),
             i as i32,
         );
+        r.spec.scope = PermissionScope::CrossZone;
         r.spec.isolated_default = Some(PermissionValue::Bool(key != "mention_all"));
         let _ = call_void(h, services::PERMISSIONS, "register", &r).await;
     }
@@ -41,9 +35,7 @@ pub async fn register(h: &impl Host) {
         ),
     ] {
         let def = definition(op, required, optional);
-        let required_permission = gate(op, &Value::Null)
-            .filter(|_| op != "manage")
-            .map(|k| PermissionReq::enabled(&format!("channels.{k}")));
+        let required_permission = Some(PermissionReq::enabled(channel_permission(op)));
         let r = RegisterToolReq {
             required_permission,
             plugin_id: ID.into(),

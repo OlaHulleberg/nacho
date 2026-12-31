@@ -27,6 +27,9 @@ pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 pub(crate) type HostFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 pub(crate) trait Host: Sync {
+    fn authority(&self) -> bool {
+        true
+    }
     fn call<'a>(
         &'a self,
         service: &'a str,

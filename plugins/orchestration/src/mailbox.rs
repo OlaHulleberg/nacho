@@ -103,8 +103,7 @@ pub(crate) async fn read_page(
         .limit
         .unwrap_or(crate::limits::MAILBOX_DEFAULT_LIMIT)
         .clamp(1, crate::limits::MAILBOX_MAX_LIMIT);
-    let mut req =
-        json!({"session_id":id,"kind":ChannelKind::Direct,"limit":limit,"advance_cursor":false});
+    let mut req = json!({"session_id":id,"kind":ChannelKind::Direct,"limit":limit,"advance_cursor":false});
     let inbox: ChannelInboxRes =
         decode(host.call(services::CHANNELS, "inbox", req.clone()).await?)?;
     let mut expected: Vec<_> = inbox

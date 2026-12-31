@@ -7,9 +7,7 @@ use serde_json::{Value, json};
 use crate::api;
 use crate::host::{Host, HostError, call_void, decode};
 use crate::manifest::ID;
-use crate::model::{
-    CreateInput, KIND_MONITOR, KIND_SCHEDULE, Status, UpdateInput, public_view,
-};
+use crate::model::{CreateInput, KIND_MONITOR, KIND_SCHEDULE, Status, UpdateInput, public_view};
 use crate::schedule::Trigger;
 use crate::timer;
 
@@ -17,10 +15,28 @@ const TOOL_ACTIONS: [&str; 7] = [
     "create", "list", "update", "delete", "pause", "resume", "run_now",
 ];
 
+pub(crate) async fn register_permission<H: Host>(host: &H) {
+    use nacho_contracts::permissions::*;
+    let mut spec = RegisterPermissionReq::tool_gate(
+        ID,
+        "Automations",
+        "automations.manage",
+        "Manage automations",
+        0,
+    )
+    .with_scope(PermissionScope::CrossZone);
+    spec.spec.isolated_default = Some(PermissionValue::Bool(true));
+    let _ = call_void(host, services::PERMISSIONS, "register", &spec).await;
+}
 pub(crate) async fn register_tools<H: Host>(host: &H) {
-    for def in tool_defs() {
+    use nacho_contracts::permissions::PermissionReq;
+    register_permission(host).await;
+    for mut def in tool_defs() {
+        if !def.name.starts_with("listener_") {
+            def.parameters["properties"]["target_session_id"] = json!({"type":"string"});
+        }
         let request = RegisterToolReq {
-            required_permission: None,
+            required_permission: Some(PermissionReq::enabled("automations.manage")),
             plugin_id: ID.to_owned(),
             service: services::AUTOMATIONS.to_owned(),
             def,
@@ -43,24 +59,49 @@ pub(crate) async fn invoke_tool<H: Host>(
     host: &H,
     request: InvokeToolReq,
 ) -> Result<InvokeToolRes, HostError> {
+    let mut request = request;
+    let target = request
+        .arguments
+        .as_object_mut()
+        .and_then(|args| args.remove("target_session_id"))
+        .map(decode::<String>)
+        .transpose()?
+        .unwrap_or_else(|| request.session_id.clone());
     let tool = request.tool_name.as_str();
+    if tool.starts_with("listener_") && target != request.session_id {
+        return Err(HostError::new(
+            "invalid_listener",
+            "Manage listeners from the target thread",
+        ));
+    }
+    let zone = api::session_zone(host, &target).await?;
+    let query = json!({"session_id":request.session_id,"target_zone_id":zone,"spec_id":"automations.manage"});
+    if host.call(services::PERMISSIONS, "evaluate", query).await?["allowed"] != true {
+        return Err(HostError::new(
+            "zone_forbidden",
+            "Cannot manage target automations",
+        ));
+    }
     if tool.starts_with("listener_") {
         return crate::listener::invoke(host, request).await;
     }
     let (family, action) = parse_tool_name(tool).ok_or_else(|| {
-        HostError::new("unknown_tool", format!("automations does not provide tool {tool}"))
+        HostError::new(
+            "unknown_tool",
+            format!("automations does not provide tool {tool}"),
+        )
     })?;
     if family == timer::KIND && matches!(action, "create" | "update") {
-        return timer::submit(host, request).await;
+        return timer::submit(host, request, &target).await;
     }
     match action {
-        "create" => run_create(host, &request.session_id, family, request.arguments).await,
-        "list" => run_list(host, family, &request.session_id, request.arguments).await,
-        "update" => run_update(host, &request.session_id, family, request.arguments).await,
+        "create" => run_create(host, &target, family, request.arguments).await,
+        "list" => run_list(host, family, &target, request.arguments).await,
+        "update" => run_update(host, &target, family, request.arguments).await,
         _ => {
             let id = id_from_args(&request.arguments)?;
-            timer::check_access(host, &request.session_id, family, &id).await?;
-            manage(host, &request.session_id, action, &id).await
+            timer::check_access(host, &target, family, &id).await?;
+            manage(host, &target, action, &id).await
         }
     }
 }
@@ -83,9 +124,17 @@ async fn manage(
         "pause" => ("Paused", api::pause(host, id).await?),
         "resume" => ("Resumed", api::resume_automation(host, id).await?),
         "run_now" => ("Ran", api::run_now(host, id).await?),
-        _ => return Err(HostError::new("unknown_tool", "Unsupported automation action")),
+        _ => {
+            return Err(HostError::new(
+                "unknown_tool",
+                "Unsupported automation action",
+            ));
+        }
     };
-    Ok(ok_json(format!("{verb} automation {id}"), &public_view(&item)))
+    Ok(ok_json(
+        format!("{verb} automation {id}"),
+        &public_view(&item),
+    ))
 }
 
 fn parse_tool_name(name: &str) -> Option<(&'static str, &'static str)> {
@@ -148,8 +197,7 @@ struct CreateArgs {
     code: Option<String>,
     #[serde(default)]
     language: Option<String>,
-    #[serde(default)]
-    target_session_id: Option<String>,
+
     #[serde(default)]
     trigger: Option<TriggerArgs>,
     #[serde(default)]
@@ -177,16 +225,7 @@ async fn run_create<H: Host>(
     arguments: Value,
 ) -> Result<InvokeToolRes, HostError> {
     let args: CreateArgs = decode(arguments)?;
-    if args
-        .target_session_id
-        .as_deref()
-        .is_some_and(|s| s != session_id)
-    {
-        return Err(HostError::new(
-            "zone_forbidden",
-            "Cannot retarget automation",
-        ));
-    }
+
     let now = host.now_ms();
     let trigger = trigger_from_create(&args, now)?;
     let prompt = args.prompt.or(args.message);
@@ -197,7 +236,7 @@ async fn run_create<H: Host>(
     let input = CreateInput {
         kind: family.to_owned(),
         name,
-        target_session_id: args.target_session_id,
+        target_session_id: None,
         trigger,
         action: None,
         prompt,
@@ -276,7 +315,10 @@ fn trigger_at(args: &TriggerArgs, now: u64) -> Result<Trigger, HostError> {
             run_at_ms: now.saturating_add(delay),
         });
     }
-    Err(HostError::new("invalid_trigger", "at trigger requires run_at_ms or delay_ms"))
+    Err(HostError::new(
+        "invalid_trigger",
+        "at trigger requires run_at_ms or delay_ms",
+    ))
 }
 
 fn trigger_every(args: &TriggerArgs) -> Result<Trigger, HostError> {
@@ -318,11 +360,6 @@ async fn run_list<H: Host>(
         .get("include_done")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let session_filter = arguments
-        .get("target_session_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
     let zone = api::session_zone(host, session).await?;
     let items: Vec<Value> = api::list_all(host)
         .await?
@@ -330,7 +367,6 @@ async fn run_list<H: Host>(
         .filter(|item| item.kind == family)
         .filter(|item| item.zone_id == zone && item.target_session_id == session)
         .filter(|item| include_done || item.status != Status::Done)
-        .filter(|item| session_filter.is_none_or(|session| item.target_session_id == session))
         .map(|item| public_view(&item))
         .collect();
     let summary = format!("Listed {} {}s", items.len(), family);
@@ -357,8 +393,7 @@ struct UpdateArgs {
     code: Option<String>,
     #[serde(default)]
     language: Option<String>,
-    #[serde(default)]
-    target_session_id: Option<String>,
+
     #[serde(default)]
     enabled: Option<bool>,
     #[serde(default)]
@@ -389,16 +424,7 @@ async fn run_update<H: Host>(
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| HostError::new("missing_id", "id is required"))?;
     api::owned(host, session, &id).await?;
-    if args
-        .target_session_id
-        .as_deref()
-        .is_some_and(|s| s != session)
-    {
-        return Err(HostError::new(
-            "zone_forbidden",
-            "Cannot retarget automation",
-        ));
-    }
+
     if id.starts_with("timer-") {
         return Err(HostError::new(
             "wrong_automation_kind",
@@ -425,7 +451,7 @@ async fn run_update<H: Host>(
         enabled: args.enabled,
         max_runs: args.max_runs,
         expires_at_ms: args.expires_at_ms,
-        target_session_id: args.target_session_id,
+        target_session_id: None,
     };
     let item = api::update(host, input).await?;
     Ok(ok_json(
@@ -480,9 +506,17 @@ pub(crate) fn tool_defs() -> Vec<ToolDef> {
         defs.push(list_def(family));
         defs.push(update_def(family));
         defs.push(id_def(family, "delete", "Delete an automation."));
-        defs.push(id_def(family, "pause", "Pause an automation without deleting it."));
+        defs.push(id_def(
+            family,
+            "pause",
+            "Pause an automation without deleting it.",
+        ));
         defs.push(id_def(family, "resume", "Resume a paused automation."));
-        defs.push(id_def(family, "run_now", "Run an active automation once now without changing its schedule."));
+        defs.push(id_def(
+            family,
+            "run_now",
+            "Run an active automation once now without changing its schedule.",
+        ));
     }
     defs.extend(timer::definitions());
     defs.extend(crate::listener::definitions());
@@ -534,7 +568,9 @@ fn create_def(family: &str) -> ToolDef {
 fn list_def(family: &str) -> ToolDef {
     ToolDef {
         name: format!("{family}_list"),
-        description: format!("List {family}s with status, next run time, run count and last result."),
+        description: format!(
+            "List {family}s with status, next run time, run count and last result."
+        ),
         parameters: json!({
             "type": "object",
             "properties": {

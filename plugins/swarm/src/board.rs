@@ -32,7 +32,7 @@ pub(crate) async fn set_title<H: Host>(
             "swarm title must not be empty",
         ));
     }
-    let board = ensure_board(host, &request.session_id, title).await?;
+    let board = ensure_board(host, &request.session_id, title, "swarm.post").await?;
     if board.coordinator_session_id != request.session_id {
         return Err(HostError::new(
             "forbidden",
@@ -67,7 +67,7 @@ pub(crate) async fn add_workers<H: Host>(
         request.model.as_deref(),
     )
     .await?;
-    let mut board = ensure_board(host, &request.session_id, "Swarm").await?;
+    let mut board = ensure_board(host, &request.session_id, "Swarm", "swarm.spawn").await?;
     let data: ChannelReadRes = call_json(
         host,
         services::CHANNELS,
@@ -117,6 +117,7 @@ pub(crate) async fn post_message<H: Host>(
         host,
         request.session_id.as_deref(),
         request.board_id.as_deref(),
+        "swarm.post",
     )
     .await?;
     let result: ChannelPostRes = call_json(
@@ -149,6 +150,7 @@ pub(crate) async fn read_board<H: Host>(
         host,
         request.session_id.as_deref(),
         request.board_id.as_deref(),
+        "swarm.read",
     )
     .await?
     else {
@@ -218,6 +220,7 @@ pub(crate) async fn status<H: Host>(
         host,
         request.session_id.as_deref(),
         request.board_id.as_deref(),
+        "swarm.read",
     )
     .await?
     else {
@@ -258,7 +261,8 @@ pub(crate) async fn kill_member<H: Host>(
     host: &H,
     request: SwarmKillReq,
 ) -> Result<SwarmKillRes, HostError> {
-    let board = resolve_board_required(host, Some(&request.session_id), None).await?;
+    let board =
+        resolve_board_required(host, Some(&request.session_id), None, "swarm.spawn").await?;
     let caller = member_name_for_session(&board, &request.session_id)
         .unwrap_or_else(|| COORDINATOR.to_owned());
     let is_coord = board.coordinator_session_id == request.session_id;
@@ -311,8 +315,14 @@ pub(crate) async fn list_boards<H: Host>(
 ) -> Result<ListSwarmsRes, HostError> {
     let mut boards = store::list_boards(host).await?;
     if let Some(id) = caller {
-        let zone = session_zone(host, id).await?;
-        boards.retain(|b| zone == "root" || zone == b.zone_id);
+        let allowed: nacho_contracts::permissions::AccessibleZonesRes = call_json(
+            host,
+            services::PERMISSIONS,
+            "accessible_zones",
+            &json!({"session_id":id,"spec_id":"swarm.read"}),
+        )
+        .await?;
+        boards.retain(|b| allowed.zones.contains(&b.zone_id));
     }
     for board in &mut boards {
         if board.channel_id.is_empty()
@@ -354,11 +364,10 @@ async fn ensure_board<H: Host>(
     host: &H,
     session_id: &str,
     default_title: &str,
+    spec: &str,
 ) -> Result<SwarmBoard, HostError> {
-    if let Some(board_id) = store::board_id_for_session(host, session_id).await?
-        && let Some(board) = store::load_board(host, &board_id).await?
-    {
-        return Ok(board);
+    if let Some(board_id) = store::board_id_for_session(host, session_id).await? {
+        return resolve_board_required(host, Some(session_id), Some(&board_id), spec).await;
     }
     let board_id = store::next_board_id(host, session_id).await?;
     let coord_cfg = runtime::session_model_config(host, session_id).await;
@@ -394,7 +403,7 @@ pub(crate) async fn worker_target(
     host: &impl Host,
     id: &str,
 ) -> Result<serde_json::Value, HostError> {
-    let board = resolve_board_required(host, Some(id), None).await?;
+    let board = resolve_board_required(host, Some(id), None, "swarm.read").await?;
     let member = board
         .members
         .iter()
@@ -423,11 +432,20 @@ async fn resolve_board_optional<H: Host>(
     host: &H,
     session_id: Option<&str>,
     board_id: Option<&str>,
+    spec: &str,
 ) -> Result<Option<SwarmBoard>, HostError> {
     let board = find_board(host, session_id, board_id).await?;
-    if let Some(id) = session_id {
-        let zone = session_zone(host, id).await?;
-        return Ok(board.filter(|b| zone == "root" || zone == b.zone_id));
+    if let (Some(id), Some(b)) = (session_id, &board)
+        && host
+            .call(
+                services::PERMISSIONS,
+                "evaluate",
+                json!({"session_id":id,"target_zone_id":b.zone_id,"spec_id":spec}),
+            )
+            .await?["allowed"]
+            != true
+    {
+        return Ok(None);
     }
     Ok(board)
 }
@@ -452,8 +470,9 @@ async fn resolve_board_required<H: Host>(
     host: &H,
     session_id: Option<&str>,
     board_id: Option<&str>,
+    spec: &str,
 ) -> Result<SwarmBoard, HostError> {
-    resolve_board_optional(host, session_id, board_id)
+    resolve_board_optional(host, session_id, board_id, spec)
         .await?
         .ok_or_else(|| HostError::new("swarm_not_found", "no active swarm board for this session"))
 }
@@ -568,7 +587,8 @@ fn validate_name(name: &str) -> Result<(), HostError> {
     let chars_ok = name
         .chars()
         .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_');
-    let reserved = matches!(name, "all" | "user" | "system" | COORDINATOR) || name.starts_with("coordinator-");
+    let reserved =
+        matches!(name, "all" | "user" | "system" | COORDINATOR) || name.starts_with("coordinator-");
     if !valid_len || !first_ok || !chars_ok || reserved {
         return Err(HostError::new(
             "invalid_worker_name",

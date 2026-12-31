@@ -255,8 +255,7 @@ pub(super) async fn run(
     plugin.authorize_transfer(&req, false).await?;
     let t = &req.transfer;
     let peer = &t.thread_id;
-    let caller=plugin.session(&req.caller).await?.ok_or_else(denied)?;
-    let row = crate::account::scoped_thread(&plugin.env, peer,Some(&caller)).await;
+    let row = crate::account::get_thread(&plugin.env, peer).await;
     check_account_thread(peer, row.as_ref())?;
     let mut body = json!({"caller":req.caller,"transfer":t});
     let bucket = plugin.env.bucket("NACHO_STORAGE").map_err(|_| denied())?;

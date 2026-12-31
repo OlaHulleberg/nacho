@@ -1,5 +1,5 @@
 use crate::{host::*, store::*};
-use nacho_contracts::{channels::can_access_zone, services, session::ROOT_ZONE_ID};
+use nacho_contracts::{channels::channel_permission, services};
 use serde_json::{Value, json};
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,22 +42,16 @@ async fn session(h: &impl Host, id: &str, remote: bool) -> Result<(String, Optio
     }
     Ok((zone.into(), row["title"].as_str().map(String::from)))
 }
-async fn permission(h: &impl Host, a: &Actor, key: &str) -> bool {
+pub(crate) async fn permission(h: &impl Host, a: &Actor, key: &str) -> bool {
     if a.id == "user" {
         return true;
     }
     let session = (!a.id.starts_with("ext:")).then_some(&a.id);
-    let req = json!({"zone_id":a.zone,"session_id":session,"spec_id":format!("channels.{key}")});
-    match h.call(services::PERMISSIONS, "evaluate", req).await {
-        Ok(v) => v["allowed"] == true,
-        Err(e) => {
-            (e.code == "service_not_found"
-                || e.code == "unknown_service"
-                || e.message
-                    .contains("service 'service.permissions' not found"))
-                && a.zone == ROOT_ZONE_ID
-        }
-    }
+    let req =
+        json!({"zone_id":a.zone,"session_id":session,"spec_id":key,"target_zone_id":a.target});
+    h.call(services::PERMISSIONS, "evaluate", req)
+        .await
+        .is_ok_and(|v| v["allowed"] == true)
 }
 fn external_zone(id: &str) -> Option<&str> {
     let (bridge, user) = id.strip_prefix("ext:")?.split_once(':')?;
@@ -116,9 +110,6 @@ pub async fn resolve(
 ) -> Result<Actor> {
     let mut a = identity(h, caller, v).await?;
     let target = text(v, "zone_id");
-    if !target.is_empty() && !can_access_zone(&a.zone, target) {
-        return Err(missing());
-    }
     let channel_zone = text(v, "channel_id").split_once(':').map(|x| x.0);
     a.target = if target.is_empty() {
         channel_zone.unwrap_or(&a.zone).into()
@@ -140,20 +131,23 @@ pub async fn resolve(
             return Err(missing());
         }
     }
-    if !can_access_zone(&a.zone, &a.target)
-        || a.target.is_empty()
-        || a.target.contains(':')
-        || channel_zone.is_some_and(|z| z != a.target)
+    if a.target.is_empty() || a.target.contains(':') || channel_zone.is_some_and(|z| z != a.target)
     {
         return Err(missing());
     }
-    if let Some(key) = crate::tools::gate(method, v)
-        && !permission(h, &a, key).await
+    if !permission(h, &a, channel_permission(method)).await
+        || method == "dm"
+            && a.caller == CallerKind::Orchestration
+            && !permission(h, &a, "orchestration.send").await
     {
-        return Err(denied());
+        return Err(if a.zone != a.target {
+            missing()
+        } else {
+            denied()
+        });
     }
     if matches!(method, "post" | "dm") && text(v, "body").contains('@') {
-        a.all = permission(h, &a, "mention_all").await
+        a.all = permission(h, &a, "channels.mention_all").await
     }
     Ok(a)
 }

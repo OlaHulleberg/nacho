@@ -48,7 +48,7 @@ pub(crate) async fn finish_turn(env: &worker::Env, session_id: &str) {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn heartbeat(
     env: &worker::Env,
-    session_id: String,
+    session: Option<nacho_contracts::session::SessionMeta>,
     body: serde_json::Value,
 ) -> futures_channel::oneshot::Sender<()> {
     use futures_util::future::select;
@@ -66,7 +66,7 @@ pub(crate) fn heartbeat(
                 );
                 let _ = futures_util::join!(
                     crate::deadline::within(5000, pool),
-                    crate::account::heartbeat(&env, &session_id)
+                    crate::account::heartbeat(&env, session.as_ref())
                 );
                 worker::Delay::from(Duration::from_millis(TTL_MS / 3)).await;
             }

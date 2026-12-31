@@ -1225,18 +1225,6 @@ async fn zone_gate(
     let query = json!({"session_id":id,"spec_id":spec,"item":item});
     match host.call(services::PERMISSIONS, "evaluate", query).await {
         Ok(v) if v["allowed"] == true => return Ok(()),
-        Err(e)
-            if matches!(e.code.as_str(), "service_not_found" | "unknown_service")
-                || e.message
-                    .contains("service 'service.permissions' not found") =>
-        {
-            let meta = host
-                .call(services::SESSION, "get_session", json!({"id":id}))
-                .await?;
-            if meta["session"]["zone_id"] == "root" {
-                return Ok(());
-            }
-        }
         _ => {}
     }
     Err(HostError::new("zone_forbidden", spec))

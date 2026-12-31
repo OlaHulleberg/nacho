@@ -1,5 +1,5 @@
 use crate::{actor::*, host::*, members, messages, store::*, tools, wake};
-use nacho_contracts::{channels::*, topics};
+use nacho_contracts::topics;
 use serde_json::{Value, json};
 
 pub async fn mount(h: &impl Host) -> Result<()> {
@@ -75,9 +75,6 @@ pub async fn execute(
     Ok(out)
 }
 async fn apply(h: &impl Host, a: &Actor, method: &str, v: Value) -> Result<Value> {
-    if !can_access_zone(&a.zone, &a.target) {
-        return Err(missing());
-    }
     let advance = v["advance_cursor"] == true;
     let changed = match method {
         "list" => return encode(&messages::summaries(h, a, decode(v)?).await?),

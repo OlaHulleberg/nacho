@@ -97,6 +97,9 @@ pub(crate) trait Host: Sync {
         }
     }
 
+    fn peer_zone<'a>(&'a self, _id: &'a str) -> HostFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
     fn has_peer_threads(&self) -> bool {
         false
     }

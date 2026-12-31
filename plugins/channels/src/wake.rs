@@ -51,11 +51,7 @@ pub async fn deliver(h: &impl Host, c: &Channel, msg: &ChannelMessage) -> Result
     }
     Ok(out)
 }
-async fn save_pending(
-    h: &impl Host,
-    key: &str,
-    notice: &ChannelNoticeSource,
-) -> Result<()> {
+async fn save_pending(h: &impl Host, key: &str, notice: &ChannelNoticeSource) -> Result<()> {
     for _ in 0..24 {
         let old = get::<Value>(h, DELIVERY, key).await?;
         let mut next = old.clone().unwrap_or(json!({}));
@@ -107,7 +103,7 @@ pub async fn change(h: &impl Host, a: &Actor, op: &str) -> Result<Value> {
                 && let Some(id) = next["pending"]["channel_id"].as_str()
             {
                 let c: Channel = get(h, META, id).await?.ok_or_else(missing)?;
-                if !can_access_zone(&a.zone, &c.zone_id) {
+                if !can_claim(h, a, &c.zone_id).await {
                     return Err(missing());
                 }
                 let has_unread = match member(h, id, &a.id).await? {
@@ -130,4 +126,18 @@ pub async fn change(h: &impl Host, a: &Actor, op: &str) -> Result<Value> {
         }
     }
     Err(conflict())
+}
+
+async fn can_claim(h: &impl Host, a: &Actor, target: &str) -> bool {
+    if target == a.target {
+        return true;
+    }
+    if h.hub() {
+        return false;
+    }
+    let other = Actor {
+        target: target.into(),
+        ..a.clone()
+    };
+    crate::actor::permission(h, &other, "channels.read").await
 }

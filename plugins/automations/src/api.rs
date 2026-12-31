@@ -88,7 +88,7 @@ pub(crate) async fn create<H: Host>(
     let id = store::next_id(host, "auto").await?;
     let now = host.now_ms();
     let mut automation = input.build(caller_session_id, id, now)?;
-    automation.zone_id = session_zone(host, caller_session_id).await?;
+    automation.zone_id = session_zone(host, &automation.target_session_id).await?;
     check_target(host, &automation).await?;
     store::save(host, &automation).await?;
     emit_changed(host, &automation).await;
@@ -96,10 +96,7 @@ pub(crate) async fn create<H: Host>(
     Ok(automation)
 }
 
-pub(crate) async fn update<H: Host>(
-    host: &H,
-    input: UpdateInput,
-) -> Result<Automation, HostError> {
+pub(crate) async fn update<H: Host>(host: &H, input: UpdateInput) -> Result<Automation, HostError> {
     for _ in 0..MAX_UPDATE_RETRIES {
         let Some(mut current) = store::load(host, &input.id).await? else {
             return Err(not_found(&input.id));
@@ -142,10 +139,16 @@ pub(crate) async fn pause<H: Host>(host: &H, id: &str) -> Result<Automation, Hos
             return Ok(current);
         }
     }
-    Err(HostError::new("conflict", "automation changed concurrently; retry"))
+    Err(HostError::new(
+        "conflict",
+        "automation changed concurrently; retry",
+    ))
 }
 
-pub(crate) async fn resume_automation<H: Host>(host: &H, id: &str) -> Result<Automation, HostError> {
+pub(crate) async fn resume_automation<H: Host>(
+    host: &H,
+    id: &str,
+) -> Result<Automation, HostError> {
     for _ in 0..MAX_UPDATE_RETRIES {
         let Some(mut current) = store::load(host, id).await? else {
             return Err(not_found(id));
@@ -158,7 +161,10 @@ pub(crate) async fn resume_automation<H: Host>(host: &H, id: &str) -> Result<Aut
             return Ok(current);
         }
     }
-    Err(HostError::new("conflict", "automation changed concurrently; retry"))
+    Err(HostError::new(
+        "conflict",
+        "automation changed concurrently; retry",
+    ))
 }
 
 pub(crate) async fn delete<H: Host>(host: &H, id: &str) -> Result<(), HostError> {
@@ -238,7 +244,10 @@ async fn process_due<H: Host>(host: &H, record: Automation, now: u64) {
         return;
     }
     advance_after_run(&mut claimed, now, true);
-    if !matches!(store::save_if_match(host, &record, &claimed).await, Ok(true)) {
+    if !matches!(
+        store::save_if_match(host, &record, &claimed).await,
+        Ok(true)
+    ) {
         return;
     }
     let (status, output) = execute_action(host, &record, now).await;
@@ -248,7 +257,10 @@ async fn process_due<H: Host>(host: &H, record: Automation, now: u64) {
             current.last_run_at_ms = Some(now);
             current.last_status = Some(status);
             current.last_output = Some(bounded_output(&output));
-            if matches!(store::save_if_match(host, &expected, &current).await, Ok(true)) {
+            if matches!(
+                store::save_if_match(host, &expected, &current).await,
+                Ok(true)
+            ) {
                 emit_changed(host, &current).await;
             }
         }
@@ -260,27 +272,31 @@ async fn execute_action<H: Host>(host: &H, record: &Automation, now: u64) -> (St
         return ("delivery_failed".into(), e.message);
     }
     match &record.action {
-        Action::Prompt { prompt } => match deliver_prompt(host, &record.target_session_id, prompt, source(record)).await {
-            Ok(()) => ("delivered".to_owned(), format!("Prompted {}", record.target_session_id)),
-            Err(error) => ("delivery_failed".to_owned(), error.message),
-        },
+        Action::Prompt { prompt } => {
+            match deliver_prompt(host, &record.target_session_id, prompt, source(record)).await {
+                Ok(()) => (
+                    "delivered".to_owned(),
+                    format!("Prompted {}", record.target_session_id),
+                ),
+                Err(error) => ("delivery_failed".to_owned(), error.message),
+            }
+        }
         Action::Code { .. } => run_code_action(host, record, now).await,
         Action::Program(_) => ("code_error".into(), "Timer requires a guarded claim".into()),
     }
 }
 
-async fn run_code_action<H: Host>(
-    host: &H,
-    record: &Automation,
-    now: u64,
-) -> (String, String) {
+async fn run_code_action<H: Host>(host: &H, record: &Automation, now: u64) -> (String, String) {
     let Action::Code {
         code,
         language,
         prompt,
     } = &record.action
     else {
-        return ("code_error".to_owned(), "automation has no code action".to_owned());
+        return (
+            "code_error".to_owned(),
+            "automation has no code action".to_owned(),
+        );
     };
     let request = CodeModeRunReq {
         session_id: record.target_session_id.clone(),
@@ -443,7 +459,9 @@ pub(crate) async fn reschedule_timer<H: Host>(host: &H) -> Result<(), HostError>
 pub(crate) async fn emit_changed<H: Host>(host: &H, automation: &Automation) {
     let payload = public_view(automation);
     let _ = host.emit(UI_TOPIC, payload.clone()).await;
-    let _ = host.emit(nacho_contracts::topics::UI_UPDATED, payload).await;
+    let _ = host
+        .emit(nacho_contracts::topics::UI_UPDATED, payload)
+        .await;
 }
 
 fn not_found(id: &str) -> HostError {
@@ -459,7 +477,7 @@ pub(crate) async fn session_zone(host: &impl Host, id: &str) -> Result<String, H
         .ok_or_else(|| HostError::new("thread_not_found", "Target unavailable"))
 }
 
-async fn check_target(host: &impl Host, item: &Automation) -> Result<(), HostError> {
+pub(crate) async fn check_target(host: &impl Host, item: &Automation) -> Result<(), HostError> {
     if session_zone(host, &item.target_session_id).await? != item.zone_id {
         return Err(not_found(&item.id));
     }

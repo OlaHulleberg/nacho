@@ -103,8 +103,8 @@ struct Args {
 pub(crate) async fn submit(
     host: &impl Host,
     request: InvokeToolReq,
+    session: &str,
 ) -> Result<InvokeToolRes, HostError> {
-    let session = &request.session_id;
     let args: Args = decode(request.arguments.clone())?;
     if request
         .arguments

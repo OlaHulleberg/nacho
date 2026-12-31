@@ -279,6 +279,7 @@ impl Db {
         let mut root = crate::storage_do::read_kv::<ZoneGrants>(&self.0, ZONES_NAMESPACE, "root")
             .map_err(|_| storage_failure())?
             .unwrap_or_else(|| ZoneGrants {
+                inbound_grants: Default::default(),
                 zone_id: "root".into(),
                 named: true,
                 label: "Root".into(),

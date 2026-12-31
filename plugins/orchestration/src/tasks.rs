@@ -16,8 +16,8 @@ use std::sync::{LazyLock, Mutex};
 use nacho_contracts::agent::LoopPhase;
 use nacho_contracts::orchestration::{
     DelegateTaskReq, DelegateTaskRes, DelegatedTask, ListTaskViewsReq, ListTaskViewsRes,
-    ListTasksReq, ListTasksRes, TaskCancelReq, TaskCancelRes, TaskRole, TaskStatusReq,
-    TaskContext, TaskStatusRes, TaskView, WorkState, WorkspaceIsolation,
+    ListTasksReq, ListTasksRes, TaskCancelReq, TaskCancelRes, TaskContext, TaskRole, TaskStatusReq,
+    TaskStatusRes, TaskView, WorkState, WorkspaceIsolation,
 };
 use nacho_contracts::session::{AppendEventReq, CreateChildSessionReq, SessionMeta};
 use nacho_contracts::{services, topics};
@@ -93,6 +93,13 @@ pub(crate) async fn delegate_task<H: Host>(
     if request.zone_id.as_ref().is_some_and(|id| *id != zone) {
         return Err(HostError::new("zone_forbidden", "Child zone mismatch"));
     }
+    crate::threads::authorize_zone(
+        host,
+        &request.parent_session_id,
+        &zone,
+        "orchestration.delegate",
+    )
+    .await?;
     let mut task = create_delegated_task(host, request).await?;
     store::save_task(host, &task).await?;
     emit_updated(host, &task).await;
@@ -134,7 +141,13 @@ async fn create_delegated_task<H: Host>(
     let task_id = format!("task-{tag}-{seq}");
     let child_session_id = format!("sub-{tag}-{seq}");
     let title = task_title(request.title.as_deref(), request.role, prompt_body);
-    create_child_session(host, &child_session_id, &title, &request.parent_session_id).await?;
+    create_child_session(
+        host,
+        &child_session_id,
+        &title,
+        &request.parent_session_id,
+    )
+    .await?;
     crate::host::narrow(host, &request.parent_session_id, &child_session_id).await?;
     if request.isolation == WorkspaceIsolation::Sandbox {
         store::bind_self_workspace_root(host, &child_session_id).await?;
@@ -342,7 +355,11 @@ fn schedule_wakeups(host: &impl Host, session_id: &str, attempt: u8) {
     if !host.can_spawn() || attempt > MAX_BUSY_WAKE_ATTEMPTS {
         return;
     }
-    let delay = if attempt == 0 { RETRY_WAKE_DELAY_MS } else { BUSY_WAKE_DELAY_MS };
+    let delay = if attempt == 0 {
+        RETRY_WAKE_DELAY_MS
+    } else {
+        BUSY_WAKE_DELAY_MS
+    };
     let _ = host.spawn_call(
         services::ORCHESTRATION.to_owned(),
         "_retry_pending_wakeups".to_owned(),
@@ -354,10 +371,7 @@ fn schedule_wakeups(host: &impl Host, session_id: &str, attempt: u8) {
     );
 }
 
-pub(crate) async fn retry_pending_wakeups<H: Host>(
-    host: &H,
-    request: RetryPendingWakeupsReq,
-) {
+pub(crate) async fn retry_pending_wakeups<H: Host>(host: &H, request: RetryPendingWakeupsReq) {
     if request.delay_ms > 0 {
         host.sleep_ms(request.delay_ms).await;
     }
@@ -500,7 +514,10 @@ async fn prepare_wakeup_tasks<H: Host>(
         if task.parent_session_id != parent_session_id
             || task.updated_seq != entry.updated_seq
             || task.delivered
-            || !matches!(task.work_state, WorkState::ResultAvailable | WorkState::Failed)
+            || !matches!(
+                task.work_state,
+                WorkState::ResultAvailable | WorkState::Failed
+            )
         {
             continue;
         }
@@ -660,7 +677,8 @@ pub(crate) async fn task_status<H: Host>(
         result => result?,
     };
     if let Some(caller) = reader {
-        crate::threads::visible(host, caller, &task.child_session_id).await?;
+        crate::threads::visible_for(host, caller, &task.child_session_id, "orchestration.read")
+            .await?;
     }
     recovery::children(host, &task.child_session_id).await;
     let active_children = store::active_children_of(host, &task.child_session_id).await?;
@@ -681,6 +699,20 @@ pub(crate) async fn task_status<H: Host>(
     })
 }
 
+pub(crate) async fn authorize_cancel(
+    host: &impl Host,
+    caller: &str,
+    id: &str,
+) -> Result<(), HostError> {
+    let task = load_required(host, id).await?;
+    crate::threads::visible_for(
+        host,
+        caller,
+        &task.child_session_id,
+        "orchestration.delegate",
+    )
+    .await
+}
 pub(crate) async fn task_cancel<H: Host>(
     host: &H,
     request: TaskCancelReq,
@@ -783,11 +815,7 @@ fn delegated_task_from_view(
     }
 }
 
-async fn cancel_task_record<H: Host>(
-    host: &H,
-    task: &mut DelegatedTask,
-    reason: Option<&str>,
-) {
+async fn cancel_task_record<H: Host>(host: &H, task: &mut DelegatedTask, reason: Option<&str>) {
     runtime::cancel_session_turn(host, &task.child_session_id).await;
     runtime::cleanup_worktree(
         host,
@@ -798,7 +826,9 @@ async fn cancel_task_record<H: Host>(
     )
     .await;
     task.work_state = WorkState::Cancelled;
-    task.error = reason.map(str::to_owned).or_else(|| Some("Cancelled.".to_owned()));
+    task.error = reason
+        .map(str::to_owned)
+        .or_else(|| Some("Cancelled.".to_owned()));
     mark_finished(host, task).await;
     task.updated_seq = store::next_seq(host).await.unwrap_or(task.updated_seq);
     let _ = store::save_task(host, task).await;
@@ -865,7 +895,12 @@ async fn filter_views_by_root<H: Host>(
 ) -> Vec<TaskView> {
     let parents: BTreeMap<&str, &str> = tasks
         .iter()
-        .map(|view| (view.child_session_id.as_str(), view.parent_session_id.as_str()))
+        .map(|view| {
+            (
+                view.child_session_id.as_str(),
+                view.parent_session_id.as_str(),
+            )
+        })
         .collect();
     let mut filtered = Vec::new();
     for view in tasks {
@@ -935,7 +970,10 @@ async fn reconcile_pending(host: &impl Host) -> Result<usize, HostError> {
 
 async fn load_required<H: Host>(host: &H, task_id: &str) -> Result<DelegatedTask, HostError> {
     store::load_task(host, task_id).await?.ok_or_else(|| {
-        HostError::new("task_not_found", format!("delegated task {task_id} not found"))
+        HostError::new(
+            "task_not_found",
+            format!("delegated task {task_id} not found"),
+        )
     })
 }
 
@@ -967,7 +1005,13 @@ fn task_title(explicit: Option<&str>, role: TaskRole, task: &str) -> String {
     if let Some(title) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
         return title.to_owned();
     }
-    let snippet: String = task.lines().next().unwrap_or(task).chars().take(42).collect();
+    let snippet: String = task
+        .lines()
+        .next()
+        .unwrap_or(task)
+        .chars()
+        .take(42)
+        .collect();
     format!("[{}] {}", role_label(role), snippet.trim())
 }
 
@@ -1167,6 +1211,8 @@ async fn emit_updated<H: Host>(host: &H, task: &DelegatedTask) {
         payload: payload.clone(),
     };
     let _ = call_void(host, services::SESSION, "append_event", &append).await;
-    let _ = host.emit(topics::ORCHESTRATION_UPDATED, payload.clone()).await;
+    let _ = host
+        .emit(topics::ORCHESTRATION_UPDATED, payload.clone())
+        .await;
     let _ = host.emit(topics::UI_UPDATED, payload).await;
 }

@@ -14,7 +14,7 @@ pub(super) fn open(state: &State, req: &Request) -> Result<Response> {
         return Err(Failure(426, "websocket_required"));
     }
     let hello = json!({
-        "type": "hello", "rev": db.rev()?, "active_sessions": db.active_sessions(edge::now(), "root")?
+        "type": "hello", "rev": db.rev()?, "active_sessions": db.active_sessions(edge::now(), None)?
     });
     let pair = WebSocketPair::new().map_err(|_| STORAGE)?;
     state.accept_websocket_with_tags(&pair.server, &[&id]);

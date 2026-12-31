@@ -227,7 +227,9 @@ pub(crate) fn check_account_thread(id: &str, thread: Option<&Value>) -> Result<(
 }
 
 #[cfg(target_arch = "wasm32")]
+#[derive(Clone)]
 pub(crate) struct CfPeerThreads {
+    caller: Option<SessionMeta>,
     state: SendWrapper<Arc<State>>,
     env: Env,
     origin: Arc<OnceLock<String>>,
@@ -237,12 +239,18 @@ pub(crate) struct CfPeerThreads {
 impl CfPeerThreads {
     pub(crate) fn new(state: Arc<State>, env: Env, origin: Arc<OnceLock<String>>) -> Self {
         Self {
+            caller: None,
             state: SendWrapper::new(state),
             env,
             origin,
         }
     }
 
+    fn caller(&self) -> Result<SessionMeta, KernelError> {
+        self.caller
+            .clone()
+            .map_or_else(|| authority(&self.state, &self.env), Ok)
+    }
     pub(crate) fn is_self_object(&self, thread_id: &str) -> Result<bool, KernelError> {
         let ns = self
             .env
@@ -268,7 +276,7 @@ impl CfPeerThreads {
             .get_stub()
             .map_err(worker_failure)?;
         let mut init = RequestInit::new();
-        let caller = authority(&self.state, &self.env)?;
+        let caller = self.caller()?;
         init.headers
             .set(crate::worker_app::CALLER_ZONE_HEADER, &caller.zone_id)
             .map_err(worker_failure)?;
@@ -303,10 +311,16 @@ impl CfPeerThreads {
             if !owner.starts_with("sub-") && !owner.starts_with("swarm-") {
                 return Ok(owner);
             }
-            let row = if crate::storage_do::read_kv::<String>(&self.state.storage().sql(),"zone_hub","zone_id")?.is_some(){
-                account::get_thread(&self.env,&owner).await
-            }else{
-                account::scoped_thread(&self.env, &owner,Some(&authority(&self.state,&self.env)?)).await
+            let row = if crate::storage_do::read_kv::<String>(
+                &self.state.storage().sql(),
+                "zone_hub",
+                "zone_id",
+            )?
+            .is_some()
+            {
+                account::get_thread(&self.env, &owner).await
+            } else {
+                account::scoped_thread(&self.env, &owner, Some(&self.caller()?)).await
             }
                 .ok_or_else(|| {
                     KernelError::plugin(
@@ -417,15 +431,33 @@ pub(crate) fn collect_caller_bootstrap(
 
 #[cfg(target_arch = "wasm32")]
 impl PeerThreads for CfPeerThreads {
+    fn scoped(&self, id: &str) -> Result<Arc<dyn PeerThreads>, KernelError> {
+        let sql = self.state.storage().sql();
+        let caller = turns::session_meta(&sql, id)
+            .filter(|m| m.id == id)
+            .ok_or_else(|| KernelError::plugin("thread_not_found", "Missing session"))?;
+        if !self.is_self_object(&turns::session_root(&sql, id))? {
+            return Err(KernelError::plugin("thread_not_found", "Unbound caller"));
+        }
+        Ok(Arc::new(Self {
+            caller: Some(caller),
+            ..self.clone()
+        }))
+    }
+    fn zone<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            account::get_thread(&self.env, id).await?["zone_id"]
+                .as_str()
+                .map(str::to_owned)
+        })
+    }
+
     fn launch_thread(
         &self,
         req: PeerLaunchReq,
     ) -> BoxFuture<'static, Result<LaunchThreadRes, KernelError>> {
-        let state = self.state.clone();
-        let env = self.env.clone();
-        let origin = self.origin.clone();
+        let client = self.clone();
         Box::pin(async move {
-            let client = CfPeerThreads { state, env, origin };
             let (project_id, bootstrap) = client
                 .resolve_caller_context(req.caller_session_id.as_deref(), req.project_id.as_deref())
                 .await;
@@ -454,7 +486,7 @@ impl PeerThreads for CfPeerThreads {
         req: ListThreadsReq,
     ) -> BoxFuture<'static, Result<ListThreadsRes, KernelError>> {
         let env = self.env.clone();
-        let caller = authority(&self.state, &env);
+        let caller = self.caller();
         Box::pin(async move {
             let caller = caller?;
             let value = account::list_threads(&caller, &env, &json!(req)).await?;
@@ -466,11 +498,8 @@ impl PeerThreads for CfPeerThreads {
         &self,
         req: ReadThreadReq,
     ) -> BoxFuture<'static, Result<ReadThreadRes, KernelError>> {
-        let state = self.state.clone();
-        let env = self.env.clone();
-        let origin = self.origin.clone();
+        let client = self.clone();
         Box::pin(async move {
-            let client = CfPeerThreads { state, env, origin };
             let owner = client.read_owner(&req.thread_id).await?;
             if client.is_self_object(&owner)? {
                 return Ok(ReadThreadRes {
@@ -490,18 +519,15 @@ impl PeerThreads for CfPeerThreads {
         &self,
         req: SetThreadArchivedReq,
     ) -> BoxFuture<'static, Result<SetThreadArchivedRes, KernelError>> {
-        let state = self.state.clone();
-        let env = self.env.clone();
-        let origin = self.origin.clone();
+        let client = self.clone();
         Box::pin(async move {
-            let client = CfPeerThreads { state, env, origin };
             if client.is_self_object(&req.thread_id)? {
                 return Err(KernelError::plugin(
                     "thread_not_found",
                     format!("thread {} not found", req.thread_id),
                 ));
             }
-            let target = account::scoped_thread(&client.env, &req.thread_id,Some(&authority(&client.state,&client.env)?)).await;
+            let target = account::get_thread(&client.env, &req.thread_id).await;
             check_account_thread(&req.thread_id, target.as_ref())?;
             client
                 .post_session(&req.thread_id, "/internal/orchestration/archive", &json!(req))
@@ -513,11 +539,8 @@ impl PeerThreads for CfPeerThreads {
         &self,
         req: PeerSendReq,
     ) -> BoxFuture<'static, Result<SendThreadRes, KernelError>> {
-        let state = self.state.clone();
-        let env = self.env.clone();
-        let origin = self.origin.clone();
+        let client = self.clone();
         Box::pin(async move {
-            let client = CfPeerThreads { state, env, origin };
             let owner = client.read_owner(&req.thread_id).await?;
             if client.is_self_object(&owner)? {
                 return Err(KernelError::plugin(
@@ -544,11 +567,8 @@ impl PeerThreads for CfPeerThreads {
         &self,
         req: WaitThreadReq,
     ) -> BoxFuture<'static, Result<WaitThreadRes, KernelError>> {
-        let state = self.state.clone();
-        let env = self.env.clone();
-        let origin = self.origin.clone();
+        let client = self.clone();
         Box::pin(async move {
-            let client = CfPeerThreads { state, env, origin };
             let owner = client.read_owner(&req.thread_id).await?;
             if client.is_self_object(&owner)? {
                 return Ok(WaitThreadRes {
@@ -581,17 +601,31 @@ pub(crate) async fn dispatch_internal(
     req: &mut Request,
 ) -> Result<Response, KernelError> {
     let text = req.text().await.map_err(worker_failure)?;
+    if !matches!(
+        path,
+        "/internal/orchestration/launch" | "/internal/orchestration/channel-wake"
+    ) && !thread_access(ctx, req, path, &text).await
+    {
+        return json_response(&json!({"code":"thread_not_found"}), 404);
+    }
     let outcome = match path {
-        "/internal/orchestration/channel-wake"=>channel_wake(ctx,req,&text).await,
+        "/internal/orchestration/channel-wake" => channel_wake(ctx, req, &text).await,
         "/internal/orchestration/launch" => {
             let body: PeerLaunchBody = serde_json::from_str(&text)
                 .map_err(|err| KernelError::Serialization(err.to_string()))?;
-            let caller = req
-                .headers()
-                .get(crate::worker_app::CALLER_ZONE_HEADER)
-                .map_err(worker_failure)?;
-            if caller.as_deref() != Some("root") && (caller.is_none() || caller != body.zone_id) {
-                return json_response(&json!({"code":"zone_forbidden"}), 403);
+            let Some(target) = body.zone_id.as_deref() else {
+                return json_response(&json!({"code":"thread_not_found"}), 404);
+            };
+            if !crate::worker_app::inbound::allowed(
+                ctx.state,
+                ctx.env,
+                req,
+                target,
+                "orchestration.launch",
+            )
+            .await
+            {
+                return json_response(&json!({"code":"thread_not_found"}), 404);
             }
             handle_launch(ctx, body).await
         }
@@ -1038,16 +1072,71 @@ pub(crate) fn authority(state: &State, env: &Env) -> Result<SessionMeta, KernelE
         .ok_or_else(|| KernelError::plugin("thread_not_found", "Missing authority"))
 }
 
-#[cfg(target_arch="wasm32")]
-async fn channel_wake(ctx:&InternalContext<'_>,req:&Request,text:&str)->Result<Value,KernelError>{
- let missing=||KernelError::plugin("thread_not_found","Target thread not found");
- let header=|key:&str|req.headers().get(key).map_err(worker_failure)?.ok_or_else(missing);
- let z=header(crate::worker_app::CALLER_ZONE_HEADER)?;
- if header("x-nacho-internal")?!="1"||header(crate::worker_app::CALLER_SESSION_HEADER)?!=format!("zone:{z}"){return Err(missing())}
- let body:Value=serde_json::from_str(text).map_err(|e|KernelError::Serialization(e.to_string()))?;
- let id=body["session_id"].as_str().ok_or_else(missing)?;
- let target=turns::session_meta(&ctx.state.storage().sql(),id).ok_or_else(missing)?;
- if body["zone_id"]!=z||!nacho_contracts::channels::can_access_zone(&target.zone_id,&z){return Err(missing())}
- ctx.kernel.call_service(services::ORCHESTRATION,"_notify_channel_wake",Payload::json(&body)?).await?;
- Ok(json!({"ok":true}))
+#[cfg(target_arch = "wasm32")]
+async fn channel_wake(
+    ctx: &InternalContext<'_>,
+    req: &Request,
+    text: &str,
+) -> Result<Value, KernelError> {
+    let missing = || KernelError::plugin("thread_not_found", "Target thread not found");
+    let header = |key: &str| {
+        req.headers()
+            .get(key)
+            .map_err(worker_failure)?
+            .ok_or_else(missing)
+    };
+    let z = header(crate::worker_app::CALLER_ZONE_HEADER)?;
+    if header("x-nacho-internal")? != "1"
+        || header(crate::worker_app::CALLER_SESSION_HEADER)? != format!("zone:{z}")
+    {
+        return Err(missing());
+    }
+    let body: Value =
+        serde_json::from_str(text).map_err(|e| KernelError::Serialization(e.to_string()))?;
+    let id = body["session_id"].as_str().ok_or_else(missing)?;
+    let target = turns::session_meta(&ctx.state.storage().sql(), id).ok_or_else(missing)?;
+    if body["zone_id"] != z
+        || ctx
+            .kernel
+            .call_service(
+                services::PERMISSIONS,
+                "evaluate",
+                Payload::json(
+                    &json!({"session_id":target.id,"target_zone_id":z,"spec_id":"channels.read"}),
+                )?,
+            )
+            .await?
+            .parse_json::<Value>()?["allowed"]
+            != true
+    {
+        return Err(missing());
+    }
+    ctx.kernel
+        .call_service(
+            services::ORCHESTRATION,
+            "_notify_channel_wake",
+            Payload::json(&body)?,
+        )
+        .await?;
+    Ok(json!({"ok":true}))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn thread_access(ctx: &InternalContext<'_>, req: &Request, path: &str, text: &str) -> bool {
+    let spec = match path {
+        "/internal/orchestration/archive" => "orchestration.archive",
+        "/internal/orchestration/send" => "orchestration.send",
+        "/internal/orchestration/read" | "/internal/orchestration/wait" => "orchestration.read",
+        _ => return false,
+    };
+    let Ok(body) = serde_json::from_str::<Value>(text) else {
+        return false;
+    };
+    let Some(target) = body["thread_id"]
+        .as_str()
+        .and_then(|id| turns::session_meta(&ctx.state.storage().sql(), id))
+    else {
+        return false;
+    };
+    crate::worker_app::inbound::allowed(ctx.state, ctx.env, req, &target.zone_id, spec).await
 }

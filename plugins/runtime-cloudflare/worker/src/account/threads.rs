@@ -165,7 +165,9 @@ impl Db {
             flag(&mut row, "archived");
             flag(&mut row, "deleted");
             let old: Thread = serde_json::from_value(row).map_err(|_| STORAGE)?;
-            if next.deleted && !has_meta{next.zone_id.clone_from(&old.zone_id)}
+            if next.deleted && body.is_none() {
+                next.zone_id.clone_from(&old.zone_id);
+            }
             if old.zone_id != next.zone_id {
                 return Err(INVALID);
             }
@@ -217,14 +219,23 @@ impl Db {
         Ok(())
     }
 
-    pub fn get_thread(&self, session_id: &str, zone: &str) -> Result<Value> {
+    pub(super) fn routing(&self, id: &str) -> Result<Value> {
+        let rows=self.rows("SELECT session_id,zone_id,parent_session_id,forked_from_seq,kind,title,runtime_id FROM threads WHERE session_id=? AND deleted=0",vec![id.into()])?;
+        let mut row = rows.into_iter().next().unwrap_or(Value::Null);
+        if row.is_object() {
+            row["deleted"] = json!(false);
+        }
+        Ok(json!({"thread":row}))
+    }
+
+    pub fn get_thread(&self, session_id: &str, allowed_zones: Option<&[String]>) -> Result<Value> {
         if !valid_key(session_id) {
             return Err(INVALID);
         }
         let Some(mut row) = self
             .rows(
-                "SELECT * FROM threads WHERE session_id=? AND deleted=0 AND (?='root' OR zone_id=?)",
-                vec![session_id.into(),zone.into(),zone.into()],
+                "SELECT * FROM threads WHERE session_id=? AND deleted=0 AND (? OR zone_id IN (SELECT value FROM json_each(?)))",
+                vec![session_id.into(),i32::from(allowed_zones.is_none()).into(),serde_json::json!(allowed_zones).to_string().into()],
             )?
             .pop()
         else {
@@ -240,10 +251,10 @@ impl Db {
         query: Option<&str>,
         limit: usize,
         include_subagents: bool,
-        zone: &str,
+        allowed_zones: Option<&[String]>,
     ) -> Result<Value> {
         let active: std::collections::BTreeSet<String> = self
-            .active_sessions(super::edge::now(), zone)?
+            .active_sessions(super::edge::now(), allowed_zones)?
             .into_iter()
             .collect();
         let needle = query
@@ -252,8 +263,8 @@ impl Db {
             .map(str::to_lowercase);
         let max = limit.clamp(1, nacho_orchestration::limits::LIST_THREADS_MAX_LIMIT);
         let rows = self.rows(
-            "SELECT * FROM threads WHERE deleted=0 AND (?='root' OR zone_id=?) ORDER BY updated_at_ms DESC",
-            vec![zone.into(),zone.into()],
+            "SELECT * FROM threads WHERE deleted=0 AND (? OR zone_id IN (SELECT value FROM json_each(?))) ORDER BY updated_at_ms DESC",
+            vec![i32::from(allowed_zones.is_none()).into(),serde_json::json!(allowed_zones).to_string().into()],
         )?;
         let mut threads = Vec::new();
         for mut row in rows {
@@ -291,7 +302,7 @@ impl Db {
         Ok(json!({ "threads": threads }))
     }
 
-    pub fn search(&self, input: &str, zone: &str) -> Result<Value> {
+    pub fn search(&self, input: &str, allowed_zones: Option<&[String]>) -> Result<Value> {
         let query = input
             .split(|c: char| !c.is_alphanumeric())
             .filter(|s| !s.is_empty())
@@ -306,8 +317,8 @@ impl Db {
             "SELECT t.zone_id,t.session_id,t.title,snippet(thread_fts,-1,'','','…',24) AS snippet,
             t.updated_at_ms,t.archived,t.project_id FROM thread_fts JOIN threads t
             ON t.rowid=thread_fts.rowid AND t.session_id=thread_fts.session_id
-            WHERE thread_fts MATCH ? AND t.deleted=0 AND (?='root' OR t.zone_id=?) ORDER BY rank,t.updated_at_ms DESC LIMIT 50",
-            vec![query.into(),zone.into(),zone.into()],
+            WHERE thread_fts MATCH ? AND t.deleted=0 AND (? OR t.zone_id IN (SELECT value FROM json_each(?))) ORDER BY rank,t.updated_at_ms DESC LIMIT 50",
+            vec![query.into(),i32::from(allowed_zones.is_none()).into(),serde_json::json!(allowed_zones).to_string().into()],
         )?;
         for item in &mut items {
             flag(item, "archived");

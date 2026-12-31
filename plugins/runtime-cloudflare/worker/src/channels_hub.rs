@@ -101,7 +101,7 @@ impl CfChannelWake {
         .await
     }
 }
-async fn post(
+pub(super) async fn post(
     env: &Env,
     target: &str,
     path: &str,
@@ -199,6 +199,9 @@ impl NachoSessionDo {
         let input: Value = read_json(req).await?;
         let z = verified_target(&input, &sid, &caller)?;
         self.initialize_hub(z)?;
+        if sid != "user" && !self.authorized_channel(req, &input, z).await {
+            return json_response(&json!({"code":"channel_not_found"}), 404);
+        }
         if let Some(owner) = input["owner"].as_str() {
             self.record_owner(&sid, owner, &input)?;
         }
@@ -215,6 +218,17 @@ impl NachoSessionDo {
             self.broadcast_channels(z.into());
         }
         payload_response(output)
+    }
+    async fn authorized_channel(&self, req: &Request, input: &Value, z: &str) -> bool {
+        let spec = nacho_contracts::channels::channel_permission(
+            input["method"].as_str().unwrap_or_default(),
+        );
+        inbound::allowed(&self.state, &self.env, req, z, spec).await
+            && (spec != "channels.dm"
+                || input["actor"]["caller"] != "orchestration"
+                || inbound::allowed(&self.state, &self.env, req, z, "orchestration.send").await)
+            && (input["actor"]["all"] != true
+                || inbound::allowed(&self.state, &self.env, req, z, "channels.mention_all").await)
     }
     fn record_owner(&self, sid: &str, owner: &str, input: &Value) -> Result<(), KernelError> {
         let sql = self.state.storage().sql();
@@ -236,7 +250,7 @@ fn verified_target<'a>(input: &'a Value, sid: &str, caller: &str) -> Result<&'a 
     let a = &input["actor"];
     let z = field(a, "target")?;
     let bound = if sid == "user" {
-        caller == "root"
+        input["owner"].is_null()
     } else if let Some(ext) = sid.strip_prefix("ext:") {
         ext.split_once(':')
             .is_some_and(|(bridge, user)| bridge == caller && caller != "root" && !user.is_empty())
@@ -244,11 +258,7 @@ fn verified_target<'a>(input: &'a Value, sid: &str, caller: &str) -> Result<&'a 
         let owner = field(input, "owner")?;
         sid == owner || sid.starts_with("sub-") || sid.starts_with("swarm-")
     };
-    if !bound
-        || a["id"] != sid
-        || a["zone"] != caller
-        || !nacho_contracts::channels::can_access_zone(caller, z)
-    {
+    if !bound || a["id"] != sid || a["zone"] != caller {
         return Err(missing());
     }
     Ok(z)

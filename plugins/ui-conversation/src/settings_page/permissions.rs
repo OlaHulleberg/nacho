@@ -1,8 +1,9 @@
 use super::*;
 
 use nacho_contracts::permissions::{
-    AllowlistValue, GetZoneGrantsRes, Grants, ListPermissionSpecsRes, PermissionEnforcement,
-    PermissionSpec, PermissionValue, ROOT_ZONE_ID, ZoneGrants, is_at_most,
+    ANY_SOURCE_ZONE, AllowlistValue, GetZoneGrantsRes, Grants, ListPermissionSpecsRes,
+    PermissionEnforcement, PermissionScope, PermissionSpec, PermissionValue, ROOT_ZONE_ID,
+    ZoneGrants, is_at_most, minimum_value,
 };
 const FEEDBACK: &str = "permission_feedback";
 
@@ -161,6 +162,7 @@ fn recovery(notice: Option<&Notice>) -> UiNode {
 }
 
 pub(crate) struct ZoneEditorCtx<'a> {
+    pub source_zone_id: Option<&'a str>,
     pub specs: &'a [PermissionSpec],
     pub zone: &'a ZoneGrants,
     pub parent_effective: Option<&'a Grants>,
@@ -183,11 +185,51 @@ async fn load(host: &impl Host, developer: bool) -> Option<UiNode> {
     )
     .await
     .ok()?;
-    Some(render_zone_editor(&ZoneEditorCtx {
+    let editor = render_zone_editor(&ZoneEditorCtx {
+        source_zone_id: None,
         specs: &specs.specs,
         zone: &res.zone,
         parent_effective: res.parent_effective.as_ref(),
-    }))
+    });
+    if developer {
+        return Some(editor);
+    }
+    let mut children = vec![editor];
+    if let Ok(all) = call_json::<_, _, nacho_contracts::permissions::ListZonesRes>(
+        host,
+        services::PERMISSIONS,
+        "list_zones",
+        &Value::Null,
+    )
+    .await
+    {
+        children.push(render_inbound_section(&res.zone, &all.zones, &specs.specs));
+    }
+    Some(UiNode::Column { gap: 12, children })
+}
+impl ZoneEditorCtx<'_> {
+    fn key(&self) -> String {
+        self.source_zone_id.map_or_else(
+            || self.zone.zone_id.clone(),
+            |src| format!("{}::from::{src}", self.zone.zone_id),
+        )
+    }
+    fn value(&self, s: &PermissionSpec) -> PermissionValue {
+        if let Some(src) = self.source_zone_id {
+            self.zone
+                .inbound_grants
+                .get(src)
+                .and_then(|g| g.get(&s.id))
+                .cloned()
+                .unwrap_or_else(|| minimum_value(s))
+        } else {
+            self.zone
+                .grants
+                .get(&s.id)
+                .unwrap_or(&s.default_value)
+                .clone()
+        }
+    }
 }
 pub(crate) fn render_zone_editor(ctx: &ZoneEditorCtx<'_>) -> UiNode {
     let mut children = Vec::new();
@@ -210,7 +252,7 @@ pub(crate) fn render_zone_editor(ctx: &ZoneEditorCtx<'_>) -> UiNode {
 }
 
 fn editor(ctx: &ZoneEditorCtx<'_>, spec: &PermissionSpec) -> UiNode {
-    let value = ctx.zone.grants.get(&spec.id).unwrap_or(&spec.default_value);
+    let value = &ctx.value(spec);
     let enforcement = match spec.enforcement {
         PermissionEnforcement::ToolGate => "Tool gate",
         PermissionEnforcement::Authority => "Authority",
@@ -230,11 +272,11 @@ fn editor(ctx: &ZoneEditorCtx<'_>, spec: &PermissionSpec) -> UiNode {
         rows.push(nodes::text(&spec.description, TextSize::Xs, UiTone::Muted))
     }
     match value {
-        PermissionValue::Bool(v) if !permitted(ctx, spec, &PermissionValue::Bool(!v)) => rows.push(
-            nodes::text("Capped by parent", TextSize::Xs, UiTone::Muted),
-        ),
+        PermissionValue::Bool(v) if !permitted(ctx, spec, &PermissionValue::Bool(!v)) => {
+            rows.push(nodes::text("Capped by parent", TextSize::Xs, UiTone::Muted))
+        }
         PermissionValue::Bool(v) => rows.push(UiNode::ToggleSwitch {
-            id: format!("permission-{}-{}", ctx.zone.zone_id, spec.id),
+            id: format!("permission-{}-{}", ctx.key(), spec.id),
             label: None,
             checked: *v,
             service: SERVICE.into(),
@@ -261,21 +303,25 @@ fn permitted(ctx: &ZoneEditorCtx<'_>, spec: &PermissionSpec, value: &PermissionV
 }
 
 fn grant(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) -> Value {
-    json!({"zone_id":ctx.zone.zone_id,"expected_revision":ctx.zone.revision,"spec_id":s.id,"value":v})
+    json!({"zone_id":ctx.zone.zone_id,"source_zone_id":ctx.source_zone_id,"expected_revision":ctx.zone.revision,"spec_id":s.id,"value":v})
 }
 
 fn choice(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, label: &str, v: PermissionValue) -> UiNode {
-    let selected = ctx.zone.grants.get(&s.id).unwrap_or(&s.default_value) == &v;
-    Action::new(&format!("grant-{}-{}-{label}", ctx.zone.zone_id,s.id), SERVICE, SET)
-        .label(label)
-        .variant(if selected {
-            ButtonVariant::Primary
-        } else {
-            ButtonVariant::Secondary
-        })
-        .disabled(selected || !permitted(ctx, s, &v))
-        .payload(grant(ctx, s, &v))
-        .build()
+    let selected = ctx.value(s) == v;
+    Action::new(
+        &format!("grant-{}-{}-{label}", ctx.key(), s.id),
+        SERVICE,
+        SET,
+    )
+    .label(label)
+    .variant(if selected {
+        ButtonVariant::Primary
+    } else {
+        ButtonVariant::Secondary
+    })
+    .disabled(selected || !permitted(ctx, s, &v))
+    .payload(grant(ctx, s, &v))
+    .build()
 }
 
 fn list_editor(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) -> Vec<UiNode> {
@@ -322,7 +368,7 @@ fn list_editor(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue)
 }
 
 fn add_item(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) -> UiNode {
-    let id = format!("add-item-{}-{}", ctx.zone.zone_id, s.id);
+    let id = format!("add-item-{}-{}", ctx.key(), s.id);
     let input = UiNode::TextInput {
         field_id: id.clone(),
         placeholder: "New item".into(),
@@ -336,7 +382,7 @@ fn add_item(ctx: &ZoneEditorCtx<'_>, s: &PermissionSpec, v: &PermissionValue) ->
     };
     let mut payload = grant(ctx, s, v);
     payload["add_field"] = json!(id);
-    let button = Action::new(&format!("add-{}-{}", ctx.zone.zone_id,s.id), SERVICE, SET)
+    let button = Action::new(&format!("add-{}-{}", ctx.key(), s.id), SERVICE, SET)
         .label("Add")
         .payload(payload)
         .fields(&[&id])
@@ -349,9 +395,14 @@ async fn change(host: &impl Host, request: UiActionReq) -> Result<UiActionRes, H
     let method = if payload["zone_action"] == "create" {
         let id = crate::state::payload_field(&payload, "new-zone-id").unwrap_or_default();
         let parent = crate::state::payload_field(&payload, "new-zone-parent")
-            .filter(|p| !p.is_empty()).unwrap_or_else(|| "root".into());
-        payload = json!({"zone_id":id,"label":id,"parent_zone_id":parent});
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| "root".into());
+        payload = json!({"zone_id":id,"label":id,"parent_zone_id":parent,"grant_parent_inbound":payload["grant_parent_inbound"]});
         "create_zone"
+    } else if payload["zone_action"] == "add_inbound" {
+        "add_inbound_zone"
+    } else if payload["zone_action"] == "remove_inbound" {
+        "remove_inbound_zone"
     } else if payload["zone_action"] == "rename" {
         let field = payload["label_field"].as_str().unwrap_or_default();
         payload["label"] = json!(crate::state::payload_field(&payload, field));
@@ -401,12 +452,7 @@ async fn zone_card(host: &impl Host) -> Option<UiNode> {
     } else {
         "Each zone is capped by its parent"
     };
-    let mut rows = vec![identity_row(
-        "layers",
-        "Zones",
-        subtitle,
-        Some(new_zone()),
-    )];
+    let mut rows = vec![identity_row("layers", "Zones", subtitle, Some(new_zone()))];
     for zone in res.zones.iter().filter(|z| z.zone_id != "root") {
         let Ok(data) = call_json::<_, _, GetZoneGrantsRes>(
             host,
@@ -418,7 +464,10 @@ async fn zone_card(host: &impl Host) -> Option<UiNode> {
         else {
             continue;
         };
-        let has_children = res.zones.iter().any(|z| z.parent_zone_id.as_ref() == Some(&zone.zone_id));
+        let has_children = res
+            .zones
+            .iter()
+            .any(|z| z.parent_zone_id.as_ref() == Some(&zone.zone_id));
         rows.push(identity_row(
             "layers",
             &zone.label,
@@ -426,10 +475,12 @@ async fn zone_card(host: &impl Host) -> Option<UiNode> {
             Some(zone_controls(&data.zone, has_children)),
         ));
         rows.push(render_zone_editor(&ZoneEditorCtx {
+            source_zone_id: None,
             specs: &specs.specs,
             zone: &data.zone,
             parent_effective: data.parent_effective.as_ref(),
         }));
+        rows.push(render_inbound_section(&data.zone, &res.zones, &specs.specs));
     }
     Some(nodes::boxed(settings_group_style(), rows))
 }
@@ -449,27 +500,139 @@ fn zone_input(id: &str, hint: &str, value: &str) -> UiNode {
 }
 
 fn new_zone() -> UiNode {
-    let create = Action::new("create-zone", SERVICE, SET)
-        .label("New zone")
-        .payload(json!({"zone_action":"create"}))
-        .fields(&["new-zone-id", "new-zone-parent"])
-        .build();
-    nodes::row(6, vec![zone_input("new-zone-id", "Zone ID", ""),
-        zone_input("new-zone-parent", "Parent", "root"), create])
+    let create = |grant: bool| {
+        Action::new(&format!("create-zone-{grant}"), SERVICE, SET)
+            .label(if grant {
+                "New zone"
+            } else {
+                "New isolated zone"
+            })
+            .payload(json!({"zone_action":"create","grant_parent_inbound":grant}))
+            .fields(&["new-zone-id", "new-zone-parent"])
+            .build()
+    };
+    nodes::row(
+        6,
+        vec![
+            zone_input("new-zone-id", "Zone ID", ""),
+            zone_input("new-zone-parent", "Parent", "root"),
+            create(true),
+            create(false),
+        ],
+    )
 }
 
 fn zone_controls(zone: &nacho_contracts::permissions::ZoneGrants, has_children: bool) -> UiNode {
     let field = format!("label-{}", zone.zone_id);
-    let mut controls = vec![zone_input(&field, "Label", &zone.label),
-        Action::new(&format!("rename-{}",zone.zone_id), SERVICE, SET)
+    let mut controls = vec![
+        zone_input(&field, "Label", &zone.label),
+        Action::new(&format!("rename-{}", zone.zone_id), SERVICE, SET)
             .label("Rename")
-            .payload(json!({"zone_action":"rename","zone_id":zone.zone_id,"label_field":field,
-                "expected_revision":zone.revision,"grants":zone.grants}))
-            .fields(&[&field]).build()];
+            .payload(
+                json!({"zone_action":"rename","zone_id":zone.zone_id,"label_field":field,
+                "expected_revision":zone.revision,"grants":zone.grants}),
+            )
+            .fields(&[&field])
+            .build(),
+    ];
     if !has_children {
-        controls.push(Action::new(&format!("delete-{}",zone.zone_id),SERVICE,SET)
-            .label("Delete").payload(json!({"zone_action":"delete","zone_id":zone.zone_id,
-                "expected_revision":zone.revision})).build());
+        controls.push(
+            Action::new(&format!("delete-{}", zone.zone_id), SERVICE, SET)
+                .label("Delete")
+                .payload(json!({"zone_action":"delete","zone_id":zone.zone_id,
+                "expected_revision":zone.revision}))
+                .build(),
+        );
     }
     nodes::row(6, controls)
+}
+
+fn render_inbound_section(
+    zone: &ZoneGrants,
+    all_zones: &[ZoneGrants],
+    specs: &[PermissionSpec],
+) -> UiNode {
+    let specs: Vec<_> = specs
+        .iter()
+        .filter(|s| s.scope == PermissionScope::CrossZone)
+        .cloned()
+        .collect();
+    let label = |src: &str| {
+        if src == ANY_SOURCE_ZONE {
+            "All zones (*)".to_string()
+        } else {
+            all_zones
+                .iter()
+                .find(|z| z.zone_id == src)
+                .map_or_else(|| src.to_owned(), |z| z.label.clone())
+        }
+    };
+    let mut children = vec![section_title(
+        "Inbound access from other zones",
+        &format!("Zones allowed to act inside {}", zone.label),
+    )];
+    for src in zone.inbound_grants.keys() {
+        let payload = json!({
+            "zone_action":"remove_inbound","zone_id":zone.zone_id,
+            "source_zone_id":src,"expected_revision":zone.revision
+        });
+        let remove = Action::new(&format!("remove-{}-from-{src}", zone.zone_id), SERVICE, SET)
+            .label("Remove")
+            .payload(payload)
+            .build();
+        children.push(nodes::row(
+            8,
+            vec![
+                nodes::bold(label(src), TextSize::Base, UiTone::Default),
+                remove,
+            ],
+        ));
+        children.push(render_zone_editor(&ZoneEditorCtx {
+            zone,
+            source_zone_id: Some(src),
+            specs: &specs,
+            parent_effective: None,
+        }));
+    }
+    let items = all_zones
+        .iter()
+        .map(|z| z.zone_id.as_str())
+        .chain([ANY_SOURCE_ZONE])
+        .filter(|src| *src != zone.zone_id && !zone.inbound_grants.contains_key(*src))
+        .map(|src| inbound_item(zone, src, label(src)))
+        .collect::<Vec<_>>();
+    if !items.is_empty() {
+        children.push(
+            nodes::Dropdown::new(
+                &format!("grant-inbound-{}", zone.zone_id),
+                "+ Grant access to zone",
+            )
+            .items(items)
+            .build(),
+        );
+    }
+    UiNode::Column { gap: 12, children }
+}
+fn inbound_item(zone: &ZoneGrants, src: &str, label: String) -> nacho_contracts::ui::DropdownItem {
+    nacho_contracts::ui::DropdownItem {
+        id: format!("grant-{}-from-{src}", zone.zone_id),
+        label,
+        subtitle: None,
+        icon: None,
+        badge: None,
+        group: None,
+        group_icon: None,
+        subgroup: None,
+        subgroup_icon: None,
+        detail: None,
+        divider: nacho_contracts::ui::MenuDivider::None,
+        active: false,
+        disabled: false,
+        tone: UiTone::Default,
+        service: SERVICE.into(),
+        plugin_id: ID.into(),
+        action_id: SET.into(),
+        payload: json!({"zone_id":zone.zone_id,"source_zone_id":src,"expected_revision":zone.revision,"zone_action":"add_inbound"}),
+        pin: None,
+    }
 }

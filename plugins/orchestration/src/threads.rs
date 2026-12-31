@@ -114,11 +114,8 @@ pub(crate) async fn launch_thread<H: Host>(
         None => "root".into(),
     };
     let target = request.zone_id.get_or_insert_with(|| caller.clone());
-    if caller != "root" && &caller != target {
-        return Err(HostError::new(
-            "zone_forbidden",
-            "Cannot launch across zones",
-        ));
+    if let Some(id) = request.caller_session_id.as_deref() {
+        authorize_zone(host, id, target, "orchestration.launch").await?;
     }
     let title = request.title.trim().to_owned();
     if title.is_empty() {
@@ -189,7 +186,10 @@ async fn launch_peer_thread<H: Host>(
     if let Some(result) = host.peer_launch_thread(peer_req).await {
         let launched = result?;
         let _ = host
-            .emit(topics::UI_UPDATED, json!({ "session_id": &launched.session.id }))
+            .emit(
+                topics::UI_UPDATED,
+                json!({ "session_id": &launched.session.id }),
+            )
             .await;
         return Ok(launched);
     }
@@ -305,14 +305,22 @@ async fn run_thread_turn<H: Host>(
     let source = runtime::TurnSource {
         channel_notice: request.channel_notice,
         automation: request.automation,
-        agent: agent_source(host, request.caller_session_id.as_deref(), &request.thread_id).await,
+        agent: agent_source(
+            host,
+            request.caller_session_id.as_deref(),
+            &request.thread_id,
+        )
+        .await,
     };
     let outcome =
         runtime::run_session_turn(host, &request.thread_id, request.message, resolved, source)
             .await;
     let turn = settle_thread_turn(host, &request.thread_id, outcome, revision).await?;
     let _ = host
-        .emit(topics::UI_UPDATED, json!({ "session_id": &request.thread_id }))
+        .emit(
+            topics::UI_UPDATED,
+            json!({ "session_id": &request.thread_id }),
+        )
         .await;
     Ok(turn_answer(host, &request.thread_id, &turn).await)
 }
@@ -494,20 +502,20 @@ pub(crate) async fn send_to_thread<H: Host>(
 ) -> Result<SendThreadRes, HostError> {
     let body = request.message.trim().to_owned();
     if body.is_empty() {
-        return Err(HostError::new("invalid_message", "message must not be empty"));
+        return Err(HostError::new(
+            "invalid_message",
+            "message must not be empty",
+        ));
     }
     if caller_session_id.is_some() || request.mode != ThreadSendMode::Auto {
         return queue_dm(host, &request.thread_id, &body, caller_session_id).await;
     }
     let local = lookup_local_session(host, &request.thread_id).await?;
     if local.is_none() && host.has_peer_threads() {
-        let fallback = runtime::resolve_target(
-            host,
-            caller_session_id.as_deref(),
-            TargetSpec::default(),
-        )
-        .await
-        .ok();
+        let fallback =
+            runtime::resolve_target(host, caller_session_id.as_deref(), TargetSpec::default())
+                .await
+                .ok();
         let peer_req = PeerSendReq {
             agent: agent_source(host, caller_session_id.as_deref(), &request.thread_id).await,
             automation: request.automation,
@@ -584,7 +592,9 @@ pub(crate) async fn wait_thread<H: Host>(
         .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
         .min(limits::WAIT_THREAD_MAX_MS);
     request.timeout_ms = Some(max_ms);
-    if lookup_local_session(host, &request.thread_id).await?.is_none()
+    if lookup_local_session(host, &request.thread_id)
+        .await?
+        .is_none()
         && let Some(result) = host.peer_wait_thread(request.clone()).await
     {
         return result;
@@ -667,7 +677,10 @@ fn dispatch_thread_message(host: &impl Host, turn: ExecuteThreadTurnReq) -> Resu
     ) {
         Ok(())
     } else {
-        Err(HostError::new("spawn_failed", "Could not schedule the thread turn"))
+        Err(HostError::new(
+            "spawn_failed",
+            "Could not schedule the thread turn",
+        ))
     }
 }
 
@@ -679,10 +692,16 @@ async fn resolve_thread_model<H: Host>(
 
     if let Some(notice) = &turn.channel_notice
         && matches!(notice.kind, ChannelKind::Swarm | ChannelKind::Direct)
-        && runtime::session_model_config(host, &turn.thread_id).await.is_none()
+        && runtime::session_model_config(host, &turn.thread_id)
+            .await
+            .is_none()
     {
         let profile = host
-            .call(services::SWARM, "_worker_target", json!({"session_id":turn.thread_id}))
+            .call(
+                services::SWARM,
+                "_worker_target",
+                json!({"session_id":turn.thread_id}),
+            )
             .await;
         match profile {
             Ok(profile) => return resolve_worker(host, &profile).await,
@@ -703,8 +722,12 @@ async fn resolve_thread_model<H: Host>(
 }
 
 fn not_swarm_worker(error: &HostError) -> bool {
-    matches!(error.code.as_str(), "swarm_not_found" | "unknown_service" | "service_not_found")
-        || error.message.contains(&format!("service '{}' not found", services::SWARM))
+    matches!(
+        error.code.as_str(),
+        "swarm_not_found" | "unknown_service" | "service_not_found"
+    ) || error
+        .message
+        .contains(&format!("service '{}' not found", services::SWARM))
 }
 
 async fn resolve_worker(
@@ -733,27 +756,53 @@ pub(crate) async fn zone(host: &impl Host, id: &str) -> Result<String, HostError
         .ok_or_else(|| HostError::new("thread_not_found", "Thread not found"))
 }
 
-pub(crate) async fn visible(host: &impl Host, caller: &str, target: &str) -> Result<(), HostError> {
-    let from = zone(host, caller).await?;
-    if from == "root" || host.has_peer_threads()
-        || lookup_local_session(host, target)
-            .await?
-            .is_some_and(|s| s.zone_id == from)
+pub(crate) async fn accessible(host: &impl Host, caller: &str) -> Result<Vec<String>, HostError> {
+    let res: nacho_contracts::permissions::AccessibleZonesRes = crate::host::call_json(
+        host,
+        services::PERMISSIONS,
+        "accessible_zones",
+        &json!({"session_id":caller,"spec_id":"orchestration.read"}),
+    )
+    .await?;
+    Ok(res.zones)
+}
+pub(crate) async fn authorize_zone(
+    host: &impl Host,
+    caller: &str,
+    target: &str,
+    spec: &str,
+) -> Result<(), HostError> {
+    let req = json!({"session_id":caller,"spec_id":spec,"target_zone_id":target});
+    if host
+        .call(services::PERMISSIONS, "evaluate", req)
+        .await
+        .is_ok_and(|v| v["allowed"] == true)
     {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(HostError::new("thread_not_found", "Thread not found"))
+    }
+}
+pub(crate) async fn visible_for(
+    host: &impl Host,
+    caller: &str,
+    target: &str,
+    spec: &str,
+) -> Result<(), HostError> {
+    if let Some(meta) = lookup_local_session(host, target).await? {
+        return authorize_zone(host, caller, &meta.zone_id, spec).await;
+    }
+    if let Some(target_zone) = host.peer_zone(target).await {
+        return authorize_zone(host, caller, &target_zone, spec).await;
     }
     Err(HostError::new("thread_not_found", "Thread not found"))
 }
-
 async fn check_launch(
     host: &impl Host,
     zone: &str,
     runtime: Option<&str>,
     project: Option<&str>,
 ) -> Result<(), HostError> {
-    if zone == "root" {
-        return Ok(());
-    }
     for (key, item) in [
         ("runtime.allow_local", None),
         ("workspaces.allowed_projects", project),

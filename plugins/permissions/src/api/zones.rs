@@ -29,32 +29,28 @@ pub(super) fn builtins() -> Vec<PermissionSpec> {
     vec![local, projects]
 }
 
-pub(super) async fn evaluation_zone(
+pub(super) async fn caller_zones(
     host: &impl Host,
     r: &EvaluatePermissionReq,
-) -> Result<String, HostError> {
-    let Some(id) = r.session_id.as_deref().filter(|s| !s.is_empty()) else {
-        return Ok(normalize(&r.zone_id).into());
+) -> Result<(String, String), HostError> {
+    let Some(id) = r.session_id.as_deref().filter(|id| !id.is_empty()) else {
+        let named = normalize(&r.zone_id).to_owned();
+        return Ok((named.clone(), named));
     };
-    zone_for_session(host, id).await
+    session_zones(host, id).await
 }
-
-pub(super) async fn zone_for_session(host: &impl Host, id: &str) -> Result<String, HostError> {
-    let res: GetSessionRes = decode(
-        host.call(services::SESSION, "get_session", json!({"id":id}))
-            .await?,
-    )?;
-    let session = res.session.ok_or_else(|| invalid("missing session"))?;
-    if let Some(z) = store::read(host, id).await?
-        && !z.named
-        && id != ROOT_ZONE_ID
+async fn session_zones(host: &impl Host, id: &str) -> Result<(String, String), HostError> {
+    let named = session_zone(host, id).await?;
+    let effective = if id != ROOT_ZONE_ID && store::read(host, id).await?.is_some_and(|z| !z.named)
     {
-        return Ok(id.into());
-    }
-    Ok(session.zone_id)
+        id.into()
+    } else {
+        named.clone()
+    };
+    Ok((named, effective))
 }
 
-async fn all(host: &impl Host) -> Result<Vec<ZoneGrants>, HostError> {
+pub(super) async fn all(host: &impl Host) -> Result<Vec<ZoneGrants>, HostError> {
     let data: KvListRes = decode(
         host.call(
             services::STORAGE,
@@ -124,6 +120,7 @@ pub(super) async fn create(host: &impl Host, r: CreateZoneReq) -> Result<Value, 
     }
     let mut zone = ZoneGrants {
         named: true,
+        inbound_grants: Default::default(),
         label: r.label,
         zone_id: r.zone_id,
         parent_zone_id: Some(normalize(&r.parent_zone_id).into()),
@@ -131,6 +128,9 @@ pub(super) async fn create(host: &impl Host, r: CreateZoneReq) -> Result<Value, 
         revision: 0,
     };
     validate(host, &zone).await?;
+    if r.grant_parent_inbound {
+        inbound::seed(&mut zone, &active(host).await?);
+    }
     save(host, &mut zone, None).await?;
     encode(&zone)
 }
@@ -179,6 +179,7 @@ pub(super) async fn delete(host: &impl Host, r: DeleteZoneReq) -> Result<Value, 
         ));
     }
     let previous = existing(host, &id, r.expected_revision).await?;
+    inbound::scrub(host, &id).await?;
     let mut tombstone = ZoneGrants {
         named: false,
         parent_zone_id: None,
@@ -206,12 +207,24 @@ pub(super) async fn parent(
     child: &str,
 ) -> Result<String, HostError> {
     let from = session_zone(host, parent).await?;
-    let to = session_zone(host, child).await?;
-    if from != to {
-        if from != ROOT_ZONE_ID {
+    let res: GetSessionRes = decode(
+        host.call(services::SESSION, "get_session", json!({"id":child}))
+            .await?,
+    )?;
+    let child = res.session.ok_or_else(|| invalid("Unknown session"))?;
+    if from != child.zone_id {
+        if child.is_subagent()
+            || !evaluate(
+                host,
+                decode(json!({"session_id":parent,"target_zone_id":child.zone_id,"spec_id":"orchestration.launch"}))?,
+                None,
+            )
+            .await?
+            .allowed
+        {
             return Err(invalid("zone_forbidden"));
         }
-        return Ok(to);
+        return Ok(child.zone_id);
     }
     if store::read(host, parent).await?.is_some_and(|z| !z.named) {
         return Ok(parent.into());
@@ -219,30 +232,11 @@ pub(super) async fn parent(
     Ok(from)
 }
 
-fn minimum(s: &PermissionSpec) -> PermissionValue {
-    match s.kind {
-        PermissionKind::Bool => PermissionValue::Bool(false),
-        PermissionKind::Enum => PermissionValue::Enum(
-            s.options
-                .first()
-                .map(|v| v.value.clone())
-                .unwrap_or_default(),
-        ),
-        PermissionKind::Allowlist => {
-            PermissionValue::Allowlist(AllowlistValue::List(Default::default()))
-        }
-        PermissionKind::Denylist => s
-            .isolated_default
-            .clone()
-            .unwrap_or_else(|| s.default_value.clone()),
-    }
-}
-
 pub(super) fn denied(s: &PermissionSpec) -> EvaluatePermissionRes {
     EvaluatePermissionRes {
         allowed: false,
         requires_approval: false,
-        effective: Some(minimum(s)),
+        effective: Some(minimum_value(s)),
         enforcement: Some(s.enforcement),
         revision: 0,
         reason: Some("unknown_zone".into()),
@@ -260,7 +254,10 @@ pub(super) async fn effective(
             revision: data.zone.revision,
         }),
         Err(_) if normalize(&req.zone_id) != ROOT_ZONE_ID => Ok(EffectiveGrantsRes {
-            grants: specs.iter().map(|s| (s.id.clone(), minimum(s))).collect(),
+            grants: specs
+                .iter()
+                .map(|s| (s.id.clone(), minimum_value(s)))
+                .collect(),
             revision: 0,
         }),
         Err(e) => Err(e),
@@ -269,7 +266,7 @@ pub(super) async fn effective(
 
 pub(super) async fn get(host: &impl Host, input: Value) -> Result<Value, HostError> {
     let id = if let Some(session) = input["session_id"].as_str().filter(|v| !v.is_empty()) {
-        zone_for_session(host, session).await?
+        session_zones(host, session).await?.1
     } else {
         decode::<GetZoneGrantsReq>(input)?.zone_id
     };
