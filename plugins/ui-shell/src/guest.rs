@@ -89,8 +89,22 @@ impl ShellPlugin {
         Ok(legacy_slots)
     }
 
+    fn reset_journal(&self, host: &WasmHost) -> Result<(), PluginError> {
+        let prev_epoch = poll_once(load_journal(host))?.map_or(0, |j| j.epoch);
+        let journal = SyncJournal::reset(prev_epoch);
+        self.lock_cache().mark_all_dirty();
+        {
+            let mut sync = self.lock_sync();
+            sync.cursor = SyncCursor {
+                epoch: journal.epoch,
+                seq: journal.seq,
+            };
+        }
+        poll_once(save_journal(host, &journal))?;
+        Ok(())
+    }
+
     fn render_window(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
-        self.sync_from_storage(host)?;
         let req = if input.body.is_empty() {
             UiRenderReq::default()
         } else {
@@ -98,6 +112,12 @@ impl ShellPlugin {
                 .parse_json::<Option<UiRenderReq>>()?
                 .unwrap_or_default()
         };
+        if req.bypass_cache {
+            let cache = Mutex::new(SlotCache::new());
+            let surface = poll_once(render::window(host, &cache, req))?.map_err(plugin_error)?;
+            return Payload::json(&surface);
+        }
+        self.sync_from_storage(host)?;
         let surface = poll_once(render::window(host, &self.cache, req))?.map_err(plugin_error)?;
         Payload::json(&surface)
     }
@@ -202,17 +222,7 @@ impl NachoPlugin for ShellPlugin {
             let _ = ctx.subscribe(topic)?;
         }
         let host = WasmHost { ctx };
-        let prev_epoch = poll_once(load_journal(&host))?.map_or(0, |j| j.epoch);
-        let journal = SyncJournal::reset(prev_epoch);
-        self.lock_cache().mark_all_dirty();
-        {
-            let mut sync = self.lock_sync();
-            sync.cursor = SyncCursor {
-                epoch: journal.epoch,
-                seq: journal.seq,
-            };
-        }
-        poll_once(save_journal(&host, &journal))?;
+        self.reset_journal(&host)?;
         poll_once(api::mount(&host, true))?.map_err(plugin_error)
     }
 
@@ -249,14 +259,18 @@ impl NachoPlugin for ShellPlugin {
             return self.list_extensions_cached(&host);
         }
         let value = request_json(&input)?;
-        let output =
+        let outcome =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
-        if service == SERVICE && method == "ui_action" {
-            self.record_op(&host, SyncOp::AllSlots)?;
-        } else if service == SERVICE && method != "get_state" {
-            self.record_op(&host, SyncOp::All)?;
+        match outcome.invalidation {
+            api::Invalidation::AllSlots => {
+                self.record_op(&host, SyncOp::AllSlots)?;
+            }
+            api::Invalidation::All => {
+                self.reset_journal(&host)?;
+            }
+            api::Invalidation::None => {}
         }
-        Payload::json(&output)
+        Payload::json(&outcome.value)
     }
 }
 

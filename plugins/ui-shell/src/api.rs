@@ -80,50 +80,99 @@ fn shortcut(chord: &str, action: &str, payload: Value) -> UiKeybinding {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Invalidation {
+    None,
+    AllSlots,
+    All,
+}
+
+pub(crate) struct DispatchOutcome {
+    pub(crate) value: Value,
+    pub(crate) invalidation: Invalidation,
+}
+
+fn structural(changed: bool) -> DispatchOutcome {
+    DispatchOutcome {
+        value: Value::Null,
+        invalidation: if changed {
+            Invalidation::All
+        } else {
+            Invalidation::None
+        },
+    }
+}
+
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
     service: &str,
     method: &str,
     input: Value,
-) -> Result<Value, HostError> {
+) -> Result<DispatchOutcome, HostError> {
     if service != SERVICE {
         return Err(unknown(service, method));
     }
     match method {
         "render_ui" => {
             let req = decode::<Option<UiRenderReq>>(input)?.unwrap_or_default();
-            encode(&render::window(host, &Mutex::new(SlotCache::new()), req).await?)
+            Ok(read_only(encode(
+                &render::window(host, &Mutex::new(SlotCache::new()), req).await?,
+            )?))
         }
-        "ui_action" => ui_action(host, decode(input)?).await,
-        "get_state" => encode(&state::load(host).await?),
+        "ui_action" => Ok(DispatchOutcome {
+            value: ui_action(host, decode(input)?).await?,
+            invalidation: Invalidation::AllSlots,
+        }),
+        "get_state" => Ok(read_only(encode(&state::load(host).await?)?)),
+        "list_extensions" => Ok(read_only(encode(&extensions::list_extensions(host).await?)?)),
+        "render_slot" => {
+            let cache = Mutex::new(SlotCache::new());
+            Ok(read_only(encode(
+                &render::single_slot(host, &cache, decode(input)?).await?,
+            )?))
+        }
+        _ => dispatch_extension(host, service, method, input).await,
+    }
+}
+
+fn read_only(value: Value) -> DispatchOutcome {
+    DispatchOutcome {
+        value,
+        invalidation: Invalidation::None,
+    }
+}
+
+async fn dispatch_extension<H: Host>(
+    host: &H,
+    service: &str,
+    method: &str,
+    input: Value,
+) -> Result<DispatchOutcome, HostError> {
+    let changed = match method {
         "register_slot_provider" => {
             let item: SlotProvider = decode(input)?;
-            extensions::put_record(host, NS_SLOT_PROVIDERS, &item.id, &item).await
+            extensions::put_record(host, NS_SLOT_PROVIDERS, &item.id, &item).await?
         }
         "register_slot_surface" => {
             let item: SlotSurface = decode(input)?;
-            extensions::put_record(host, NS_SLOT_SURFACES, &item.id, &item).await
+            extensions::put_record(host, NS_SLOT_SURFACES, &item.id, &item).await?
         }
         "register_view" => {
             let item: ViewExtension = decode(input)?;
-            extensions::put_record(host, NS_VIEWS, &item.id, &item).await
+            extensions::put_record(host, NS_VIEWS, &item.id, &item).await?
         }
         "register_settings_section" => {
             let item: SettingsSectionExtension = decode(input)?;
-            extensions::put_record(host, NS_SETTINGS, &item.id, &item).await
+            extensions::put_record(host, NS_SETTINGS, &item.id, &item).await?
         }
         "register_drawer_tab" => {
             let item: DrawerTabExtension = decode(input)?;
-            extensions::put_record(host, NS_DRAWERS, &item.id, &item).await
+            extensions::put_record(host, NS_DRAWERS, &item.id, &item).await?
         }
-        "unregister_plugin" => extensions::unregister_plugin(host, decode(input)?).await,
-        "list_extensions" => encode(&extensions::list_extensions(host).await?),
-        "render_slot" => {
-            let cache = Mutex::new(SlotCache::new());
-            encode(&render::single_slot(host, &cache, decode(input)?).await?)
-        }
-        _ => Err(unknown(service, method)),
-    }
+        "unregister_plugin" => extensions::unregister_plugin(host, decode(input)?).await?,
+        _ => return Err(unknown(service, method)),
+    };
+    Ok(structural(changed))
 }
 
 async fn ui_action<H: Host>(

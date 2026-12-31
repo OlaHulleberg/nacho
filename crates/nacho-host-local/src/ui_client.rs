@@ -10,6 +10,7 @@ pub(crate) fn update_request(since_version: Option<u64>) -> UiUpdateReq {
     UiUpdateReq {
         since_version,
         include_surfaces: Some(false),
+        bypass_cache: false,
     }
 }
 

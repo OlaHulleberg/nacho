@@ -112,11 +112,25 @@ pub(crate) fn is_stream_op(op: &SyncOp) -> bool {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn now_epoch_us() -> u64 {
+    0
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
+fn now_epoch_us() -> u64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
 #[cfg_attr(not(all(target_arch = "wasm32", target_os = "wasi")), allow(dead_code))]
 impl SyncJournal {
     pub(crate) fn reset(prev_epoch: u64) -> Self {
         Self {
-            epoch: prev_epoch.wrapping_add(1).max(1),
+            epoch: now_epoch_us().max(prev_epoch.wrapping_add(1)).max(1),
             seq: 1,
             full_slots_seq: 1,
             full_meta_seq: 1,

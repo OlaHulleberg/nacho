@@ -61,6 +61,8 @@ pub struct UiUpdateReq {
     pub since_version: Option<u64>,
     #[serde(default)]
     pub include_surfaces: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

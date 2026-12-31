@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use nacho_contracts::protocol::ParallelCall;
 use nacho_contracts::services;
-use nacho_contracts::storage::{KvDeleteReq, KvListReq, KvListRes, KvPutReq};
+use nacho_contracts::storage::{KvDeleteReq, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq};
 use nacho_contracts::topics;
 use nacho_contracts::ui::{UiClientContext, UiClientRequest, UiNode, UiSurface};
 use serde::de::DeserializeOwned;
@@ -127,6 +127,8 @@ pub(crate) struct UnregisterReq {
 #[derive(Deserialize)]
 struct KernelStatusRes {
     plugins: Vec<PluginStatusEntry>,
+    #[serde(default)]
+    active_services: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -135,56 +137,84 @@ struct PluginStatusEntry {
     state: Value,
 }
 
+struct ActiveKernel {
+    plugins: BTreeSet<String>,
+    services: BTreeSet<String>,
+}
+
+impl ActiveKernel {
+    fn has_provider(&self, provider: &SlotProvider) -> bool {
+        self.plugins.contains(&provider.plugin_id)
+            && (self.services.is_empty() || self.services.contains(&provider.service))
+    }
+}
+
 pub(crate) async fn put_record<H, T>(
     host: &H,
     namespace: &str,
     key: &str,
     value: &T,
-) -> Result<Value, HostError>
+) -> Result<bool, HostError>
 where
     H: Host,
     T: Serialize,
 {
+    let encoded = encode(value)?;
+    let existing = get_value(host, namespace, key).await?;
+    if existing.as_ref() == Some(&encoded) {
+        return Ok(false);
+    }
     let request = KvPutReq {
         namespace: namespace.to_owned(),
         key: key.to_owned(),
-        value: encode(value)?,
+        value: encoded,
     };
     call_void(host, services::STORAGE, "kv_put", &request).await?;
     emit_extensions_updated(host).await?;
-    Ok(Value::Null)
+    Ok(true)
 }
 
 pub(crate) async fn unregister_plugin<H: Host>(
     host: &H,
     request: UnregisterReq,
-) -> Result<Value, HostError> {
-    delete_by_plugin::<_, SlotProvider>(host, NS_SLOT_PROVIDERS, &request.plugin_id, |x| {
-        (&x.id, &x.plugin_id)
-    })
-    .await?;
-    delete_by_plugin::<_, SlotSurface>(host, NS_SLOT_SURFACES, &request.plugin_id, |x| {
-        (&x.id, &x.plugin_id)
-    })
-    .await?;
+) -> Result<bool, HostError> {
+    let removed_providers =
+        delete_by_plugin::<_, SlotProvider>(host, NS_SLOT_PROVIDERS, &request.plugin_id, |x| {
+            (&x.id, &x.plugin_id)
+        })
+        .await?;
+    let removed_surfaces =
+        delete_by_plugin::<_, SlotSurface>(host, NS_SLOT_SURFACES, &request.plugin_id, |x| {
+            (&x.id, &x.plugin_id)
+        })
+        .await?;
     let removed_views =
         delete_by_plugin::<_, ViewExtension>(host, NS_VIEWS, &request.plugin_id, |x| {
             (&x.id, &x.plugin_id)
         })
         .await?;
-    delete_by_plugin::<_, SettingsSectionExtension>(host, NS_SETTINGS, &request.plugin_id, |x| {
-        (&x.id, &x.plugin_id)
-    })
-    .await?;
-    delete_by_plugin::<_, DrawerTabExtension>(host, NS_DRAWERS, &request.plugin_id, |x| {
-        (&x.id, &x.plugin_id)
-    })
-    .await?;
+    let removed_settings =
+        delete_by_plugin::<_, SettingsSectionExtension>(host, NS_SETTINGS, &request.plugin_id, |x| {
+            (&x.id, &x.plugin_id)
+        })
+        .await?;
+    let removed_drawers =
+        delete_by_plugin::<_, DrawerTabExtension>(host, NS_DRAWERS, &request.plugin_id, |x| {
+            (&x.id, &x.plugin_id)
+        })
+        .await?;
+    let changed = !(removed_providers.is_empty()
+        && removed_surfaces.is_empty()
+        && removed_views.is_empty()
+        && removed_settings.is_empty()
+        && removed_drawers.is_empty());
     if !removed_views.is_empty() {
         state::forget_views(host, &removed_views).await?;
     }
-    emit_extensions_updated(host).await?;
-    Ok(Value::Null)
+    if changed {
+        emit_extensions_updated(host).await?;
+    }
+    Ok(changed)
 }
 
 async fn emit_extensions_updated<H: Host>(host: &H) -> Result<(), HostError> {
@@ -196,7 +226,7 @@ pub(crate) async fn list_extensions<H: Host>(host: &H) -> Result<ListExtensionsR
     let (((active, views), (settings, drawers)), (providers, surfaces)) = join2(
         join2(
             join2(
-                active_plugins(host),
+                active_kernel(host),
                 list_records::<_, ViewExtension>(host, NS_VIEWS),
             ),
             join2(
@@ -217,11 +247,11 @@ pub(crate) async fn list_extensions<H: Host>(host: &H) -> Result<ListExtensionsR
     let mut surfaces = surfaces?;
 
     if let Some(active) = active {
-        views.retain(|x| active.contains(&x.plugin_id));
-        settings.retain(|x| active.contains(&x.plugin_id));
-        drawers.retain(|x| active.contains(&x.plugin_id));
-        providers.retain(|x| active.contains(&x.plugin_id));
-        surfaces.retain(|x| active.contains(&x.plugin_id));
+        views.retain(|x| active.plugins.contains(&x.plugin_id));
+        settings.retain(|x| active.plugins.contains(&x.plugin_id));
+        drawers.retain(|x| active.plugins.contains(&x.plugin_id));
+        providers.retain(|x| active.has_provider(x));
+        surfaces.retain(|x| active.plugins.contains(&x.plugin_id));
     }
 
     let replaced_settings: BTreeSet<String> = settings
@@ -267,7 +297,7 @@ pub(crate) struct CachedSlotMeta {
 pub(crate) async fn load_slot_meta<H: Host>(host: &H) -> Result<CachedSlotMeta, HostError> {
     let ((active, views), (providers, surfaces)) = join2(
         join2(
-            active_plugins(host),
+            active_kernel(host),
             list_records::<_, ViewExtension>(host, NS_VIEWS),
         ),
         join2(
@@ -280,9 +310,9 @@ pub(crate) async fn load_slot_meta<H: Host>(host: &H) -> Result<CachedSlotMeta, 
     let mut providers = providers?;
     let mut surfaces = surfaces?;
     if let Some(active) = active {
-        views.retain(|x| active.contains(&x.plugin_id));
-        providers.retain(|x| active.contains(&x.plugin_id));
-        surfaces.retain(|x| active.contains(&x.plugin_id));
+        views.retain(|x| active.plugins.contains(&x.plugin_id));
+        providers.retain(|x| active.has_provider(x));
+        surfaces.retain(|x| active.plugins.contains(&x.plugin_id));
     }
     views.sort_by(|a, b| order_ext(a.order, &a.id, b.order, &b.id));
     providers.sort_by(|a, b| order_ext(a.priority, &a.id, b.priority, &b.id));
@@ -392,7 +422,11 @@ fn decode_slot_surface<H: Host>(
     provider: &SlotProvider,
     result: Result<Box<RawValue>, String>,
 ) -> Result<Option<UiSurface>, ()> {
-    let raw = result.map_err(|_| ())?;
+    let raw = match result {
+        Ok(raw) => raw,
+        Err(error) if is_absent_provider_error(&error) => return Ok(None),
+        Err(_) => return Err(()),
+    };
     serde_json::from_str(raw.get()).map_err(|error| {
         host.log(
             "warn",
@@ -404,6 +438,10 @@ fn decode_slot_surface<H: Host>(
     })
 }
 
+fn is_absent_provider_error(error: &str) -> bool {
+    error.contains("[unknown_method]") || error.contains("not found")
+}
+
 async fn invoke_slot_providers_sequential<H: Host>(
     host: &H,
     providers: &[&SlotProvider],
@@ -412,17 +450,25 @@ async fn invoke_slot_providers_sequential<H: Host>(
     let mut out = Vec::with_capacity(providers.len());
     for (provider, call) in providers.iter().zip(calls) {
         let result = call_json(host, &call.service, &call.method, &call.input).await;
-        out.push(result.map_err(|error| {
-            if error.code == "deserialize" {
-                host.log(
-                    "warn",
-                    &format!(
-                        "ui-shell failed to decode slot '{}' from plugin '{}': {}",
-                        provider.slot, provider.plugin_id, error.message
-                    ),
-                );
+        let mapped = match result {
+            Ok(surface) => Ok(surface),
+            Err(error) if matches!(error.code.as_str(), "unknown_method" | "service_not_found") => {
+                Ok(None)
             }
-        }));
+            Err(error) => {
+                if error.code == "deserialize" {
+                    host.log(
+                        "warn",
+                        &format!(
+                            "ui-shell failed to decode slot '{}' from plugin '{}': {}",
+                            provider.slot, provider.plugin_id, error.message
+                        ),
+                    );
+                }
+                Err(())
+            }
+        };
+        out.push(mapped);
     }
     out
 }
@@ -433,19 +479,32 @@ fn order_ext(left_ord: i32, left_id: &str, right_ord: i32, right_id: &str) -> Or
         .then_with(|| left_id.cmp(right_id))
 }
 
-async fn active_plugins<H: Host>(host: &H) -> Option<BTreeSet<String>> {
+async fn active_kernel<H: Host>(host: &H) -> Option<ActiveKernel> {
     let parsed: KernelStatusRes =
         call_json(host, services::KERNEL_CONTROL, "status", &Value::Null)
             .await
             .ok()?;
-    Some(
-        parsed
-            .plugins
-            .into_iter()
-            .filter(|entry| entry.state.as_str() == Some("Active"))
-            .map(|entry| entry.id)
-            .collect(),
-    )
+    let plugins = parsed
+        .plugins
+        .into_iter()
+        .filter(|entry| entry.state.as_str() == Some("Active"))
+        .map(|entry| entry.id)
+        .collect();
+    let services = parsed.active_services.into_iter().collect();
+    Some(ActiveKernel { plugins, services })
+}
+
+async fn get_value<H: Host>(
+    host: &H,
+    namespace: &str,
+    key: &str,
+) -> Result<Option<Value>, HostError> {
+    let request = KvGetReq {
+        namespace: namespace.to_owned(),
+        key: key.to_owned(),
+    };
+    let response: KvGetRes = call_json(host, services::STORAGE, "kv_get", &request).await?;
+    Ok(response.value)
 }
 
 async fn list_records<H, T>(host: &H, namespace: &str) -> Result<Vec<T>, HostError>

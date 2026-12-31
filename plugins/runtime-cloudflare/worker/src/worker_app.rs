@@ -1067,6 +1067,7 @@ impl NachoSessionDo {
             nacho_contracts::ui::UiUpdateReq {
                 since_version: (since > 0).then_some(since),
                 include_surfaces: Some(false),
+                bypass_cache: false,
             },
         )?;
         let output = kernel

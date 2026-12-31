@@ -11,118 +11,154 @@ use crate::host::{Host, HostError, decode, encode};
 use crate::snapshot;
 use crate::store;
 
+pub(crate) struct DispatchOutcome {
+    pub(crate) value: Value,
+    pub(crate) changed: bool,
+}
+
+fn mutation(changed: bool) -> DispatchOutcome {
+    DispatchOutcome {
+        value: Value::Null,
+        changed,
+    }
+}
+
 pub(crate) async fn dispatch<H: Host>(
     host: &H,
     service: &str,
     method: &str,
     input: Value,
-) -> Result<Value, HostError> {
+) -> Result<DispatchOutcome, HostError> {
     if service != services::UI {
         return Err(unknown(service, method));
     }
     match method {
-        "register_surface" => register_surface(host, decode(input)?).await,
-        "register_provider" => register_provider(host, decode(input)?).await,
-        "set_theme_patch" => set_theme_patch(host, decode(input)?).await,
-        "set_layout_patch" => set_layout_patch(host, decode(input)?).await,
-        "register_keybindings" => register_keybindings(host, decode(input)?).await,
-        "unregister_plugin" => unregister_plugin(host, decode(input)?).await,
-        "get_snapshot" => get_snapshot(host, query(input)?).await,
-        "get_update" => get_update(host, query(input)?).await,
-        "dispatch_action" => dispatch_action(host, decode(input)?).await,
+        "register_surface" => Ok(mutation(register_surface(host, decode(input)?).await?)),
+        "register_provider" => Ok(mutation(register_provider(host, decode(input)?).await?)),
+        "set_theme_patch" => Ok(mutation(set_theme_patch(host, decode(input)?).await?)),
+        "set_layout_patch" => Ok(mutation(set_layout_patch(host, decode(input)?).await?)),
+        "register_keybindings" => Ok(mutation(register_keybindings(host, decode(input)?).await?)),
+        "unregister_plugin" => Ok(mutation(unregister_plugin(host, decode(input)?).await?)),
+        "get_snapshot" => Ok(DispatchOutcome {
+            value: get_snapshot(host, query(input)?).await?,
+            changed: false,
+        }),
+        "get_update" => Ok(DispatchOutcome {
+            value: get_update(host, query(input)?).await?,
+            changed: false,
+        }),
+        "dispatch_action" => Ok(DispatchOutcome {
+            value: dispatch_action(host, decode(input)?).await?,
+            changed: true,
+        }),
         _ => Err(unknown(service, method)),
     }
 }
 
-async fn register_surface<H: Host>(host: &H, surface: UiSurface) -> Result<Value, HostError> {
-    store::put(host, store::SURFACES, &surface.id, &surface).await?;
+async fn register_surface<H: Host>(host: &H, surface: UiSurface) -> Result<bool, HostError> {
+    if !store::put_if_changed(host, store::SURFACES, &surface.id, &surface).await? {
+        return Ok(false);
+    }
     emit_updated(
         host,
         json!({ "kind": "surface", "plugin_id": surface.plugin_id }),
     )
     .await?;
-    Ok(Value::Null)
+    Ok(true)
 }
 
 async fn register_provider<H: Host>(
     host: &H,
     provider: RegisterUiProviderReq,
-) -> Result<Value, HostError> {
-    store::put(host, store::PROVIDERS, &provider.id, &provider).await?;
+) -> Result<bool, HostError> {
+    if !store::put_if_changed(host, store::PROVIDERS, &provider.id, &provider).await? {
+        return Ok(false);
+    }
     emit_updated(
         host,
         json!({ "kind": "provider", "plugin_id": provider.plugin_id }),
     )
     .await?;
-    Ok(Value::Null)
+    Ok(true)
 }
 
-async fn set_theme_patch<H: Host>(host: &H, request: SetThemePatchReq) -> Result<Value, HostError> {
-    store::put(host, store::THEMES, &request.plugin_id, &request).await?;
+async fn set_theme_patch<H: Host>(host: &H, request: SetThemePatchReq) -> Result<bool, HostError> {
+    if !store::put_if_changed(host, store::THEMES, &request.plugin_id, &request).await? {
+        return Ok(false);
+    }
     emit_updated(
         host,
         json!({ "kind": "theme", "plugin_id": request.plugin_id }),
     )
     .await?;
-    Ok(Value::Null)
+    Ok(true)
 }
 
 async fn set_layout_patch<H: Host>(
     host: &H,
     request: SetLayoutPatchReq,
-) -> Result<Value, HostError> {
-    store::put(host, store::LAYOUTS, &request.plugin_id, &request).await?;
+) -> Result<bool, HostError> {
+    if !store::put_if_changed(host, store::LAYOUTS, &request.plugin_id, &request).await? {
+        return Ok(false);
+    }
     emit_updated(
         host,
         json!({ "kind": "layout", "plugin_id": request.plugin_id }),
     )
     .await?;
-    Ok(Value::Null)
+    Ok(true)
 }
 
 async fn register_keybindings<H: Host>(
     host: &H,
     mut request: RegisterKeybindingsReq,
-) -> Result<Value, HostError> {
+) -> Result<bool, HostError> {
     for binding in &mut request.bindings {
         if binding.plugin_id.is_empty() {
             binding.plugin_id = request.plugin_id.clone();
         }
     }
-    store::put(host, store::KEYBINDINGS, &request.plugin_id, &request).await?;
+    if !store::put_if_changed(host, store::KEYBINDINGS, &request.plugin_id, &request).await? {
+        return Ok(false);
+    }
     emit_updated(
         host,
         json!({ "kind": "keybindings", "plugin_id": request.plugin_id }),
     )
     .await?;
-    Ok(Value::Null)
+    Ok(true)
 }
 
 async fn unregister_plugin<H: Host>(
     host: &H,
     request: UnregisterPluginUiReq,
-) -> Result<Value, HostError> {
+) -> Result<bool, HostError> {
+    let mut changed = false;
     let surfaces: Vec<UiSurface> = store::list(host, store::SURFACES).await?;
     for surface in surfaces {
         if surface.plugin_id == request.plugin_id {
             store::delete(host, store::SURFACES, &surface.id).await?;
+            changed = true;
         }
     }
     let providers: Vec<RegisterUiProviderReq> = store::list(host, store::PROVIDERS).await?;
     for provider in providers {
         if provider.plugin_id == request.plugin_id {
             store::delete(host, store::PROVIDERS, &provider.id).await?;
+            changed = true;
         }
     }
-    store::delete(host, store::THEMES, &request.plugin_id).await?;
-    store::delete(host, store::LAYOUTS, &request.plugin_id).await?;
-    store::delete(host, store::KEYBINDINGS, &request.plugin_id).await?;
-    emit_updated(
-        host,
-        json!({ "kind": "unregister", "plugin_id": request.plugin_id }),
-    )
-    .await?;
-    Ok(Value::Null)
+    changed |= store::delete_if_present(host, store::THEMES, &request.plugin_id).await?;
+    changed |= store::delete_if_present(host, store::LAYOUTS, &request.plugin_id).await?;
+    changed |= store::delete_if_present(host, store::KEYBINDINGS, &request.plugin_id).await?;
+    if changed {
+        emit_updated(
+            host,
+            json!({ "kind": "unregister", "plugin_id": request.plugin_id }),
+        )
+        .await?;
+    }
+    Ok(changed)
 }
 
 pub(crate) fn query(input: Value) -> Result<UiClientRequest<UiUpdateReq>, HostError> {
@@ -134,7 +170,15 @@ async fn get_snapshot<H: Host>(
     query: UiClientRequest<UiUpdateReq>,
 ) -> Result<Value, HostError> {
     let include_surfaces = query.request.include_surfaces.unwrap_or(true);
-    encode(&snapshot::build(host, include_surfaces, query.client_context).await?)
+    encode(
+        &snapshot::build_with_options(
+            host,
+            include_surfaces,
+            query.client_context,
+            query.request.bypass_cache,
+        )
+        .await?,
+    )
 }
 
 async fn get_update<H: Host>(
