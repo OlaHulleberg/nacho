@@ -81,12 +81,11 @@ async fn create_child_session<S: Store + Sync>(
     store: &S,
     request: CreateChildSessionReq,
 ) -> Result<Value, Fault> {
-    let parent = inherited(store, &request.parent_session_id).await?;
-    let zone_id = request.zone_id.unwrap_or_else(|| parent.clone());
-    if zone_id!=parent && (!nacho_contracts::permissions::valid_zone_id(&zone_id)||!store.allowed(serde_json::json!({"session_id":request.parent_session_id,"target_zone_id":zone_id,"spec_id":"orchestration.delegate"})).await?){
+    let zone_id = inherited(store, &request.parent_session_id).await?;
+    if request.zone_id.is_some_and(|id| id != zone_id) {
         return Err(Fault::new(
             "zone_forbidden",
-            "Cannot delegate into target zone",
+            "Child must inherit parent zone",
         ));
     }
     let now = codec::next_timestamp_ms();

@@ -32,7 +32,9 @@ pub(crate) async fn register_tools<H: Host>(host: &H) {
     use nacho_contracts::permissions::PermissionReq;
     register_permission(host).await;
     for mut def in tool_defs() {
-        def.parameters["properties"]["target_session_id"] = json!({"type":"string"});
+        if !def.name.starts_with("listener_") {
+            def.parameters["properties"]["target_session_id"] = json!({"type":"string"});
+        }
         let request = RegisterToolReq {
             required_permission: Some(PermissionReq::enabled("automations.manage")),
             plugin_id: ID.to_owned(),
@@ -65,6 +67,13 @@ pub(crate) async fn invoke_tool<H: Host>(
         .map(decode::<String>)
         .transpose()?
         .unwrap_or_else(|| request.session_id.clone());
+    let tool = request.tool_name.as_str();
+    if tool.starts_with("listener_") && target != request.session_id {
+        return Err(HostError::new(
+            "invalid_listener",
+            "Manage listeners from the target thread",
+        ));
+    }
     let zone = api::session_zone(host, &target).await?;
     let query = json!({"session_id":request.session_id,"target_zone_id":zone,"spec_id":"automations.manage"});
     if host.call(services::PERMISSIONS, "evaluate", query).await?["allowed"] != true {
@@ -73,10 +82,7 @@ pub(crate) async fn invoke_tool<H: Host>(
             "Cannot manage target automations",
         ));
     }
-
-    let tool = request.tool_name.as_str();
     if tool.starts_with("listener_") {
-        request.session_id = target;
         return crate::listener::invoke(host, request).await;
     }
     let (family, action) = parse_tool_name(tool).ok_or_else(|| {

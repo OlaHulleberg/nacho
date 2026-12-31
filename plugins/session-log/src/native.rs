@@ -58,14 +58,6 @@ impl<'a> NativeStore<'a> {
 }
 
 impl Store for NativeStore<'_> {
-    async fn allowed(&self, query: Value) -> Result<bool, Fault> {
-        let value: Value = self
-            .ctx
-            .call_service(services::PERMISSIONS, "evaluate", Payload::json(&query)?)
-            .await?
-            .parse_json()?;
-        Ok(value["allowed"] == true)
-    }
     async fn kv_get(&self, namespace: &str, key: &str) -> Result<Option<Value>, Fault> {
         let request = KvGetReq {
             namespace: namespace.to_owned(),

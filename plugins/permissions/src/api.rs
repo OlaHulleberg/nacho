@@ -182,6 +182,7 @@ async fn resolve(
         chain.push(zone);
         zone = parent;
     }
+    inbound::split_threads(&mut zone.grants);
     zone.grants = specs
         .iter()
         .map(|s| {

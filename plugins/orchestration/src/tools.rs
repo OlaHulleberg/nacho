@@ -28,6 +28,11 @@ pub(crate) async fn register_tools<H: Host>(host: &H) {
             2,
         ),
     ] {
+        let scope = if id == "orchestration.delegate" {
+            PermissionScope::Local
+        } else {
+            PermissionScope::CrossZone
+        };
         let req = RegisterPermissionReq::tool_gate(
             crate::manifest::ID,
             "Orchestration",
@@ -35,7 +40,7 @@ pub(crate) async fn register_tools<H: Host>(host: &H) {
             label,
             order,
         )
-        .with_scope(PermissionScope::CrossZone);
+        .with_scope(scope);
         let _ = crate::host::call_void(
             host,
             nacho_contracts::services::PERMISSIONS,
@@ -448,7 +453,7 @@ fn delegate_tool_def() -> ToolDef {
         parameters: json!({
             "type": "object",
             "properties": {
-                "zone_id":{"type":"string"},"task": { "type": "string", "description": "Clear, self-contained task prompt for the subagent (no parent conversation history is included)." },
+                "task": { "type": "string", "description": "Clear, self-contained task prompt for the subagent (no parent conversation history is included)." },
                 "title": { "type": "string", "description": "Optional short label for the subagent thread." },
                 "role": { "type": "string", "enum": ["implementation", "research", "review", "design", "test", "general"] },
                 "isolation": { "type": "string", "enum": ["shared", "worktree", "sandbox"], "description": "'shared' (default) uses parent workspace and runtime; 'worktree' creates an isolated Git worktree checkout and branch; 'sandbox' starts a clean cloud clone without uncommitted parent edits." },

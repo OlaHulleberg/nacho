@@ -212,24 +212,19 @@ pub(super) async fn parent(
             .await?,
     )?;
     let child = res.session.ok_or_else(|| invalid("Unknown session"))?;
-    let spec = if child.is_subagent() {
-        "orchestration.delegate"
-    } else {
-        "orchestration.launch"
-    };
-    let to = child.zone_id;
-    if from != to {
-        if !evaluate(
-            host,
-            decode(json!({"session_id":parent,"target_zone_id":to,"spec_id":spec}))?,
-            None,
-        )
-        .await?
-        .allowed
+    if from != child.zone_id {
+        if child.is_subagent()
+            || !evaluate(
+                host,
+                decode(json!({"session_id":parent,"target_zone_id":child.zone_id,"spec_id":"orchestration.launch"}))?,
+                None,
+            )
+            .await?
+            .allowed
         {
             return Err(invalid("zone_forbidden"));
         }
-        return Ok(to);
+        return Ok(child.zone_id);
     }
     if store::read(host, parent).await?.is_some_and(|z| !z.named) {
         return Ok(parent.into());

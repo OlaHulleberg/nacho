@@ -27,7 +27,6 @@ pub trait MaybeSend: Send {}
 impl<T: Send + ?Sized> MaybeSend for T {}
 
 pub trait Store {
-    fn allowed(&self, query: Value) -> impl Future<Output = Result<bool, Fault>> + MaybeSend;
     fn kv_get(
         &self,
         namespace: &str,
@@ -212,12 +211,6 @@ impl GuestStore {
 }
 
 impl Store for GuestStore {
-    async fn allowed(&self, query: Value) -> Result<bool, Fault> {
-        let value: Value = self
-            .ctx
-            .call_json(services::PERMISSIONS, "evaluate", &query)?;
-        Ok(value["allowed"] == true)
-    }
     async fn kv_get(&self, namespace: &str, key: &str) -> Result<Option<Value>, Fault> {
         let request = KvGetReq {
             namespace: namespace.to_owned(),
