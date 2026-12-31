@@ -1,8 +1,11 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiRenderReq, UiSlotUpdatedEvent};
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_contracts::ui::{UiRenderReq, UiSlotUpdatedEvent, UiSurface};
+use nacho_kernel::{
+    BoxFuture, Caller, Context, KernelError, Manifest, NativeInvoke, NativeValue, Payload,
+    PluginInstance, ServiceOutput,
+};
 use serde_json::Value;
 
 use crate::api;
@@ -34,11 +37,11 @@ impl ShellNativePlugin {
             .ok_or_else(|| KernelError::plugin("not_mounted", "ui-shell plugin is not mounted"))
     }
 
-    async fn render_window(
+    async fn render_window_surface(
         &self,
         host: &ContextHost,
         input: &Payload,
-    ) -> Result<Payload, KernelError> {
+    ) -> Result<UiSurface, KernelError> {
         let req = if input.body.is_empty() {
             UiRenderReq::default()
         } else {
@@ -48,14 +51,21 @@ impl ShellNativePlugin {
         };
         if req.bypass_cache {
             let cache = Mutex::new(SlotCache::new());
-            let surface = render::window(host, &cache, req)
+            return render::window(host, &cache, req)
                 .await
-                .map_err(kernel_error)?;
-            return Payload::json(&surface);
+                .map_err(kernel_error);
         }
-        let surface = render::window(host, &self.cache, req)
+        render::window(host, &self.cache, req)
             .await
-            .map_err(kernel_error)?;
+            .map_err(kernel_error)
+    }
+
+    async fn render_window(
+        &self,
+        host: &ContextHost,
+        input: &Payload,
+    ) -> Result<Payload, KernelError> {
+        let surface = self.render_window_surface(host, input).await?;
         Payload::json(&surface)
     }
 
@@ -70,22 +80,54 @@ impl ShellNativePlugin {
         Payload::json(&slot)
     }
 
+    fn serve_native_slot<'a>(&'a self, input: Payload) -> NativeInvoke<'a> {
+        let req: nacho_contracts::ui::UiClientRequest<extensions::RenderSlotReq> =
+            match input.parse_json() {
+                Ok(req) => req,
+                Err(err) => return NativeInvoke::Ready(Err(err)),
+            };
+        let hit = {
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let key = guard.render_key(req.client_context.as_ref());
+            guard.slot_if_clean(key, req.request.slot.as_str())
+        };
+        if let Some(nodes) = hit {
+            return NativeInvoke::Ready(Ok(Arc::new(nodes) as NativeValue));
+        }
+        NativeInvoke::Pending(Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost { ctx };
+            let slot = render::single_slot(&host, &self.cache, req)
+                .await
+                .map_err(kernel_error)?;
+            Ok(Arc::new(slot.nodes) as NativeValue)
+        }))
+    }
+
     async fn list_extensions_cached(&self, host: &ContextHost) -> Result<Payload, KernelError> {
         let (meta_version, hit) = {
-            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            (cache.meta_version(), cache.cached_extensions())
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            (cache.meta_version(), cache.cached_extensions_bytes())
         };
-        if let Some(extensions) = hit {
-            return Payload::json(&extensions);
+        if let Some(body) = hit {
+            return Ok(Payload {
+                content_type: "application/json".to_owned(),
+                body,
+            });
         }
         let extensions = extensions::list_extensions(host)
             .await
             .map_err(kernel_error)?;
+        let body = serde_json::to_vec(&extensions)
+            .map_err(|e| KernelError::Serialization(e.to_string()))?;
         self.cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .store_extensions(meta_version, extensions.clone());
-        Payload::json(&extensions)
+            .store_extensions_bytes(meta_version, extensions, std::sync::Arc::from(body.as_slice()));
+        Ok(Payload {
+            content_type: "application/json".to_owned(),
+            body,
+        })
     }
 
     async fn notify_legacy_slots(&self, slots: Vec<String>) {
@@ -160,6 +202,40 @@ impl Host for ContextHost {
         })
     }
 
+    fn prefers_native_surfaces(&self) -> bool {
+        true
+    }
+
+    fn call_surface<'a>(
+        &'a self,
+        service: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Option<UiSurface>, HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: "application/json".to_owned(),
+                body: input,
+            };
+            let limit = Some(std::time::Duration::from_secs(5));
+            match ctx
+                .call_service_native_with_timeout(service, "render_ui", payload, limit)
+                .await
+                .map_err(host_error)?
+            {
+                ServiceOutput::Native(val) => decode_native_surface(val),
+                ServiceOutput::Payload(resp) => {
+                    if resp.body.is_empty() {
+                        Ok(None)
+                    } else {
+                        serde_json::from_slice(&resp.body)
+                            .map_err(|error| HostError::new("deserialize", error.to_string()))
+                    }
+                }
+            }
+        })
+    }
+
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
         let ctx = self.ctx.clone();
         Box::pin(async move {
@@ -167,6 +243,16 @@ impl Host for ContextHost {
             let _ = ctx.emit(topic, payload).await.map_err(host_error)?;
             Ok(())
         })
+    }
+}
+
+fn decode_native_surface(val: NativeValue) -> Result<Option<UiSurface>, HostError> {
+    match val.downcast::<UiSurface>() {
+        Ok(arc) => Ok(Some(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))),
+        Err(val) => match val.downcast::<Option<UiSurface>>() {
+            Ok(arc) => Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())),
+            Err(_) => Err(HostError::new("deserialize", "unexpected native surface type")),
+        },
     }
 }
 
@@ -205,6 +291,23 @@ impl PluginInstance for ShellNativePlugin {
         })
     }
 
+    fn try_on_event_sync(&self, topic: &str, payload: &Payload) -> bool {
+        if matches!(
+            topic,
+            topics::AGENT_DELTA | topics::EXEC_OUTPUT | topics::UI_UPDATED
+        ) {
+            return false;
+        }
+        if let Some(op) = classify_event(topic, &payload.body) {
+            let _ = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .apply_sync_op(&op);
+        }
+        true
+    }
+
     fn on_event<'a>(
         &'a self,
         topic: &'a str,
@@ -233,6 +336,54 @@ impl PluginInstance for ShellNativePlugin {
                 .mark_all_dirty();
             Ok(())
         })
+    }
+
+    fn try_invoke_sync(
+        &self,
+        _caller: &nacho_kernel::Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<Result<Payload, KernelError>, Payload> {
+        if service == SERVICE
+            && method == "list_extensions"
+            && !nacho_kernel::dispatch::is_staging()
+            && let Some(body) = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .cached_extensions_bytes()
+        {
+            return Ok(Ok(Payload {
+                content_type: "application/json".to_owned(),
+                body,
+            }));
+        }
+        Err(input)
+    }
+
+    fn invoke_native<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> NativeInvoke<'a> {
+        if service != SERVICE || nacho_kernel::dispatch::is_staging() {
+            return NativeInvoke::Unsupported(input);
+        }
+        if method == "render_ui" {
+            return NativeInvoke::Pending(Box::pin(async move {
+                let ctx = self.context()?;
+                let host = ContextHost { ctx };
+                let surface = self.render_window_surface(&host, &input).await?;
+                Ok(Arc::new(surface) as NativeValue)
+            }));
+        }
+        if method == "render_slot" {
+            return self.serve_native_slot(input);
+        }
+        NativeInvoke::Unsupported(input)
     }
 
     fn invoke_service<'a>(

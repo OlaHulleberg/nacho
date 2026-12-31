@@ -691,6 +691,7 @@ fn render_virtual_row(
     window: &mut Window,
     cx: &mut Context<'_, NachoApp>,
 ) -> AnyElement {
+    let reduce_motion = cx.reduce_motion();
     let mut rctx = RenderCtx {
         app,
         window,
@@ -704,6 +705,8 @@ fn render_virtual_row(
         layer_base: spec.layer_base,
         overlay_depth: spec.overlay_depth,
         overlays: None,
+        frame_now: Instant::now(),
+        reduce_motion,
     };
     let row_path = format!("vscroll-{}-row-{}", spec.list_id, spec.ix);
     let content = render_node(&mut rctx, &spec.row.node, &row_path);

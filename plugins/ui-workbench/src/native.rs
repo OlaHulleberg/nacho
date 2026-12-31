@@ -1,9 +1,10 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, NativeInvoke, NativeValue, Payload, PluginInstance};
 use serde_json::Value;
 
 use crate::api;
+use crate::render::{self, LoadMode};
 use crate::host::{Host, HostError, HostFuture};
 use crate::manifest::{ID, PROVIDES, REFRESH_TOPIC, REQUIRES, SERVICE, VERSION};
 
@@ -107,6 +108,37 @@ impl PluginInstance for WorkbenchNativePlugin {
             }
             Ok(())
         })
+    }
+
+    fn invoke_native<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> NativeInvoke<'a> {
+        if service != SERVICE || method != "render_ui" {
+            return NativeInvoke::Unsupported(input);
+        }
+        NativeInvoke::Pending(Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost { ctx };
+            let value = request_json(&input)?;
+            let mode = if value["force"] == true
+                || value["refresh"] == true
+                || value["force_refresh"] == true
+            {
+                LoadMode::Force
+            } else {
+                LoadMode::Swr
+            };
+            let client_context = crate::host::decode(value["client_context"].clone())
+                .map_err(kernel_error)?;
+            let surface = render::render_surface(&host, mode, client_context)
+                .await
+                .map_err(kernel_error)?;
+            Ok(Arc::new(surface) as NativeValue)
+        }))
     }
 
     fn invoke_service<'a>(

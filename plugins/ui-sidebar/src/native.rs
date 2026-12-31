@@ -1,6 +1,11 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_contracts::session::{ListSessionsRes, SessionMeta};
+use nacho_contracts::ui::UiNode;
+use nacho_kernel::{
+    BoxFuture, Caller, Context, KernelError, Manifest, NativeInvoke, Payload, PluginInstance,
+    ServiceOutput,
+};
 use serde_json::Value;
 
 use crate::api;
@@ -76,6 +81,74 @@ impl Host for ContextHost {
         })
     }
 
+    fn call_slot<'a>(
+        &'a self,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<UiNode>, HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: "application/json".to_owned(),
+                body: input,
+            };
+            match ctx
+                .call_service_native("service.ui.shell", "render_slot", payload)
+                .await
+                .map_err(host_error)?
+            {
+                ServiceOutput::Native(val) => match val.downcast::<Vec<UiNode>>() {
+                    Ok(arc) => Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())),
+                    Err(_) => Err(HostError::new("deserialize", "unexpected native slot type")),
+                },
+                ServiceOutput::Payload(resp) => {
+                    #[derive(serde::Deserialize)]
+                    struct SlotRes {
+                        #[serde(default)]
+                        nodes: Vec<UiNode>,
+                    }
+                    if resp.body.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let parsed: SlotRes = serde_json::from_slice(&resp.body)
+                            .map_err(|error| HostError::new("deserialize", error.to_string()))?;
+                        Ok(parsed.nodes)
+                    }
+                }
+            }
+        })
+    }
+
+    fn call_list_sessions<'a>(&'a self) -> HostFuture<'a, Result<Vec<SessionMeta>, HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            match ctx
+                .call_service_native(
+                    nacho_contracts::services::SESSION,
+                    "list_sessions",
+                    Payload::empty(),
+                )
+                .await
+                .map_err(host_error)?
+            {
+                ServiceOutput::Native(val) => match val.downcast::<ListSessionsRes>() {
+                    Ok(arc) => Ok(Arc::try_unwrap(arc)
+                        .unwrap_or_else(|a| (*a).clone())
+                        .sessions),
+                    Err(_) => Err(HostError::new("deserialize", "unexpected native sessions type")),
+                },
+                ServiceOutput::Payload(resp) => {
+                    if resp.body.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let parsed: ListSessionsRes = serde_json::from_slice(&resp.body)
+                            .map_err(|error| HostError::new("deserialize", error.to_string()))?;
+                        Ok(parsed.sessions)
+                    }
+                }
+            }
+        })
+    }
+
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
         let ctx = self.ctx.clone();
         Box::pin(async move {
@@ -119,6 +192,25 @@ impl PluginInstance for SidebarNativePlugin {
             *self.ctx.lock().unwrap_or_else(|error| error.into_inner()) = None;
             Ok(())
         })
+    }
+
+    fn invoke_native<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> NativeInvoke<'a> {
+        if service != SERVICE || method != "render_ui" {
+            return NativeInvoke::Unsupported(input);
+        }
+        NativeInvoke::Pending(Box::pin(async move {
+            let ctx = self.context()?;
+            let host = ContextHost { ctx };
+            let value = request_json(&input)?;
+            let surface = render::surface(&host, value).await.map_err(kernel_error)?;
+            Ok(Arc::new(surface) as nacho_kernel::NativeValue)
+        }))
     }
 
     fn invoke_service<'a>(

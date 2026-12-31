@@ -12,6 +12,9 @@ pub(crate) struct Previews {
 
 impl Previews {
     pub(crate) fn project(&self, node: &UiNode) -> Option<UiNode> {
+        if self.controls.is_empty() {
+            return None;
+        }
         let mut view = None;
         for (_, preview) in &self.controls {
             let source = view.as_ref().unwrap_or(node);

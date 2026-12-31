@@ -13,7 +13,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::cache::{RenderKey, SlotCache};
-use crate::host::{Host, HostError, call_json, call_void, encode, join2};
+use crate::host::{Host, HostError, call_json, call_void, encode, join_all, join2};
 use crate::state;
 
 pub(crate) const NS_SLOT_PROVIDERS: &str = "ui_shell_slot_providers";
@@ -384,6 +384,18 @@ async fn invoke_slot_providers<H: Host>(
     if providers.is_empty() {
         return Vec::new();
     }
+    if let [provider] = providers {
+        let req = UiClientRequest {
+            request: RenderSlotReq {
+                slot: provider.slot.clone(),
+            },
+            client_context: client_context.cloned(),
+        };
+        return vec![invoke_single_provider(host, provider, &req).await];
+    }
+    if host.prefers_native_surfaces() {
+        return invoke_slot_providers_native(host, providers, client_context).await;
+    }
     let calls: Vec<ParallelCall> = providers
         .iter()
         .map(|provider| ParallelCall {
@@ -555,3 +567,52 @@ where
     Ok(removed)
 }
 
+
+async fn invoke_single_provider<H: Host>(
+    host: &H,
+    provider: &SlotProvider,
+    req: &UiClientRequest<RenderSlotReq>,
+) -> Result<Option<UiSurface>, ()> {
+    let Ok(body) = serde_json::to_vec(req) else {
+        return Err(());
+    };
+    match host.call_surface(&provider.service, body).await {
+        Ok(surface) => Ok(surface),
+        Err(error) if matches!(error.code.as_str(), "unknown_method" | "service_not_found") => {
+            Ok(None)
+        }
+        Err(error) => {
+            if error.code == "deserialize" {
+                host.log(
+                    "warn",
+                    &format!(
+                        "ui-shell failed to decode slot '{}' from plugin '{}': {}",
+                        provider.slot, provider.plugin_id, error.message
+                    ),
+                );
+            }
+            Err(())
+        }
+    }
+}
+
+async fn invoke_slot_providers_native<H: Host>(
+    host: &H,
+    providers: &[&SlotProvider],
+    client_context: Option<&UiClientContext>,
+) -> Vec<Result<Option<UiSurface>, ()>> {
+    let futs = providers
+        .iter()
+        .map(|&provider| {
+            let req = UiClientRequest {
+                request: RenderSlotReq {
+                    slot: provider.slot.clone(),
+                },
+                client_context: client_context.cloned(),
+            };
+            Box::pin(async move { invoke_single_provider(host, provider, &req).await })
+                as crate::host::HostFuture<'_, Result<Option<UiSurface>, ()>>
+        })
+        .collect();
+    join_all(futs).await
+}

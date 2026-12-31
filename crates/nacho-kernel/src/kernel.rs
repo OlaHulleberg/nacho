@@ -8,7 +8,7 @@ use tracing::{debug, error, info, warn};
 use crate::context::Context;
 use crate::dispatch::{DispatchCall, DispatchPolicy, PluginLane};
 use crate::lock_order::{LockRank, OrderedReadGuard, OrderedRwLock, OrderedWriteGuard};
-use crate::plugin::{PluginInstance, PluginLoader};
+use crate::plugin::{PluginInstance, PluginLoader, ServiceOutput};
 use crate::scope::{DisposeFn, ScopeId, ScopeTree};
 use crate::types::{
     Caller, CallerPolicy, Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId,
@@ -358,10 +358,10 @@ impl KernelInner {
         .await
     }
 
-    pub(crate) async fn call_service_with_timeout(
+    async fn prepare_dispatch<'a>(
         &self,
-        call: ServiceCall<'_>,
-    ) -> Result<Payload, KernelError> {
+        call: ServiceCall<'a>,
+    ) -> Result<(Arc<PluginLane>, DispatchCall<'a>), KernelError> {
         #[cfg(not(target_arch = "wasm32"))]
         if crate::dispatch::RETIRING.try_with(|_| ()).is_ok() {
             return Err(KernelError::plugin("retired", "plugin has been replaced"));
@@ -371,7 +371,7 @@ impl KernelInner {
         } else {
             None
         };
-        let (instance, policy, lane) = {
+        let (instance, lane, allowed) = {
             let reg = self.read_reg();
             let entry = reg
                 .services
@@ -379,11 +379,11 @@ impl KernelInner {
                 .ok_or_else(|| KernelError::ServiceNotFound(call.service.to_owned()))?;
             (
                 Arc::clone(&entry.instance),
-                entry.policy.clone(),
                 Arc::clone(&entry.lane),
+                entry.policy.allows(call.caller),
             )
         };
-        if !policy.allows(call.caller) {
+        if !allowed {
             warn!(
                 service = call.service,
                 caller = %call.caller,
@@ -394,19 +394,64 @@ impl KernelInner {
                 caller: call.caller.clone(),
             });
         }
-        let result = lane
-            .dispatch(DispatchCall {
+        Ok((
+            lane,
+            DispatchCall {
                 work,
-                caller: call.caller.clone(),
+                caller: call.caller,
                 instance,
                 service: call.service,
                 method: call.method,
                 input: call.input,
                 timeout: call.timeout,
-            })
-            .await;
+            },
+        ))
+    }
+
+    pub(crate) async fn call_service_with_timeout(
+        &self,
+        call: ServiceCall<'_>,
+    ) -> Result<Payload, KernelError> {
+        let caller = call.caller;
+        let service = call.service;
+        let method = call.method;
+        let (lane, dispatch) = self.prepare_dispatch(call).await?;
+        let result = lane.dispatch(dispatch).await;
         if let Err(ref err) = result {
-            log_service_call_error(call.service, call.method, call.caller, err);
+            log_service_call_error(service, method, caller, err);
+        }
+        result
+    }
+
+    pub(crate) async fn call_service_native(
+        &self,
+        caller: &Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<ServiceOutput, KernelError> {
+        let timeout = self.policy.timeout_for_input(service, method, &input);
+        self.call_service_native_with_timeout(ServiceCall {
+            caller,
+            service,
+            method,
+            input,
+            timeout,
+        })
+        .await
+    }
+
+    pub(crate) async fn call_service_native_with_timeout(
+        &self,
+        call: ServiceCall<'_>,
+    ) -> Result<ServiceOutput, KernelError> {
+        let caller = call.caller;
+        let service = call.service;
+        let method = call.method;
+        let (lane, dispatch) = self.prepare_dispatch(call).await?;
+        let result = lane.dispatch_native(dispatch).await;
+        if let Err(ref err) = result {
+            log_service_call_error(service, method, caller, err);
         }
         result
     }
@@ -420,12 +465,20 @@ impl KernelInner {
         if crate::dispatch::is_staging() || crate::dispatch::RETIRING.try_with(|_| ()).is_ok() {
             return Ok(payload);
         }
-        let interceptors: Vec<Arc<dyn PluginInstance>> = self
-            .read_reg()
-            .interceptors
-            .get(topic)
-            .map(|list| list.iter().map(|e| Arc::clone(&e.instance)).collect())
-            .unwrap_or_default();
+        let (interceptors, fast_subscribers) = {
+            let reg = self.read_reg();
+            let interceptors: Vec<Arc<dyn PluginInstance>> = reg
+                .interceptors
+                .get(topic)
+                .map(|list| list.iter().map(|e| Arc::clone(&e.instance)).collect())
+                .unwrap_or_default();
+            let subs = if interceptors.is_empty() {
+                Some(reg.subscriptions.get(topic).cloned().unwrap_or_default())
+            } else {
+                None
+            };
+            (interceptors, subs)
+        };
 
         for interceptor in interceptors {
             match interceptor.on_intercept(topic, payload).await? {
@@ -434,12 +487,15 @@ impl KernelInner {
             }
         }
 
-        let subscribers = self
-            .read_reg()
-            .subscriptions
-            .get(topic)
-            .cloned()
-            .unwrap_or_default();
+        let subscribers = match fast_subscribers {
+            Some(subs) => subs,
+            None => self
+                .read_reg()
+                .subscriptions
+                .get(topic)
+                .cloned()
+                .unwrap_or_default(),
+        };
         for entry in subscribers {
             #[cfg(not(target_arch = "wasm32"))]
             if entry
@@ -810,6 +866,46 @@ impl Kernel {
             .await
     }
 
+    pub async fn call_service_native(
+        &self,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<ServiceOutput, KernelError> {
+        self.forward_service_native(&Caller::Host, service, method, input)
+            .await
+    }
+
+    pub async fn forward_service_native(
+        &self,
+        caller: &Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<ServiceOutput, KernelError> {
+        self.inner
+            .call_service_native(caller, service, method, input)
+            .await
+    }
+
+    pub async fn call_service_native_with_timeout(
+        &self,
+        service: &str,
+        method: &str,
+        input: Payload,
+        timeout: Option<Duration>,
+    ) -> Result<ServiceOutput, KernelError> {
+        self.inner
+            .call_service_native_with_timeout(ServiceCall {
+                caller: &Caller::Host,
+                service,
+                method,
+                input,
+                timeout,
+            })
+            .await
+    }
+
     pub async fn emit(&self, topic: &str, data: Payload) -> Result<Payload, KernelError> {
         self.inner.emit(topic, data).await
     }
@@ -917,11 +1013,11 @@ impl Kernel {
                 .write_reg()
                 .mailboxes
                 .entry(scope)
-                .or_default()
+                .or_insert_with(|| Arc::new(events::Mailbox::new(owner.to_owned())))
                 .clone(),
             inner: Arc::clone(&self.inner),
             scope,
-            owner: owner.to_owned(),
+            caller: Arc::new(Caller::Plugin(owner.to_owned())),
             instance: Arc::downgrade(instance),
         }
     }
@@ -1034,17 +1130,21 @@ impl Kernel {
     async fn suspend_deprived_plugins(&self) -> bool {
         let to_suspend = {
             let mut reg = self.inner.write_reg();
-            let ids: Vec<PluginId> = reg.plugins.keys().cloned().collect();
-            let mut list = Vec::new();
-            for id in ids {
-                let missing = match reg.plugins.get(&id) {
-                    Some(slot) if slot.active_scope.is_some() => {
-                        reg.missing_requires(&slot.manifest)
-                    }
-                    _ => continue,
-                };
-                if !missing.is_empty()
-                    && let Some(slot) = reg.plugins.get_mut(&id)
+            let deprived: Vec<(PluginId, Vec<String>)> = reg
+                .plugins
+                .iter()
+                .filter(|(_, slot)| slot.active_scope.is_some())
+                .filter_map(|(id, slot)| {
+                    let missing = reg.missing_requires(&slot.manifest);
+                    (!missing.is_empty()).then(|| (id.clone(), missing))
+                })
+                .collect();
+            if deprived.is_empty() {
+                return false;
+            }
+            let mut list = Vec::with_capacity(deprived.len());
+            for (id, missing) in deprived {
+                if let Some(slot) = reg.plugins.get_mut(&id)
                     && let Some(scope_id) = slot.active_scope.take()
                 {
                     slot.state = PluginState::Pending {
@@ -1094,7 +1194,15 @@ impl Kernel {
     fn take_ready_plugins(&self) -> Vec<(PluginId, Arc<dyn PluginInstance>, Payload, ScopeId)> {
         let mut reg = self.inner.write_reg();
         let root = reg.scopes.root();
-        let mut ids: Vec<PluginId> = reg.plugins.keys().cloned().collect();
+        let mut ids: Vec<PluginId> = reg
+            .plugins
+            .iter()
+            .filter(|(_, slot)| matches!(slot.state, PluginState::Pending { .. }))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
         ids.sort();
 
         let mut list = Vec::new();

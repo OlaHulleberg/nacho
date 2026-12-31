@@ -564,7 +564,7 @@ fn format_text_view_content(raw_text: &str, is_markdown: bool) -> std::borrow::C
     if is_markdown {
         std::borrow::Cow::Borrowed(raw_text)
     } else {
-        std::borrow::Cow::Owned(escape_plain_html(raw_text))
+        escape_plain_html(raw_text)
     }
 }
 

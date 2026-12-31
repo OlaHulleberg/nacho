@@ -333,12 +333,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct RenderSlotRes {
-    #[serde(default)]
-    nodes: Vec<UiNode>,
-}
-
 pub(crate) async fn shell_slot<H: Host>(
     host: &H,
     slot: &str,
@@ -348,9 +342,10 @@ pub(crate) async fn shell_slot<H: Host>(
         request: json!({ "slot": slot }),
         client_context: client_context.cloned(),
     };
-    call_json::<_, _, RenderSlotRes>(host, "service.ui.shell", "render_slot", &request)
-        .await
-        .map_or_else(|_| Vec::new(), |res| res.nodes)
+    let Ok(body) = serde_json::to_vec(&request) else {
+        return Vec::new();
+    };
+    host.call_slot(body).await.unwrap_or_default()
 }
 
 fn is_drawer_open(drawer: &str) -> bool {
@@ -515,35 +510,45 @@ async fn stage_tasks(
     }
 }
 
+async fn load_stage_side<H: Host>(
+    host: &H,
+    sid: Option<&str>,
+    preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
+) -> (
+    Option<PendingUser>,
+    ((Vec<TaskView>, BTreeSet<String>), Option<TitleActivity>),
+) {
+    join2(
+        pending::load(host, sid),
+        join2(stage_tasks(host, sid, preloaded), load_activity(host, sid)),
+    )
+    .await
+}
+
 async fn load_stage_inputs<H: Host>(
     host: &H,
     studio: &StudioState,
     preloaded: Option<(Vec<TaskView>, BTreeSet<String>)>,
 ) -> StageInputs {
     let sid = studio.selected_session_id.as_deref();
-    let pending = pending::load(host, sid).await;
-    let (
-        ((sessions, mut runtimes), (providers, (projects, slash))),
-        ((loaded_events, history_notice, sync), (services, context)),
-    ) = join2(
+    let (((sessions, mut runtimes), (providers, (projects, slash))), (history_part, side_part)) =
         join2(
-            join2(load_sessions(host, sid), runtime::view(host, sid)),
             join2(
-                stage_providers(host, studio),
-                load_projects_and_suggestions(host, sid),
+                join2(load_sessions(host, sid), runtime::view(host, sid)),
+                join2(stage_providers(host, studio), load_projects_and_suggestions(host, sid)),
             ),
-        ),
-        join2(
-            history::load(host, sid),
-            join2(stage_services(host), context_label(host, sid)),
-        ),
-    )
-    .await;
+            join2(
+                join2(history::load(host, sid), join2(stage_services(host), context_label(host, sid))),
+                load_stage_side(host, sid, preloaded),
+            ),
+        )
+        .await;
+    let ((loaded_events, history_notice, sync), (services, context)) = history_part;
+    let (pending, ((task_views, expanded_groups), activity)) = side_part;
     if sid.is_none() {
         runtime::reconcile_for_project(&mut runtimes, projects.active.as_ref());
     }
     let context = resolve_context_label(loaded_events.latest_context(), context);
-    let (task_views, expanded_groups) = stage_tasks(host, sid, preloaded).await;
     let pending = pending.filter(|draft| !loaded_events.has_user_after(draft.after_seq));
     let initial = initial_load(
         &sync,
@@ -558,7 +563,7 @@ async fn load_stage_inputs<H: Host>(
         initial,
         context,
         sessions,
-        activity: load_activity(host, sid).await,
+        activity,
         runtimes,
         providers,
         projects,
@@ -676,12 +681,15 @@ async fn load_stage_extras<H: Host>(
         && studio.selected_session_id.is_some()
         && (nodes::is_compact(client_context)
             || (!studio.focused() && is_drawer_open(&studio.drawer)));
-    let (((stream_draft, exec_draft), extras), ((header_extra, composer_top), drawer_nodes)) =
+    let (
+        ((stream_draft, exec_draft), extras),
+        (((header_extra, composer_top), drawer_nodes), followup_tray),
+    ) = join2(
         join2(
-            join2(
-                load_live_drafts(host, studio, inputs.running),
-                load_thread_extras(host, studio, &inputs.projects, has_messages),
-            ),
+            load_live_drafts(host, studio, inputs.running),
+            load_thread_extras(host, studio, &inputs.projects, has_messages),
+        ),
+        join2(
             join2(
                 join2(
                     shell_slot(host, "header_extra", client_context),
@@ -695,25 +703,14 @@ async fn load_stage_extras<H: Host>(
                     }
                 },
             ),
-        )
-        .await;
+            load_followup_tray(host, studio.selected_session_id.as_deref(), inputs.running),
+        ),
+    )
+    .await;
     let (files, git) = extras?;
     let mut composer_top = composer_top;
-    if let Some(session_id) = studio.selected_session_id.as_deref() {
-        let list = runtime::turn_call::<FollowUpListRes>(
-            host,
-            session_id,
-            "followups_read",
-            &FollowUpListReq {
-                session_id: session_id.to_owned(),
-            },
-        )
-        .await
-        .unwrap_or_default();
-        let sending = pending::followups::load(host, session_id, &list).await;
-        if let Some(tray) = followups::tray(session_id, list, sending, inputs.running) {
-            composer_top.push(tray);
-        }
+    if let Some(tray) = followup_tray {
+        composer_top.push(tray);
     }
     Ok(StageExtras {
         stream_draft,
@@ -724,6 +721,26 @@ async fn load_stage_extras<H: Host>(
         composer_top,
         drawer_nodes,
     })
+}
+
+async fn load_followup_tray<H: Host>(
+    host: &H,
+    session_id: Option<&str>,
+    running: bool,
+) -> Option<UiNode> {
+    let session_id = session_id?;
+    let list = runtime::turn_call::<FollowUpListRes>(
+        host,
+        session_id,
+        "followups_read",
+        &FollowUpListReq {
+            session_id: session_id.to_owned(),
+        },
+    )
+    .await
+    .unwrap_or_default();
+    let sending = pending::followups::load(host, session_id, &list).await;
+    followups::tray(session_id, list, sending, running)
 }
 
 struct StageBuildContext {

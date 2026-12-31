@@ -1,8 +1,11 @@
 use std::sync::{Arc, Mutex};
 
 use nacho_contracts::topics;
-use nacho_contracts::ui::{UiClientContext, UiPatchEvent, UiSlotUpdatedEvent};
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_contracts::ui::{UiClientContext, UiNode, UiPatchEvent, UiSlotUpdatedEvent, UiSurface};
+use nacho_kernel::{
+    BoxFuture, Caller, Context, KernelError, Manifest, NativeInvoke, NativeValue, Payload,
+    PluginInstance, ServiceOutput,
+};
 use serde_json::Value;
 
 use crate::api;
@@ -149,11 +152,11 @@ impl ConversationNativePlugin {
         }
     }
 
-    async fn render_cached(
+    async fn render_cached_surface(
         &self,
         host: &ContextHost,
         client_context: Option<&UiClientContext>,
-    ) -> Result<Payload, KernelError> {
+    ) -> Result<UiSurface, KernelError> {
         let (version, tail_plan) = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             let version = cache.begin_render(client_context);
@@ -170,7 +173,7 @@ impl ConversationNativePlugin {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .store_frame(version, Some(frame));
-                return Payload::json(&render::wrap_surface(root));
+                return Ok(render::wrap_surface(root));
             }
         }
         let (surface, frame) = render::surface_with_frame(host, client_context)
@@ -180,6 +183,15 @@ impl ConversationNativePlugin {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .store_frame(version, frame);
+        Ok(surface)
+    }
+
+    async fn render_cached(
+        &self,
+        host: &ContextHost,
+        client_context: Option<&UiClientContext>,
+    ) -> Result<Payload, KernelError> {
+        let surface = self.render_cached_surface(host, client_context).await?;
         Payload::json(&surface)
     }
 }
@@ -238,6 +250,43 @@ impl Host for ContextHost {
         })
     }
 
+    fn call_slot<'a>(
+        &'a self,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Vec<UiNode>, HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: "application/json".to_owned(),
+                body: input,
+            };
+            match ctx
+                .call_service_native("service.ui.shell", "render_slot", payload)
+                .await
+                .map_err(host_error)?
+            {
+                ServiceOutput::Native(val) => match val.downcast::<Vec<UiNode>>() {
+                    Ok(arc) => Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())),
+                    Err(_) => Err(HostError::new("deserialize", "unexpected native slot type")),
+                },
+                ServiceOutput::Payload(resp) => {
+                    #[derive(serde::Deserialize)]
+                    struct SlotRes {
+                        #[serde(default)]
+                        nodes: Vec<UiNode>,
+                    }
+                    if resp.body.is_empty() {
+                        Ok(Vec::new())
+                    } else {
+                        let parsed: SlotRes = serde_json::from_slice(&resp.body)
+                            .map_err(|error| HostError::new("deserialize", error.to_string()))?;
+                        Ok(parsed.nodes)
+                    }
+                }
+            }
+        })
+    }
+
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
         let ctx = self.ctx.clone();
         Box::pin(async move {
@@ -286,6 +335,17 @@ impl PluginInstance for ConversationNativePlugin {
         })
     }
 
+    fn try_on_event_sync(&self, topic: &str, payload: &Payload) -> bool {
+        if matches!(
+            topic,
+            chat::clock::TICK | topics::AGENT_DELTA | topics::EXEC_OUTPUT | topics::UI_UPDATED
+        ) {
+            return false;
+        }
+        let _ = self.classify_event(topic, payload);
+        true
+    }
+
     fn on_event<'a>(
         &'a self,
         topic: &'a str,
@@ -318,6 +378,27 @@ impl PluginInstance for ConversationNativePlugin {
                 .invalidate_full();
             Ok(())
         })
+    }
+
+    fn invoke_native<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> NativeInvoke<'a> {
+        if service != SERVICE || method != "render_ui" {
+            return NativeInvoke::Unsupported(input);
+        }
+        NativeInvoke::Pending(Box::pin(async move {
+            let host = self.host()?;
+            let value = request_json(&input)?;
+            let client_context = render::client_context(&value).map_err(kernel_error)?;
+            let surface = self
+                .render_cached_surface(&host, client_context.as_ref())
+                .await?;
+            Ok(Arc::new(surface) as NativeValue)
+        }))
     }
 
     fn invoke_service<'a>(

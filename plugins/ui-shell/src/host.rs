@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use nacho_contracts::ui::UiSurface;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -50,6 +51,25 @@ pub(crate) trait Host: Sync {
             let output = self.call(service, method, value).await?;
             serde_json::to_vec(&output)
                 .map_err(|error| HostError::new("serialize", error.to_string()))
+        })
+    }
+
+    fn prefers_native_surfaces(&self) -> bool {
+        false
+    }
+
+    fn call_surface<'a>(
+        &'a self,
+        service: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<Option<UiSurface>, HostError>> {
+        Box::pin(async move {
+            let bytes = self.call_bytes(service, "render_ui", input).await?;
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            serde_json::from_slice(&bytes)
+                .map_err(|error| HostError::new("deserialize", error.to_string()))
         })
     }
 
@@ -149,6 +169,52 @@ pub(crate) async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Ou
         b: Some(Box::pin(b)),
         out_a: None,
         out_b: None,
+    }
+    .await
+}
+
+struct JoinAll<'a, T> {
+    futs: Vec<Option<HostFuture<'a, T>>>,
+    out: Vec<Option<T>>,
+    remaining: usize,
+}
+
+impl<T> Unpin for JoinAll<'_, T> {}
+
+impl<T> Future for JoinAll<'_, T> {
+    type Output = Vec<T>;
+
+    fn poll(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.get_mut();
+        for idx in 0..this.futs.len() {
+            if let Some(fut) = this.futs[idx].as_mut()
+                && let std::task::Poll::Ready(val) = fut.as_mut().poll(cx)
+            {
+                this.out[idx] = Some(val);
+                this.futs[idx] = None;
+                this.remaining -= 1;
+            }
+        }
+        if this.remaining == 0 {
+            let results = this.out.iter_mut().filter_map(Option::take).collect();
+            return std::task::Poll::Ready(results);
+        }
+        std::task::Poll::Pending
+    }
+}
+
+pub(crate) async fn join_all<'a, T>(futs: Vec<HostFuture<'a, T>>) -> Vec<T> {
+    let len = futs.len();
+    if len == 0 {
+        return Vec::new();
+    }
+    JoinAll {
+        futs: futs.into_iter().map(Some).collect(),
+        out: (0..len).map(|_| None).collect(),
+        remaining: len,
     }
     .await
 }

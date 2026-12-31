@@ -2,12 +2,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use nacho_contracts::services;
-use nacho_contracts::session::{GetEventsQuery, GetEventsRes};
+use nacho_contracts::session::{GetEventsQuery, GetEventsRes, ListSessionsRes};
 use nacho_contracts::storage::{
     KvComparePutReq, KvDeleteReq, KvEntry, KvGetReq, KvGetRes, KvListReq, KvListRes, KvPutReq,
     LogAppendReq, LogAppendRes, LogEntry, LogReadReq, LogReadRes, LogTailQuery, LogTailReq,
 };
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_kernel::{
+    BoxFuture, Caller, Context, KernelError, Manifest, NativeInvoke, NativeValue, Payload,
+    PluginInstance,
+};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -48,12 +51,37 @@ impl<'a> NativeStore<'a> {
     }
 
     async fn log_tail_seq(&self, stream: &str) -> Result<Option<u64>, Fault> {
-        let request = LogTailReq {
-            stream: stream.to_owned(),
-            limit: 1,
+        #[derive(serde::Deserialize)]
+        struct SeqEntry {
+            seq: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct SeqRes {
+            entries: Vec<SeqEntry>,
+        }
+        let request = LogTailQuery {
+            tail: LogTailReq {
+                stream: stream.to_owned(),
+                limit: 1,
+            },
+            sequence_only: true,
+            before_seq: None,
         };
-        let response: LogReadRes = self.call("log_tail", &request).await?;
+        let response: SeqRes = self.call("log_tail", &request).await?;
         Ok(response.entries.last().map(|entry| entry.seq))
+    }
+
+    async fn raw_sessions_kv(&self) -> Result<Vec<u8>, KernelError> {
+        let request = KvListReq {
+            namespace: codec::SESSIONS.to_owned(),
+            prefix: String::new(),
+        };
+        let input = Payload::json(&request)?;
+        let output = self
+            .ctx
+            .call_service(services::STORAGE, "kv_list", input)
+            .await?;
+        Ok(output.body)
     }
 }
 
@@ -168,12 +196,20 @@ impl Store for NativeStore<'_> {
 
 struct CachedEvents {
     last_seq: u64,
-    bytes: Arc<[u8]>,
+    parsed: Arc<GetEventsRes>,
+    bytes: Option<Arc<[u8]>>,
+}
+
+struct CachedSessionList {
+    raw_storage: Vec<u8>,
+    parsed: Arc<ListSessionsRes>,
+    encoded: Option<Arc<[u8]>>,
 }
 
 pub struct SessionLogNativePlugin {
     context: Mutex<Option<Context>>,
     events_cache: RwLock<HashMap<String, CachedEvents>>,
+    sessions_cache: RwLock<Option<CachedSessionList>>,
 }
 
 impl SessionLogNativePlugin {
@@ -181,7 +217,69 @@ impl SessionLogNativePlugin {
         Self {
             context: Mutex::new(None),
             events_cache: RwLock::new(HashMap::new()),
+            sessions_cache: RwLock::new(None),
         }
+    }
+
+    async fn load_sessions_parsed(
+        &self,
+        store: &NativeStore<'_>,
+    ) -> Result<Arc<ListSessionsRes>, KernelError> {
+        let raw_storage = store.raw_sessions_kv().await?;
+        {
+            let guard = self
+                .sessions_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.raw_storage == raw_storage
+            {
+                return Ok(Arc::clone(&entry.parsed));
+            }
+        }
+        let parsed = Arc::new(decode_session_list(&raw_storage)?);
+        let mut guard = self
+            .sessions_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedSessionList {
+            raw_storage,
+            parsed: Arc::clone(&parsed),
+            encoded: None,
+        });
+        Ok(parsed)
+    }
+
+    async fn load_sessions_payload(
+        &self,
+        store: &NativeStore<'_>,
+    ) -> Result<Payload, KernelError> {
+        let raw_storage = store.raw_sessions_kv().await?;
+        {
+            let guard = self
+                .sessions_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.as_ref()
+                && entry.raw_storage == raw_storage
+                && let Some(encoded) = &entry.encoded
+            {
+                return Ok(json_payload(encoded));
+            }
+        }
+        let parsed = Arc::new(decode_session_list(&raw_storage)?);
+        let payload = Payload::json(parsed.as_ref())?;
+        let encoded: Arc<[u8]> = Arc::from(payload.body.as_slice());
+        let mut guard = self
+            .sessions_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedSessionList {
+            raw_storage,
+            parsed,
+            encoded: Some(encoded),
+        });
+        Ok(payload)
     }
 
     fn recovered(&self) -> MutexGuard<'_, Option<Context>> {
@@ -196,36 +294,19 @@ impl SessionLogNativePlugin {
         })
     }
 
-    async fn cached_get_events(
-        &self,
+    async fn read_events(
         store: &NativeStore<'_>,
-        body: &[u8],
-    ) -> Result<Payload, KernelError> {
-        let query: GetEventsQuery = codec::decode(body)?;
-        let req = query.req;
-        let cacheable = req.after_seq == 0 && req.limit.is_none() && query.before_seq.is_none();
-        let stream = codec::stream(&req.session_id);
-        let tail_seq = if cacheable {
-            store.log_tail_seq(&stream).await.ok()
-        } else {
-            None
-        };
-        if let Some(latest) = tail_seq {
-            let expected = latest.unwrap_or(0);
-            let guard = self.events_cache.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = guard.get(&req.session_id)
-                && entry.last_seq == expected
-            {
-                return Ok(json_payload(&entry.bytes));
-            }
-        }
+        stream: &str,
+        query: &GetEventsQuery,
+    ) -> Result<(u64, Arc<GetEventsRes>), KernelError> {
+        let req = &query.req;
         let entries = if let Some(before_seq) = query.before_seq {
             store
-                .log_read_before(&stream, req.after_seq, before_seq, req.limit.unwrap_or(100))
+                .log_read_before(stream, req.after_seq, before_seq, req.limit.unwrap_or(100))
                 .await?
         } else {
             store
-                .log_read_all(&stream, req.after_seq, req.limit)
+                .log_read_all(stream, req.after_seq, req.limit)
                 .await?
         };
         let last_seq = entries.last().map_or(0, |entry| entry.seq);
@@ -233,18 +314,101 @@ impl SessionLogNativePlugin {
             .into_iter()
             .map(|entry| codec::event_from_record_owned(entry.seq, &req.session_id, entry.data))
             .collect();
-        let payload = Payload::json(&GetEventsRes { events })?;
+        Ok((last_seq, Arc::new(GetEventsRes { events })))
+    }
+
+    async fn cached_get_events_parsed(
+        &self,
+        store: &NativeStore<'_>,
+        body: &[u8],
+    ) -> Result<Arc<GetEventsRes>, KernelError> {
+        let query: GetEventsQuery = codec::decode(body)?;
+        let cacheable = query.req.after_seq == 0
+            && query.req.limit.is_none()
+            && query.before_seq.is_none();
+        let stream = codec::stream(&query.req.session_id);
+        if cacheable && let Ok(latest) = store.log_tail_seq(&stream).await {
+            let expected = latest.unwrap_or(0);
+            let guard = self.events_cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&query.req.session_id)
+                && entry.last_seq == expected
+            {
+                return Ok(Arc::clone(&entry.parsed));
+            }
+        }
+        let (last_seq, parsed) = Self::read_events(store, &stream, &query).await?;
         if cacheable {
             let mut guard = self.events_cache.write().unwrap_or_else(|e| e.into_inner());
             guard.insert(
-                req.session_id,
+                query.req.session_id,
                 CachedEvents {
                     last_seq,
-                    bytes: Arc::from(payload.body.as_slice()),
+                    parsed: Arc::clone(&parsed),
+                    bytes: None,
+                },
+            );
+        }
+        Ok(parsed)
+    }
+
+    async fn cached_get_events(
+        &self,
+        store: &NativeStore<'_>,
+        body: &[u8],
+    ) -> Result<Payload, KernelError> {
+        let query: GetEventsQuery = codec::decode(body)?;
+        let cacheable = query.req.after_seq == 0
+            && query.req.limit.is_none()
+            && query.before_seq.is_none();
+        let stream = codec::stream(&query.req.session_id);
+        if cacheable && let Ok(latest) = store.log_tail_seq(&stream).await {
+            let expected = latest.unwrap_or(0);
+            if let Some(payload) = self.hit_event_bytes(&query.req.session_id, expected)? {
+                return Ok(payload);
+            }
+        }
+        let (last_seq, parsed) = Self::read_events(store, &stream, &query).await?;
+        let payload = Payload::json(parsed.as_ref())?;
+        if cacheable {
+            let mut guard = self.events_cache.write().unwrap_or_else(|e| e.into_inner());
+            guard.insert(
+                query.req.session_id,
+                CachedEvents {
+                    last_seq,
+                    parsed,
+                    bytes: Some(Arc::from(payload.body.as_slice())),
                 },
             );
         }
         Ok(payload)
+    }
+
+    fn hit_event_bytes(
+        &self,
+        session_id: &str,
+        expected: u64,
+    ) -> Result<Option<Payload>, KernelError> {
+        let cached = {
+            let guard = self.events_cache.read().unwrap_or_else(|e| e.into_inner());
+            guard
+                .get(session_id)
+                .filter(|entry| entry.last_seq == expected)
+                .map(|entry| (entry.bytes.clone(), Arc::clone(&entry.parsed)))
+        };
+        let Some((bytes, parsed)) = cached else {
+            return Ok(None);
+        };
+        if let Some(raw) = bytes {
+            return Ok(Some(json_payload(&raw)));
+        }
+        let payload = Payload::json(parsed.as_ref())?;
+        let mut guard = self.events_cache.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(session_id)
+            && entry.last_seq == expected
+        {
+            entry.bytes = Some(Arc::from(payload.body.as_slice()));
+        }
+        Ok(Some(payload))
     }
 
     fn invalidate_from_input(&self, method: &str, body: &[u8]) {
@@ -319,8 +483,35 @@ impl PluginInstance for SessionLogNativePlugin {
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
+            *self
+                .sessions_cache
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             Ok(())
         })
+    }
+
+    fn invoke_native<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> NativeInvoke<'a> {
+        if service != services::SESSION || !matches!(method, "list_sessions" | "get_events") {
+            return NativeInvoke::Unsupported(input);
+        }
+        let is_list = method == "list_sessions";
+        NativeInvoke::Pending(Box::pin(async move {
+            let context = self.mounted()?;
+            let store = NativeStore::new(&context);
+            if is_list {
+                let list = self.load_sessions_parsed(&store).await?;
+                return Ok(list as NativeValue);
+            }
+            let events = self.cached_get_events_parsed(&store, &input.body).await?;
+            Ok(events as NativeValue)
+        }))
     }
 
     fn invoke_service<'a>(
@@ -341,9 +532,29 @@ impl PluginInstance for SessionLogNativePlugin {
             if method == "get_events" {
                 return self.cached_get_events(&store, &input.body).await;
             }
+            if method == "list_sessions" {
+                return self.load_sessions_payload(&store).await;
+            }
             let output = api::handle(&store, method, &input.body).await?;
             self.invalidate_from_input(method, &input.body);
             Payload::json(&output)
         })
     }
+}
+
+fn decode_session_list(raw_storage: &[u8]) -> Result<ListSessionsRes, KernelError> {
+    #[derive(serde::Deserialize)]
+    struct SessionKvEntry {
+        value: nacho_contracts::session::SessionMeta,
+    }
+    #[derive(serde::Deserialize)]
+    struct SessionKvList {
+        entries: Vec<SessionKvEntry>,
+    }
+    let raw: SessionKvList = serde_json::from_slice(raw_storage)
+        .map_err(|error| KernelError::Serialization(error.to_string()))?;
+    let sessions = raw.entries.into_iter().map(|entry| entry.value).collect();
+    Ok(ListSessionsRes {
+        sessions: codec::sorted(sessions),
+    })
 }

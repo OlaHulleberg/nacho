@@ -499,33 +499,25 @@ async fn mount_standard_plugins(
     control: Arc<dyn nacho_kernel::PluginInstance>,
     rpc: Arc<dyn nacho_kernel::PluginInstance>,
 ) -> Result<(), KernelError> {
-    if !desktop {
-        let (mut registries, mut extensions): (Vec<_>, Vec<_>) =
-            plugins::standard(false, gate).into_iter().partition(|p| {
-                p.describe().provides.iter().any(|service| {
-                    matches!(
-                        service.as_str(),
-                        services::UI
-                            | services::PROVIDERS
-                            | services::RUNTIMES
-                            | services::ACCOUNTS
-                            | "service.ui.shell"
-                    )
-                })
-            });
-        registries.push(control);
-        extensions.push(rpc);
-        kernel.register_plugins(registries).await?;
-        return kernel.register_plugins(extensions).await;
-    }
-    kernel.register_plugin(control, Payload::empty()).await?;
-    for plugin in plugins::standard(desktop, gate) {
-        kernel.register_plugin(plugin, Payload::empty()).await?;
-    }
-    kernel
-        .register_plugin(rpc, Payload::empty())
-        .await
-        .map(|_| ())
+    let (mut registries, mut extensions): (Vec<_>, Vec<_>) =
+        plugins::standard(desktop, gate).into_iter().partition(|p| {
+            p.describe().provides.iter().any(|service| {
+                matches!(
+                    service.as_str(),
+                    services::UI
+                        | services::PROVIDERS
+                        | services::RUNTIMES
+                        | services::SANDBOXES
+                        | services::ACCOUNTS
+                        | services::SESSION
+                        | "service.ui.shell"
+                )
+            })
+        });
+    registries.push(control);
+    extensions.push(rpc);
+    kernel.register_plugins(registries).await?;
+    kernel.register_plugins(extensions).await
 }
 
 pub fn build_router(kernel: Kernel, rpc: Arc<RpcAcpPlugin>) -> Router {

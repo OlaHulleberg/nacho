@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
+use nacho_contracts::ui::UiSurface;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -50,6 +51,23 @@ pub(crate) trait Host: Sync {
             let output = self.call(service, method, value).await?;
             serde_json::to_vec(&output)
                 .map_err(|error| HostError::new("serialize", error.to_string()))
+        })
+    }
+
+    fn call_surface<'a>(
+        &'a self,
+        service: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<UiSurface, HostError>> {
+        Box::pin(async move {
+            let bytes = self.call_bytes(service, "render_ui", input).await?;
+            if bytes.is_empty() {
+                serde_json::from_value(Value::Null)
+                    .map_err(|error| HostError::new("deserialize", error.to_string()))
+            } else {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| HostError::new("deserialize", error.to_string()))
+            }
         })
     }
 

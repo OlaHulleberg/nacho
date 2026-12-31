@@ -99,6 +99,9 @@ impl Exits {
     }
 
     pub fn prune(&mut self, root: Option<&UiNode>, now: Instant, reduced: bool) {
+        if self.entries.is_empty() {
+            return;
+        }
         let present = LazyCell::new(|| root.map(collect_keys).unwrap_or_default());
         self.entries.retain(|key, entry| {
             if let Some((rev_start, _)) = entry.reversing {
@@ -122,6 +125,9 @@ impl Exits {
     }
 
     pub fn frame(&self, key: &str, now: Instant, reduced: bool) -> Option<ExitFrame> {
+        if self.entries.is_empty() {
+            return None;
+        }
         let entry = self.entries.get(key)?;
         let progress = exit_progress(entry, now, reduced);
         let reversing = entry.reversing.is_some();
@@ -151,6 +157,9 @@ impl Exits {
         now: Instant,
         reduced: bool,
     ) -> Vec<(usize, String, UiNode)> {
+        if self.entries.is_empty() {
+            return Vec::new();
+        }
         let live_keys =
             LazyCell::new(|| children.iter().filter_map(node_key).collect::<HashSet<_>>());
         let mut out = Vec::new();

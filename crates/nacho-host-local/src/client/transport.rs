@@ -1,11 +1,10 @@
 #[cfg(feature = "desktop")]
 use std::path::Path;
-#[cfg(feature = "desktop")]
 use std::sync::Arc;
 
 use nacho_contracts::services;
 use nacho_contracts::ui::{UiActionReq, UiActionRes, UiClientContext, UiSnapshot, UiUpdateRes};
-use nacho_kernel::{Kernel, Payload};
+use nacho_kernel::{Kernel, Payload, ServiceOutput};
 use serde::de::DeserializeOwned;
 use serde_json::json;
 #[cfg(feature = "desktop")]
@@ -28,14 +27,19 @@ pub enum UiTransport {
     },
 }
 
-async fn query<R: DeserializeOwned>(
+async fn query<R: DeserializeOwned + Clone + Send + Sync + 'static>(
     kernel: &Kernel,
     method: &str,
     params: impl serde::Serialize,
 ) -> Result<R, ClientError> {
     let req = Payload::json(&params)?;
-    let payload = kernel.call_service(services::UI, method, req).await?;
-    decode(payload)
+    match kernel.call_service_native(services::UI, method, req).await? {
+        ServiceOutput::Native(val) => match val.downcast::<R>() {
+            Ok(arc) => Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())),
+            Err(_) => Err(ClientError::Decode("unexpected native UI response type".to_owned())),
+        },
+        ServiceOutput::Payload(payload) => decode(payload),
+    }
 }
 
 fn decode<R: DeserializeOwned>(payload: Payload) -> Result<R, ClientError> {

@@ -1,12 +1,20 @@
 use super::*;
 use futures_util::{StreamExt, stream};
-use nacho_contracts::protocol::ParallelCall;
 use nacho_kernel::dispatch::{DEFAULT_MAX_IN_FLIGHT, DEFAULT_STANDARD_TIMEOUT};
+use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 
 const RENDER_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Deserialize)]
+struct RawParallelCall {
+    service: String,
+    method: String,
+    #[serde(default)]
+    input: Option<Box<RawValue>>,
+}
 
 impl KernelControlPlugin {
     pub(super) async fn call_parallel(
@@ -14,7 +22,18 @@ impl KernelControlPlugin {
         caller: &Caller,
         input: Payload,
     ) -> Result<Payload, KernelError> {
-        let calls: Vec<ParallelCall> = input.parse_json()?;
+        let mut calls: Vec<RawParallelCall> = input.parse_json()?;
+        if calls.is_empty() {
+            return Ok(Payload {
+                content_type: Payload::JSON.to_owned(),
+                body: b"[]".to_vec(),
+            });
+        }
+        if calls.len() == 1 {
+            let call = calls.pop().ok_or_else(|| KernelError::plugin("parallel", "empty"))?;
+            let result = self.forward_with_timeout(caller, call).await;
+            return Payload::json(&[result]);
+        }
         let mut results: Vec<Result<Box<RawValue>, String>> =
             vec![Err("call timed out".to_owned()); calls.len()];
         let start = Instant::now();
@@ -38,11 +57,37 @@ impl KernelControlPlugin {
         Payload::json(&results)
     }
 
-    async fn forward(&self, caller: &Caller, call: ParallelCall) -> Result<Box<RawValue>, String> {
+    async fn forward_with_timeout(
+        &self,
+        caller: &Caller,
+        call: RawParallelCall,
+    ) -> Result<Box<RawValue>, String> {
+        let limit = if call.method == "render_ui" {
+            RENDER_TIMEOUT
+        } else {
+            DEFAULT_STANDARD_TIMEOUT
+        };
+        timeout_at(Instant::now() + limit, self.forward(caller, call))
+            .await
+            .unwrap_or_else(|_| Err("call timed out".to_owned()))
+    }
+
+    async fn forward(
+        &self,
+        caller: &Caller,
+        call: RawParallelCall,
+    ) -> Result<Box<RawValue>, String> {
         if call.service == services::KERNEL_CONTROL {
             return Err("cannot nest kernel control calls".into());
         }
-        let input = Payload::json(&call.input).map_err(|err| err.to_string())?;
+        let body = match call.input {
+            Some(raw) => raw.get().as_bytes().to_vec(),
+            None => b"null".to_vec(),
+        };
+        let input = Payload {
+            content_type: Payload::JSON.to_owned(),
+            body,
+        };
         let payload = self
             .kernel
             .forward_service(caller, &call.service, &call.method, input)
@@ -51,6 +96,8 @@ impl KernelControlPlugin {
         if payload.body.is_empty() {
             return RawValue::from_string("null".to_owned()).map_err(|err| err.to_string());
         }
-        serde_json::from_slice(&payload.body).map_err(|err| err.to_string())
+        String::from_utf8(payload.body)
+            .map_err(|err| err.to_string())
+            .and_then(|text| RawValue::from_string(text).map_err(|err| err.to_string()))
     }
 }

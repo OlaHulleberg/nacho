@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+pub(super) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
+pub(super) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiTone {
@@ -122,7 +131,7 @@ pub struct TextMotion {
     pub effect: TextMotionKind,
     pub duration_ms: u32,
     pub tint: UiTone,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub delay_ms: u32,
 }
 
@@ -152,10 +161,10 @@ pub struct ActionMatch {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitMotion {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub kind: ExitKind,
     pub duration_ms: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub collapse: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub on: Vec<ActionMatch>,
@@ -165,11 +174,11 @@ pub struct ExitMotion {
 pub struct AnimationSpec {
     pub kind: AnimationKind,
     pub duration_ms: u32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub easing: AnimationEasing,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub repeat: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub live: bool,
 }
 
@@ -688,57 +697,57 @@ pub struct NodeStyle {
     pub italic: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub change_action: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub axis: Axis,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gap: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resize_width: Option<Box<WidthResize>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_width: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_height_pct: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_height: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding_x: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub padding_y: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flex_grow: Option<u8>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bg: Option<SurfaceBg>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub border: Option<BorderSide>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub align: Option<Align>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub justify: Option<Justify>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub animation: Option<AnimationSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit: Option<Box<ExitMotion>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_motion: Option<Box<TextMotion>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub center_x: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub full_height: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hover_group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hover_timestamp_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hover_card: Option<Box<super::HoverCard>>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reveal_on_hover_group: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub window_region: WindowRegion,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colors: Option<NodeColors>,
@@ -785,9 +794,9 @@ pub enum DiffLineKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffLine {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub kind: DiffLineKind,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_no: Option<u32>,
     pub text: String,
 }
@@ -802,11 +811,11 @@ pub enum MenuDivider {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DropdownPin {
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub pinned: bool,
     #[serde(default)]
     pub action_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub payload: serde_json::Value,
 }
 
@@ -824,15 +833,15 @@ pub struct DropdownItemDetail {
 pub struct DropdownItem {
     pub id: String,
     pub label: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subgroup: Option<String>,
@@ -840,23 +849,23 @@ pub struct DropdownItem {
     pub subgroup_icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<DropdownItemDetail>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub divider: MenuDivider,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub active: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub tone: UiTone,
     #[serde(default)]
     pub service: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plugin_id: String,
     #[serde(default)]
     pub action_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub payload: serde_json::Value,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<DropdownPin>,
 }
 
@@ -864,27 +873,27 @@ pub struct DropdownItem {
 pub struct DropdownSegmentOption {
     pub id: String,
     pub label: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     pub icon: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub active: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
     #[serde(default)]
     pub service: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plugin_id: String,
     #[serde(default)]
     pub action_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub payload: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DropdownSegmentPicker {
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<DropdownSegmentOption>,
 }
 
@@ -893,25 +902,25 @@ pub struct DropdownAction {
     pub id: String,
     pub icon: String,
     pub tooltip: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub spin_while_pending: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub keep_open: bool,
     #[serde(default)]
     pub service: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub plugin_id: String,
     pub action_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub payload: serde_json::Value,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DropdownSidePanel {
     pub title: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<DropdownItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub footer_picker: Option<DropdownSegmentPicker>,

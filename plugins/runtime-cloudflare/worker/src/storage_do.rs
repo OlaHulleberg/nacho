@@ -89,8 +89,59 @@ fn encode<T: serde::Serialize>(value: &T) -> Result<String, KernelError> {
     serde_json::to_string(value).map_err(json_failure)
 }
 
-fn char_count(text: &str) -> i64 {
-    text.chars().count() as i64
+fn prefix_upper_bound(prefix: &str) -> Option<String> {
+    if prefix.is_empty() {
+        return None;
+    }
+    for (idx, ch) in prefix.char_indices().rev() {
+        let code = u32::from(ch);
+        let next = if code == 0xD7FF {
+            Some('\u{E000}')
+        } else if code < 0x10_FFFF {
+            char::from_u32(code + 1)
+        } else {
+            None
+        };
+        if let Some(next_ch) = next {
+            let mut out = String::with_capacity(idx + next_ch.len_utf8());
+            out.push_str(&prefix[..idx]);
+            out.push(next_ch);
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn kv_range_sql(
+    select_cols: &str,
+    namespace: String,
+    prefix: &str,
+    after: Option<&str>,
+    limit_plus_one: Option<usize>,
+) -> (String, Vec<SqlStorageValue>) {
+    let mut sql = format!("SELECT {select_cols} FROM kv WHERE namespace = ?");
+    let mut params: Vec<SqlStorageValue> = vec![namespace.into()];
+    match after {
+        Some(cursor) if cursor >= prefix => {
+            sql.push_str(" AND key > ?");
+            params.push(cursor.to_owned().into());
+        }
+        _ if !prefix.is_empty() => {
+            sql.push_str(" AND key >= ?");
+            params.push(prefix.to_owned().into());
+        }
+        _ => {}
+    }
+    if let Some(upper) = prefix_upper_bound(prefix) {
+        sql.push_str(" AND key < ?");
+        params.push(upper.into());
+    }
+    sql.push_str(" ORDER BY key");
+    if let Some(limit) = limit_plus_one {
+        sql.push_str(" LIMIT ?");
+        params.push((limit as i64).into());
+    }
+    (sql, params)
 }
 
 fn value_fingerprint(value_json: &str) -> (String, usize) {
@@ -387,10 +438,9 @@ impl DoSqliteStoragePlugin {
             .unwrap_or(DEFAULT_LIST_LIMIT)
             .clamp(1, MAX_LIST_LIMIT);
         let mut keys: Vec<String> = overlay
-            .list(&req.prefix)
-            .into_iter()
-            .map(|entry| entry.key)
-            .filter(|key| after.is_none_or(|cursor| key.as_str() > cursor))
+            .iter_range(&req.prefix, after)
+            .take(limit + 1)
+            .map(|(key, _)| key.to_owned())
             .collect();
         let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
         keys.truncate(limit);
@@ -415,13 +465,19 @@ impl DoSqliteStoragePlugin {
             .limit
             .unwrap_or(DEFAULT_PAGE_LIMIT)
             .clamp(1, MAX_PAGE_LIMIT);
-        let mut entries: Vec<KvEntry> = overlay
-            .list(&req.prefix)
-            .into_iter()
-            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+        let mut rows: Vec<(&str, &Value)> = overlay
+            .iter_range(&req.prefix, after)
+            .take(limit + 1)
             .collect();
-        let next = (entries.len() > limit).then(|| entries[limit - 1].key.clone());
-        entries.truncate(limit);
+        let next = (rows.len() > limit).then(|| rows[limit - 1].0.to_owned());
+        rows.truncate(limit);
+        let entries = rows
+            .into_iter()
+            .map(|(key, value)| KvEntry {
+                key: key.to_owned(),
+                value: value.clone(),
+            })
+            .collect();
         Ok(KvListPageRes { entries, next })
     }
 
@@ -443,18 +499,17 @@ impl DoSqliteStoragePlugin {
             .limit
             .unwrap_or(DEFAULT_LIST_LIMIT)
             .clamp(1, MAX_LIST_LIMIT);
-        let mut rows: Vec<KvEntry> = overlay
-            .list(&req.prefix)
-            .into_iter()
-            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+        let mut rows: Vec<(&str, &Value)> = overlay
+            .iter_range(&req.prefix, after)
+            .take(limit + 1)
             .collect();
-        let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
+        let next = (rows.len() > limit).then(|| rows[limit - 1].0.to_owned());
         rows.truncate(limit);
         let entries = rows
             .into_iter()
-            .filter_map(|entry| {
-                entry.value.as_str().map(|content| KvEntrySize {
-                    key: entry.key,
+            .filter_map(|(key, value)| {
+                value.as_str().map(|content| KvEntrySize {
+                    key: key.to_owned(),
                     size_bytes: content.len(),
                 })
             })
@@ -480,25 +535,24 @@ impl DoSqliteStoragePlugin {
             .limit
             .unwrap_or(DEFAULT_HASH_LIMIT)
             .clamp(1, MAX_HASH_LIMIT);
-        let mut rows: Vec<KvEntry> = overlay
-            .list(&req.prefix)
-            .into_iter()
-            .filter(|entry| after.is_none_or(|cursor| entry.key.as_str() > cursor))
+        let mut rows: Vec<(&str, &Value)> = overlay
+            .iter_range(&req.prefix, after)
+            .take(limit + 1)
             .collect();
-        let next = (rows.len() > limit).then(|| rows[limit - 1].key.clone());
+        let next = (rows.len() > limit).then(|| rows[limit - 1].0.to_owned());
         rows.truncate(limit);
         let entries = rows
             .into_iter()
-            .map(|entry| {
-                let (sha256, size_bytes) = match entry.value.as_str() {
+            .map(|(key, value)| {
+                let (sha256, size_bytes) = match value.as_str() {
                     Some(text) => (hex_lower(Sha256::digest(text.as_bytes())), text.len()),
                     None => {
-                        let raw = serde_json::to_string(&entry.value).unwrap_or_default();
+                        let raw = serde_json::to_string(value).unwrap_or_default();
                         (hex_lower(Sha256::digest(raw.as_bytes())), raw.len())
                     }
                 };
                 KvEntryHash {
-                    key: entry.key,
+                    key: key.to_owned(),
                     sha256,
                     size_bytes,
                 }
@@ -652,16 +706,14 @@ impl DoSqliteStoragePlugin {
             .limit
             .unwrap_or(DEFAULT_LIST_LIMIT)
             .clamp(1, MAX_LIST_LIMIT);
-        let rows: Vec<KeyRow> = self.rows(
-            "SELECT key FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
-            vec![
-                req.namespace.into(),
-                char_count(&req.prefix).into(),
-                req.prefix.into(),
-                req.after.unwrap_or_default().into(),
-                ((limit + 1) as i64).into(),
-            ],
-        )?;
+        let (sql, params) = kv_range_sql(
+            "key",
+            req.namespace,
+            &req.prefix,
+            req.after.as_deref(),
+            Some(limit + 1),
+        );
+        let rows: Vec<KeyRow> = self.rows(&sql, params)?;
         let mut keys: Vec<String> = rows.into_iter().map(|row| row.key).collect();
         let next = (keys.len() > limit).then(|| keys[limit - 1].clone());
         keys.truncate(limit);
@@ -673,16 +725,14 @@ impl DoSqliteStoragePlugin {
             .limit
             .unwrap_or(DEFAULT_PAGE_LIMIT)
             .clamp(1, MAX_PAGE_LIMIT);
-        let rows: Vec<KvRow> = self.rows(
-            "SELECT key, value FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
-            vec![
-                req.namespace.into(),
-                char_count(&req.prefix).into(),
-                req.prefix.into(),
-                req.after.unwrap_or_default().into(),
-                ((limit + 1) as i64).into(),
-            ],
-        )?;
+        let (sql, params) = kv_range_sql(
+            "key, value",
+            req.namespace,
+            &req.prefix,
+            req.after.as_deref(),
+            Some(limit + 1),
+        );
+        let rows: Vec<KvRow> = self.rows(&sql, params)?;
         let has_more = rows.len() > limit;
         let mut entries = Vec::with_capacity(rows.len().min(limit));
         for row in rows.into_iter().take(limit) {
@@ -702,16 +752,14 @@ impl DoSqliteStoragePlugin {
             .limit
             .unwrap_or(DEFAULT_LIST_LIMIT)
             .clamp(1, MAX_LIST_LIMIT);
-        let rows: Vec<KeySizeRow> = self.rows(
-            "SELECT key, CASE WHEN json_type(value) = 'text' THEN length(CAST(json_extract(value, '$') AS BLOB)) ELSE 0 END AS size_bytes FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
-            vec![
-                req.namespace.into(),
-                char_count(&req.prefix).into(),
-                req.prefix.into(),
-                req.after.unwrap_or_default().into(),
-                ((limit + 1) as i64).into(),
-            ],
-        )?;
+        let (sql, params) = kv_range_sql(
+            "key, CASE WHEN json_type(value) = 'text' THEN length(CAST(json_extract(value, '$') AS BLOB)) ELSE 0 END AS size_bytes",
+            req.namespace,
+            &req.prefix,
+            req.after.as_deref(),
+            Some(limit + 1),
+        );
+        let rows: Vec<KeySizeRow> = self.rows(&sql, params)?;
         let mut entries = rows
             .into_iter()
             .map(|row| KvEntrySize {
@@ -729,16 +777,14 @@ impl DoSqliteStoragePlugin {
             .limit
             .unwrap_or(DEFAULT_HASH_LIMIT)
             .clamp(1, MAX_HASH_LIMIT);
-        let rows: Vec<KvRow> = self.rows(
-            "SELECT key, value FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? AND key > ? ORDER BY key LIMIT ?",
-            vec![
-                req.namespace.into(),
-                char_count(&req.prefix).into(),
-                req.prefix.into(),
-                req.after.unwrap_or_default().into(),
-                ((limit + 1) as i64).into(),
-            ],
-        )?;
+        let (sql, params) = kv_range_sql(
+            "key, value",
+            req.namespace,
+            &req.prefix,
+            req.after.as_deref(),
+            Some(limit + 1),
+        );
+        let rows: Vec<KvRow> = self.rows(&sql, params)?;
         let has_more = rows.len() > limit;
         let mut entries = Vec::with_capacity(rows.len().min(limit));
         for row in rows.into_iter().take(limit) {
@@ -756,21 +802,8 @@ impl DoSqliteStoragePlugin {
     }
 
     fn kv_list_sync(&self, req: storage::KvListReq) -> Result<storage::KvListRes, KernelError> {
-        let rows: Vec<KvRow> = if req.prefix.is_empty() {
-            self.rows(
-                "SELECT key, value FROM kv WHERE namespace = ? ORDER BY key",
-                vec![req.namespace.into()],
-            )?
-        } else {
-            self.rows(
-                "SELECT key, value FROM kv WHERE namespace = ? AND substr(key, 1, ?) = ? ORDER BY key",
-                vec![
-                    req.namespace.into(),
-                    char_count(&req.prefix).into(),
-                    req.prefix.into(),
-                ],
-            )?
-        };
+        let (sql, params) = kv_range_sql("key, value", req.namespace, &req.prefix, None, None);
+        let rows: Vec<KvRow> = self.rows(&sql, params)?;
         let entries = rows
             .into_iter()
             .map(|row| {
@@ -1163,13 +1196,14 @@ impl PluginInstance for DoSqliteStoragePlugin {
 }
 
 pub(crate) fn hex_lower(bytes: impl AsRef<[u8]>) -> String {
-    use std::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let bytes = bytes.as_ref();
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(&mut out, "{byte:02x}");
+    let mut out = vec![0u8; bytes.len() * 2];
+    for (idx, &byte) in bytes.iter().enumerate() {
+        out[idx * 2] = HEX[usize::from(byte >> 4)];
+        out[idx * 2 + 1] = HEX[usize::from(byte & 0x0f)];
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
 }
 
 pub(crate) async fn refresh_zones(env: &worker::Env, sql: &SqlStorage) -> Result<(), KernelError> {

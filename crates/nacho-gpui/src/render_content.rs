@@ -183,7 +183,13 @@ fn render_selectable_text(
         .into_any_element()
 }
 
-pub fn escape_plain_html(text: &str) -> String {
+pub fn escape_plain_html(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'\n' | b'\r'))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len() + 16);
     for ch in text.chars() {
         match ch {
@@ -195,7 +201,7 @@ pub fn escape_plain_html(text: &str) -> String {
             other => out.push(other),
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 pub fn build_markdown_style(palette: NachoPalette) -> TextViewStyle {

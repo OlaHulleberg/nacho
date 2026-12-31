@@ -151,7 +151,7 @@ fn box_exit_frame(
     let key = style.key.as_deref()?;
     rctx.app
         .exits
-        .frame(key, std::time::Instant::now(), rctx.cx.reduce_motion())
+        .frame(key, rctx.frame_now, rctx.reduce_motion)
 }
 
 fn render_box(

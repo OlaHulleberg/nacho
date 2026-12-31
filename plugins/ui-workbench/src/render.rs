@@ -89,11 +89,11 @@ pub(crate) fn needs_git_status(drawer: &str) -> bool {
     matches!(drawer, "changes" | "diff")
 }
 
-pub(crate) async fn render<H: Host>(
+pub(crate) async fn render_surface<H: Host>(
     host: &H,
     mode: LoadMode,
     client_context: Option<UiClientContext>,
-) -> Result<Value, HostError> {
+) -> Result<UiSurface, HostError> {
     let mut studio = state::load(host).await?;
     if matches!(
         client_context.as_ref().map(|context| context.viewport),
@@ -102,7 +102,7 @@ pub(crate) async fn render<H: Host>(
         studio.use_page();
     }
     if studio.closed() {
-        return surface(nodes::boxed(NodeStyle::default(), Vec::new()));
+        return Ok(build_surface(nodes::boxed(NodeStyle::default(), Vec::new())));
     }
     let batch = load_initial_batch(host, &studio).await;
     if !studio.compact {
@@ -120,20 +120,28 @@ pub(crate) async fn render<H: Host>(
         body,
     ];
     if studio.compact {
-        surface(nodes::page(frame_children))
+        Ok(build_surface(nodes::page(frame_children)))
     } else {
-        surface(nodes::frame(frame_children))
+        Ok(build_surface(nodes::frame(frame_children)))
     }
 }
 
-fn surface(root: UiNode) -> Result<Value, HostError> {
-    encode(&UiSurface {
+pub(crate) async fn render<H: Host>(
+    host: &H,
+    mode: LoadMode,
+    client_context: Option<UiClientContext>,
+) -> Result<Value, HostError> {
+    encode(&render_surface(host, mode, client_context).await?)
+}
+
+fn build_surface(root: UiNode) -> UiSurface {
+    UiSurface {
         id: SURFACE_ID.to_owned(),
         plugin_id: ID.to_owned(),
         service: SERVICE.to_owned(),
         priority: PRIORITY,
         root,
-    })
+    }
 }
 
 fn builtin(id: &str) -> bool {

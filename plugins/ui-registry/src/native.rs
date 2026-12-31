@@ -1,8 +1,11 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use nacho_contracts::services;
-use nacho_contracts::ui::{UiClientContext, UiSnapshot, UiUpdateRes};
-use nacho_kernel::{BoxFuture, Context, KernelError, Manifest, Payload, PluginInstance};
+use nacho_contracts::ui::{UiClientContext, UiSnapshot, UiSurface, UiUpdateRes};
+use nacho_kernel::{
+    BoxFuture, Caller, Context, KernelError, Manifest, NativeInvoke, NativeValue, Payload,
+    PluginInstance, ServiceOutput,
+};
 use serde_json::Value;
 
 use crate::api;
@@ -41,12 +44,12 @@ impl UiRegistryNativePlugin {
         cache.apply_sync_op(&op);
     }
 
-    async fn build_cached_snapshot(
+    async fn build_cached_snapshot_native(
         &self,
         host: &ContextHost,
         include_surfaces: bool,
         client_context: Option<UiClientContext>,
-    ) -> Result<UiSnapshot, KernelError> {
+    ) -> Result<Arc<UiSnapshot>, KernelError> {
         let plan = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.plan_build(client_context)
@@ -64,16 +67,66 @@ impl UiRegistryNativePlugin {
             (&plan.render_req, include_surfaces),
         )
         .await;
-        let built = snapshot::assemble_snapshot(&meta, rendered, include_surfaces, plan.version);
+        let built = Arc::new(snapshot::assemble_snapshot(
+            &meta,
+            rendered,
+            include_surfaces,
+            plan.version,
+        ));
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         cache.finish_build(CompletedBuild {
             version: plan.version,
             meta,
             rendered_providers: providers,
-            snapshot: built.clone(),
+            snapshot: Arc::clone(&built),
+            bytes: None,
             include_surfaces,
         });
         Ok(built)
+    }
+
+    async fn build_cached_snapshot_bytes(
+        &self,
+        host: &ContextHost,
+        include_surfaces: bool,
+        client_context: Option<UiClientContext>,
+    ) -> Result<Vec<u8>, KernelError> {
+        let plan = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.plan_build(client_context)
+        };
+        let meta = match plan.cached_meta {
+            Some(meta) => meta,
+            None => snapshot::load_meta(host).await.map_err(kernel_error)?,
+        };
+        let mut providers = plan.cached_providers;
+        let rendered = snapshot::render_providers_incremental(
+            host,
+            &meta,
+            &mut providers,
+            plan.dirty_providers.as_ref(),
+            (&plan.render_req, include_surfaces),
+        )
+        .await;
+        let built = Arc::new(snapshot::assemble_snapshot(
+            &meta,
+            rendered,
+            include_surfaces,
+            plan.version,
+        ));
+        let serialized = serde_json::to_vec(built.as_ref())
+            .map_err(|e| KernelError::Serialization(e.to_string()))?;
+        let arc_bytes: Arc<[u8]> = Arc::from(serialized.as_slice());
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache.finish_build(CompletedBuild {
+            version: plan.version,
+            meta,
+            rendered_providers: providers,
+            snapshot: built,
+            bytes: Some(arc_bytes),
+            include_surfaces,
+        });
+        Ok(serialized)
     }
 
     async fn serve_snapshot(
@@ -99,15 +152,12 @@ impl UiRegistryNativePlugin {
             cache.try_get_snapshot_bytes(include_surfaces, query.client_context.as_ref())
         };
         if let Some(body) = hit {
-            return Ok(Payload {
-                content_type: "application/json".to_owned(),
-                body,
-            });
+            return Ok(json_payload(body));
         }
-        let built = self
-            .build_cached_snapshot(host, include_surfaces, query.client_context)
+        let body = self
+            .build_cached_snapshot_bytes(host, include_surfaces, query.client_context)
             .await?;
-        Payload::json(&built)
+        Ok(json_payload(body))
     }
 
     async fn serve_update(
@@ -126,17 +176,128 @@ impl UiRegistryNativePlugin {
             )
         };
         if let Some(body) = hit {
-            return Ok(Payload {
-                content_type: "application/json".to_owned(),
-                body,
-            });
+            return Ok(json_payload(body));
         }
-        let built = self
-            .build_cached_snapshot(host, include_surfaces, query.client_context)
+        let raw = self
+            .build_cached_snapshot_bytes(host, include_surfaces, query.client_context)
             .await?;
-        Payload::json(&UiUpdateRes::Snapshot {
-            snapshot: Box::new(built),
-        })
+        let mut out = Vec::with_capacity(raw.len() + 32);
+        out.extend_from_slice(br#"{"kind":"snapshot","snapshot":"#);
+        out.extend_from_slice(&raw);
+        out.push(b'}');
+        Ok(json_payload(out))
+    }
+
+    fn try_serve_cached(
+        &self,
+        method: &str,
+        input: Payload,
+    ) -> Result<Result<Payload, KernelError>, Payload> {
+        if nacho_kernel::dispatch::is_staging() {
+            return Err(input);
+        }
+        let query = match request_json(&input).and_then(|v| api::query(v).map_err(kernel_error)) {
+            Ok(q) => q,
+            Err(err) => return Ok(Err(err)),
+        };
+        if method == "get_snapshot" && query.request.bypass_cache {
+            return Err(input);
+        }
+        let include_surfaces = query
+            .request
+            .include_surfaces
+            .unwrap_or(method == "get_snapshot");
+        let hit = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if method == "get_snapshot" {
+                cache.try_get_snapshot_bytes(include_surfaces, query.client_context.as_ref())
+            } else {
+                cache.try_get_update_bytes(
+                    query.request.since_version,
+                    include_surfaces,
+                    query.client_context.as_ref(),
+                )
+            }
+        };
+        match hit {
+            Some(body) => Ok(Ok(json_payload(body))),
+            None => Err(input),
+        }
+    }
+
+    fn serve_native<'a>(&'a self, method: &'a str, input: Payload) -> NativeInvoke<'a> {
+        if nacho_kernel::dispatch::is_staging() {
+            return NativeInvoke::Unsupported(input);
+        }
+        let query = match request_json(&input).and_then(|v| api::query(v).map_err(kernel_error)) {
+            Ok(q) => q,
+            Err(err) => return NativeInvoke::Ready(Err(err)),
+        };
+        let include_surfaces = query
+            .request
+            .include_surfaces
+            .unwrap_or(method == "get_snapshot");
+        if method == "get_snapshot" && !query.request.bypass_cache {
+            let hit = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_get_snapshot(include_surfaces, query.client_context.as_ref());
+            if let Some(snap) = hit {
+                return NativeInvoke::Ready(Ok(snap as NativeValue));
+            }
+        } else if method == "get_update" {
+            let hit = self
+                .cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_get_update(
+                    query.request.since_version,
+                    include_surfaces,
+                    query.client_context.as_ref(),
+                );
+            if let Some(update) = hit {
+                return NativeInvoke::Ready(Ok(Arc::new(update) as NativeValue));
+            }
+        }
+        let is_snapshot = method == "get_snapshot";
+        NativeInvoke::Pending(Box::pin(self.serve_native_miss(
+            is_snapshot,
+            include_surfaces,
+            query.request.bypass_cache,
+            query.client_context,
+        )))
+    }
+
+    async fn serve_native_miss(
+        &self,
+        is_snapshot: bool,
+        include_surfaces: bool,
+        bypass_cache: bool,
+        client_context: Option<UiClientContext>,
+    ) -> Result<NativeValue, KernelError> {
+        let ctx = self.context()?;
+        let host = ContextHost { ctx };
+        if is_snapshot {
+            let snap = if bypass_cache {
+                Arc::new(
+                    snapshot::build_with_options(&host, include_surfaces, client_context, true)
+                        .await
+                        .map_err(kernel_error)?,
+                )
+            } else {
+                self.build_cached_snapshot_native(&host, include_surfaces, client_context)
+                    .await?
+            };
+            return Ok(snap as NativeValue);
+        }
+        let snap = self
+            .build_cached_snapshot_native(&host, include_surfaces, client_context)
+            .await?;
+        let update = UiUpdateRes::Snapshot {
+            snapshot: Box::new((*snap).clone()),
+        };
+        Ok(Arc::new(update) as NativeValue)
     }
 }
 
@@ -188,6 +349,39 @@ impl Host for ContextHost {
         })
     }
 
+    fn call_surface<'a>(
+        &'a self,
+        service: &'a str,
+        input: Vec<u8>,
+    ) -> HostFuture<'a, Result<UiSurface, HostError>> {
+        let ctx = self.ctx.clone();
+        Box::pin(async move {
+            let payload = Payload {
+                content_type: "application/json".to_owned(),
+                body: input,
+            };
+            match ctx
+                .call_service_native(service, "render_ui", payload)
+                .await
+                .map_err(host_error)?
+            {
+                ServiceOutput::Native(val) => match val.downcast::<UiSurface>() {
+                    Ok(arc) => Ok(Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())),
+                    Err(_) => Err(HostError::new("deserialize", "unexpected native surface type")),
+                },
+                ServiceOutput::Payload(resp) => {
+                    if resp.body.is_empty() {
+                        serde_json::from_value(Value::Null)
+                            .map_err(|error| HostError::new("deserialize", error.to_string()))
+                    } else {
+                        serde_json::from_slice(&resp.body)
+                            .map_err(|error| HostError::new("deserialize", error.to_string()))
+                    }
+                }
+            }
+        })
+    }
+
     fn emit<'a>(&'a self, topic: &'a str, data: Value) -> HostFuture<'a, Result<(), HostError>> {
         let ctx = self.ctx.clone();
         Box::pin(async move {
@@ -231,6 +425,11 @@ impl PluginInstance for UiRegistryNativePlugin {
         })
     }
 
+    fn try_on_event_sync(&self, topic: &str, payload: &Payload) -> bool {
+        self.handle_event(topic, payload);
+        true
+    }
+
     fn on_event<'a>(
         &'a self,
         topic: &'a str,
@@ -249,6 +448,32 @@ impl PluginInstance for UiRegistryNativePlugin {
                 .reset();
             Ok(())
         })
+    }
+
+    fn invoke_native<'a>(
+        &'a self,
+        _caller: &'a Caller,
+        service: &'a str,
+        method: &'a str,
+        input: Payload,
+    ) -> NativeInvoke<'a> {
+        if service == services::UI && matches!(method, "get_snapshot" | "get_update") {
+            return self.serve_native(method, input);
+        }
+        NativeInvoke::Unsupported(input)
+    }
+
+    fn try_invoke_sync(
+        &self,
+        _caller: &Caller,
+        service: &str,
+        method: &str,
+        input: Payload,
+    ) -> Result<Result<Payload, KernelError>, Payload> {
+        if service == services::UI && matches!(method, "get_snapshot" | "get_update") {
+            return self.try_serve_cached(method, input);
+        }
+        Err(input)
     }
 
     fn invoke_service<'a>(
@@ -318,4 +543,11 @@ fn host_error(error: KernelError) -> HostError {
 
 fn kernel_error(error: HostError) -> KernelError {
     KernelError::plugin(error.code, error.message)
+}
+
+fn json_payload(body: Vec<u8>) -> Payload {
+    Payload {
+        content_type: "application/json".to_owned(),
+        body,
+    }
 }

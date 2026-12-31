@@ -134,10 +134,15 @@ pub(crate) fn assemble_snapshot(
     let mut surfaces = meta.surfaces.clone();
     surfaces.extend(rendered);
     surfaces.sort_by(order_surface);
-    let root = resolve_root(&surfaces);
-    if !include_surfaces && root.is_some() {
-        surfaces.clear();
-    }
+    let root = if include_surfaces {
+        resolve_root(&surfaces)
+    } else {
+        let top = surfaces.pop().map(|surface| surface.root);
+        if top.is_some() {
+            surfaces.clear();
+        }
+        top
+    };
     UiSnapshot {
         version,
         root,
@@ -160,7 +165,7 @@ pub(crate) async fn render_providers_incremental<H: Host>(
         let mut rendered = Vec::with_capacity(meta.providers.len());
         for provider in &meta.providers {
             if let Some(surface) =
-                render_or_reuse_provider(host, provider, cached, dirty_providers, req).await
+                render_or_reuse_provider(host, provider, cached, dirty_providers, (req, true)).await
             {
                 rendered.push(surface);
             }
@@ -168,6 +173,7 @@ pub(crate) async fn render_providers_incremental<H: Host>(
         return rendered;
     }
     let highest_static = meta.surfaces.last();
+    let cache_surface = meta.providers.len() > 1;
     for provider in meta.providers.iter().rev() {
         if let Some(best) = highest_static
             && provider.priority < best.priority
@@ -175,7 +181,8 @@ pub(crate) async fn render_providers_incremental<H: Host>(
             break;
         }
         if let Some(surface) =
-            render_or_reuse_provider(host, provider, cached, dirty_providers, req).await
+            render_or_reuse_provider(host, provider, cached, dirty_providers, (req, cache_surface))
+                .await
         {
             return vec![surface];
         }
@@ -188,14 +195,18 @@ async fn render_or_reuse_provider<H: Host>(
     provider: &RegisterUiProviderReq,
     cached: &mut BTreeMap<String, UiSurface>,
     dirty_providers: Option<&BTreeSet<String>>,
-    req: &UiRenderReq,
+    (req, cache_surface): (&UiRenderReq, bool),
 ) -> Option<UiSurface> {
     let is_dirty = dirty_providers.is_none_or(|set| set.contains(&provider.id));
     if !is_dirty && let Some(surface) = cached.get(&provider.id) {
         return Some(surface.clone());
     }
     if let Some(surface) = invoke_provider(host, provider, req).await {
-        cached.insert(provider.id.clone(), surface.clone());
+        if cache_surface {
+            cached.insert(provider.id.clone(), surface.clone());
+        } else {
+            cached.remove(&provider.id);
+        }
         return Some(surface);
     }
     cached.remove(&provider.id);
@@ -207,7 +218,10 @@ async fn invoke_provider<H: Host>(
     provider: &RegisterUiProviderReq,
     req: &UiRenderReq,
 ) -> Option<UiSurface> {
-    match call_json(host, &provider.service, "render_ui", req).await {
+    let Ok(body) = serde_json::to_vec(req) else {
+        return None;
+    };
+    match host.call_surface(&provider.service, body).await {
         Ok(surface) => Some(surface),
         Err(error) => {
             if error.code == "deserialize" {
