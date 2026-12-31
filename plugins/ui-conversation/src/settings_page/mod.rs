@@ -105,7 +105,7 @@ pub(crate) async fn page<H: Host>(
         resolve_tab_with_extras(&studio.settings_tab, &extras)
     };
     let show_navigation = !compact || index;
-    let accounts = if show_navigation || tab == "account" {
+    let accounts = if tab == "account" {
         call_json(host, services::ACCOUNTS, "list", &Value::Null)
             .await
             .unwrap_or_default()
@@ -454,20 +454,7 @@ fn settings_nav(view: &NavView<'_>) -> UiNode {
         },
         items,
     );
-    let mut rail = vec![list, session_actions(footer.clone())];
-    if !view.mobile
-        && let Some(account) = accounts::signed_in_workspace(view.accounts)
-        && let Some(button) = accounts::sign_out_button(account, "settings-footer-signout")
-    {
-        rail.push(nodes::boxed(
-            NodeStyle {
-                padding_y: Some(10),
-                ..footer
-            },
-            vec![button],
-        ));
-    }
-    settings_nav_panel(rail)
+    settings_nav_panel(vec![list, session_actions(footer)])
 }
 
 pub(super) fn session_actions(style: NodeStyle) -> UiNode {
