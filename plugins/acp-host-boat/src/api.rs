@@ -1,7 +1,10 @@
 use nacho_boat_client::{
     Connection,
     cloud::{Pool, ProbeMode},
-    http::{is_stopping_conflict_error, is_vm_in_use_error, resume_sandbox, stop_sandbox},
+    http::{
+        is_starting_conflict_error, is_stopping_conflict_error, is_vm_in_use_error,
+        resume_sandbox, stop_sandbox,
+    },
     lease::now_epoch_ms,
     ownership::{ResumeBoundReq, Scope},
 };
@@ -601,7 +604,9 @@ async fn try_direct_resume<H: Host>(
     let rec = match scope.resume_bound(host, cfg, &resume_req).await {
         Ok(Some(rec)) => rec,
         Ok(None) => return Ok(None),
-        Err(err) if is_stopping_conflict_error(&err) => return Ok(None),
+        Err(err) if is_stopping_conflict_error(&err) || is_starting_conflict_error(&err) => {
+            return Ok(None);
+        }
         Err(err) if is_vm_in_use_error(&err) => return Ok(None),
         Err(err) => return Err(err),
     };
@@ -1173,7 +1178,11 @@ async fn wake_vm_to_ready<H: Host>(
     };
     let sleeping = lease::is_stopped_state(&record.state);
     let resumed = if sleeping {
-        resume_sandbox(host, cfg, &record.id, &cfg.machine_type, op_ttl_secs).await?
+        match resume_sandbox(host, cfg, &record.id, &cfg.machine_type, op_ttl_secs).await {
+            Ok(rec) => rec,
+            Err(err) if is_starting_conflict_error(&err) => None,
+            Err(err) => return Err(err),
+        }
     } else {
         None
     };

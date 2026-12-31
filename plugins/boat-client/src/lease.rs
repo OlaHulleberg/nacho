@@ -5,7 +5,11 @@ use std::task::{Context, Poll};
 use serde_json::{Value, json};
 
 use crate::host::{Host, HostError};
-use crate::{Connection, http::boat_json, ownership::get_verified};
+use crate::{
+    Connection,
+    http::{boat_json, is_starting_conflict_error},
+    ownership::get_verified,
+};
 
 pub const DEFAULT_IDLE_TTL_SECS: u64 = 60;
 pub const DEFAULT_ACTIVE_OP_TTL_SECS: u64 = 900;
@@ -94,13 +98,20 @@ pub struct LeaseRunCtx<'a> {
 }
 
 pub fn is_active_state(state: &str) -> bool {
-    matches!(state, "ready" | "running" | "idle" | "provisioned")
+    matches!(state, "ready" | "running" | "idle")
 }
 
 pub fn is_waking_state(state: &str) -> bool {
     matches!(
         state,
-        "provisioning" | "cloning" | "resuming" | "starting" | "creating" | "pending" | "booting"
+        "provisioning"
+            | "provisioned"
+            | "cloning"
+            | "resuming"
+            | "starting"
+            | "creating"
+            | "pending"
+            | "booting"
     )
 }
 
@@ -170,8 +181,48 @@ pub async fn extend_lease<H: Host>(
         "ttlSeconds": ttl_secs.max(1),
         "extendOnly": true,
     });
-    let val = boat_json(host, cfg, "PATCH", &path, Some(body)).await?;
+    let val = match boat_json(host, cfg, "PATCH", &path, Some(body.clone())).await {
+        Ok(val) => val,
+        Err(err) if is_starting_conflict_error(&err) => {
+            wait_active_for_lease(host, cfg, sandbox_id).await?;
+            boat_json(host, cfg, "PATCH", &path, Some(body)).await?
+        }
+        Err(err) => return Err(err),
+    };
     verify_lease_response(sandbox_id, &val, ttl_secs, now_epoch_ms())
+}
+
+async fn wait_active_for_lease<H: Host>(
+    host: &H,
+    cfg: &Connection,
+    sandbox_id: &str,
+) -> Result<(), HostError> {
+    let policy = LeasePolicy::from_config(cfg);
+    let started_ms = now_epoch_ms();
+    let poll_ms = policy.ready_poll_interval_ms.max(1);
+    let path = format!("/sandboxes/{sandbox_id}");
+    let mut attempt = 0;
+    loop {
+        let raw = boat_json(host, cfg, "GET", &path, None).await?;
+        let rec = parse_sandbox_record(&raw);
+        if is_active_state(&rec.state) {
+            return Ok(());
+        }
+        if !rec.state.is_empty() && !is_waking_state(&rec.state) {
+            return Err(non_ready_error(sandbox_id, &rec.state));
+        }
+        let elapsed = now_epoch_ms().saturating_sub(started_ms);
+        if elapsed >= policy.ready_timeout_ms {
+            return Err(ready_timeout_error(
+                sandbox_id,
+                policy.ready_timeout_ms,
+                &rec.state,
+            ));
+        }
+        let remaining = policy.ready_timeout_ms.saturating_sub(elapsed);
+        sleep_ms(poll_backoff_ms(poll_ms, attempt).min(remaining)).await;
+        attempt += 1;
+    }
 }
 
 pub fn verify_lease_response(

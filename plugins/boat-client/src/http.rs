@@ -105,9 +105,27 @@ fn stopping(body: &str) -> bool {
             .any(|s| lower.contains(s))
 }
 
+fn starting(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    !lower.contains("does not fit")
+        && !lower.contains("vm is in use")
+        && [
+            "still starting",
+            "cloning",
+            "provisioning",
+            "provisioned",
+            "booting",
+            "creating",
+            "starting",
+            "pending",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+}
+
 fn transient(res: &Result<HttpResponse, HostError>) -> bool {
     match res {
-        Ok(r) if r.status == 409 => stopping(&r.body),
+        Ok(r) if r.status == 409 => stopping(&r.body) || starting(&r.body),
         Ok(r) => matches!(r.status, 429 | 504 | 520..=524),
         Err(e) => is_transport_error(&e.code),
     }
@@ -239,6 +257,7 @@ pub fn map_http_error(status: u16, body: &str) -> HostError {
         }
         409 if body.to_ascii_lowercase().contains("vm is in use") => "boat_vm_in_use",
         409 if stopping(body) => "boat_sandbox_stopping",
+        409 if starting(body) => "boat_sandbox_starting",
         409 if body.to_ascii_lowercase().contains("does not fit") => "boat_tier_rejected",
         400 | 422 => "boat_invalid_request",
         404 => "boat_not_found",
@@ -296,6 +315,10 @@ pub(crate) fn is_stopping_conflict(err: &HostError) -> bool {
 
 pub fn is_stopping_conflict_error(err: &HostError) -> bool {
     is_stopping_conflict(err)
+}
+
+pub fn is_starting_conflict_error(err: &HostError) -> bool {
+    err.code == "boat_sandbox_starting"
 }
 
 pub fn is_not_found_error(err: &HostError) -> bool {

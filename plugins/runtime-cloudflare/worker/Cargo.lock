@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-acp-host-boat"
-version = "0.1.38"
+version = "0.1.39"
 dependencies = [
  "base64",
  "nacho-boat-client",
@@ -722,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-boat-client"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "getrandom",
  "js-sys",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-host-cf"
-version = "0.1.86"
+version = "0.1.87"
 dependencies = [
  "base64",
  "blake3",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-sandbox-boat"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nacho-boat-client",
  "nacho-contracts",

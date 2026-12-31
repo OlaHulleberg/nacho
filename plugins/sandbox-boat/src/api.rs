@@ -103,6 +103,7 @@ fn stale_grant(code: &str) -> bool {
         "boat_not_found"
             | "boat_vm_not_ready"
             | "boat_sandbox_stopping"
+            | "boat_sandbox_starting"
             | "boat_sandbox_unresponsive"
             | "boat_http"
             | "boat_workspace"
