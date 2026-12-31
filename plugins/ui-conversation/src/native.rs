@@ -338,7 +338,7 @@ impl PluginInstance for ConversationNativePlugin {
     fn try_on_event_sync(&self, topic: &str, payload: &Payload) -> bool {
         if matches!(
             topic,
-            chat::clock::TICK | topics::AGENT_DELTA | topics::EXEC_OUTPUT
+            chat::clock::TICK | topics::AGENT_DELTA | topics::EXEC_OUTPUT | topics::UI_UPDATED
         ) {
             return false;
         }

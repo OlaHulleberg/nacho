@@ -55,7 +55,12 @@ fn range_bounds<'a>(
     prefix: &'a str,
     after: Option<&'a str>,
     upper: &'a Option<String>,
-) -> (Bound<&'a str>, Bound<&'a str>) {
+) -> Option<(Bound<&'a str>, Bound<&'a str>)> {
+    if let (Some(cursor), Some(end)) = (after, upper.as_deref())
+        && cursor >= end
+    {
+        return None;
+    }
     let lower = match after {
         Some(cursor) if cursor >= prefix => Bound::Excluded(cursor),
         _ if prefix.is_empty() => Bound::Unbounded,
@@ -65,7 +70,7 @@ fn range_bounds<'a>(
         Some(end) => Bound::Excluded(end),
         None => Bound::Unbounded,
     };
-    (lower, end)
+    Some((lower, end))
 }
 
 impl MemoryCache {
@@ -147,7 +152,9 @@ impl MemoryCache {
         limit: usize,
     ) -> (Vec<String>, Option<String>) {
         let upper = prefix_upper_bound(prefix);
-        let bounds = range_bounds(prefix, after, &upper);
+        let Some(bounds) = range_bounds(prefix, after, &upper) else {
+            return (Vec::new(), None);
+        };
         if !self.cold.contains_key(ns) && !self.overlay.contains_key(ns) {
             let Some(map) = self.kv.get(ns) else {
                 return (Vec::new(), None);
@@ -201,7 +208,9 @@ impl MemoryCache {
 
     pub(super) fn entries_refs<'a>(&'a self, ns: &str, prefix: &str) -> Vec<(&'a str, &'a Value)> {
         let upper = prefix_upper_bound(prefix);
-        let bounds = range_bounds(prefix, None, &upper);
+        let Some(bounds) = range_bounds(prefix, None, &upper) else {
+            return Vec::new();
+        };
         let kv = self.kv.get(ns);
         let overlay = self.overlay.get(ns);
         match (kv, overlay) {
@@ -231,7 +240,9 @@ impl MemoryCache {
         limit: usize,
     ) -> (Vec<(&'a str, &'a Value)>, Option<String>) {
         let upper = prefix_upper_bound(prefix);
-        let bounds = range_bounds(prefix, after, &upper);
+        let Some(bounds) = range_bounds(prefix, after, &upper) else {
+            return (Vec::new(), None);
+        };
         let kv = self.kv.get(ns);
         let overlay = self.overlay.get(ns);
         match (kv, overlay) {

@@ -29,7 +29,7 @@ impl Pending {
             let notified = self.0.idle.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.0.count.load(Ordering::Acquire) == 0 {
+            if self.0.count.load(Ordering::SeqCst) == 0 {
                 return;
             }
             notified.await;
@@ -68,7 +68,7 @@ struct Event {
 
 impl Drop for Event {
     fn drop(&mut self) {
-        if self.pending.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.pending.count.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.pending.idle.notify_waiters();
         }
     }

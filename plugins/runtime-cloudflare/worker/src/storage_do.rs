@@ -122,7 +122,7 @@ fn kv_range_sql(
     let mut sql = format!("SELECT {select_cols} FROM kv WHERE namespace = ?");
     let mut params: Vec<SqlStorageValue> = vec![namespace.into()];
     match after {
-        Some(cursor) if !cursor.is_empty() && cursor >= prefix => {
+        Some(cursor) if cursor >= prefix => {
             sql.push_str(" AND key > ?");
             params.push(cursor.to_owned().into());
         }

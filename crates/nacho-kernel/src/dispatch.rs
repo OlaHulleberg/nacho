@@ -621,7 +621,10 @@ mod native_lane {
             }
             let spec = spec_opt.unwrap_or_else(|| CallSpec::effective(service, method, timeout));
             let _work = work;
-            let invoke = instance.invoke_service_with_caller(caller, service, method, input);
+            let invoke = catch_unwind(AssertUnwindSafe(|| {
+                instance.invoke_service_with_caller(caller, service, method, input)
+            }))
+            .map_err(|_| spec.aborted_error())?;
             self.run_scoped(&spec, caller, invoke)
                 .await
                 .map(ServiceOutput::Payload)
@@ -639,12 +642,15 @@ mod native_lane {
             }
             let _exec = exec;
             let _work = call.work;
-            let invoke = call.instance.invoke_service_with_caller(
-                call.caller,
-                call.service,
-                call.method,
-                call.input,
-            );
+            let invoke = catch_unwind(AssertUnwindSafe(|| {
+                call.instance.invoke_service_with_caller(
+                    call.caller,
+                    call.service,
+                    call.method,
+                    call.input,
+                )
+            }))
+            .map_err(|_| spec.aborted_error())?;
             self.run_scoped(&spec, call.caller, invoke).await
         }
 
