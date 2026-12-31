@@ -1,5 +1,6 @@
 mod app_update_plugin;
 mod backend;
+mod browser_auth;
 mod controls;
 mod downloads;
 mod host;

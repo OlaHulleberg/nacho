@@ -106,6 +106,9 @@ async fn prepare(
     );
     let sender = observer.tx.clone();
     kernel
+        .register_plugin(Arc::new(super::browser_auth::AndroidBrowserAuthPlugin), Payload::empty())
+        .await?;
+    kernel
         .register_plugin(Arc::new(observer), Payload::empty())
         .await?;
     let transport = UiTransport::InProcess {
