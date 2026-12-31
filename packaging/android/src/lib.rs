@@ -2,6 +2,7 @@
 mod app;
 #[cfg(target_os = "android")]
 mod device;
+pub mod links;
 #[cfg(target_os = "android")]
 mod platform;
 #[cfg(target_os = "android")]
@@ -26,7 +27,7 @@ fn android_main(activity: android_activity::AndroidApp) {
         return;
     };
     let storage = activity.internal_data_path();
-    gpui::Application::with_platform(platform.into_rc())
+    gpui::Application::with_platform(platform::wrap_platform(platform.into_rc()))
         .with_assets(nacho_gpui::NachoAssets)
         .run(move |cx| app::open(cx, storage));
 }

@@ -1,12 +1,16 @@
 package app.getnacho.android;
 
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.graphics.Rect;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.view.WindowInsets;
 import android.view.View;
 import android.view.ViewTreeObserver;
 import dev.gpui.mobile.GpuiInputActivity;
+import java.util.Locale;
 
 // Edge-to-edge NativeActivity surfaces can remain full height under the IME.
 // Report only the obscured part of the surface, not an already resized area.
@@ -66,6 +70,37 @@ public final class NachoActivity extends GpuiInputActivity {
 
     public void installUpdate() throws Exception {
         ApkInstaller.install(this);
+    }
+
+    public boolean openUrl(String raw) {
+        if (raw == null) return false;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty() || trimmed.length() > 8192) return false;
+        for (int i = 0; i < trimmed.length(); i++) {
+            if (Character.isISOControl(trimmed.charAt(i))) return false;
+        }
+        Uri uri = Uri.parse(trimmed);
+        String scheme = uri.getScheme();
+        if (scheme == null) return false;
+        String lower = scheme.toLowerCase(Locale.ROOT);
+        if (lower.equals("https") || lower.equals("http")) {
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) return false;
+        } else if (lower.equals("mailto")) {
+            String ssp = uri.getSchemeSpecificPart();
+            if (ssp == null || ssp.trim().isEmpty()) return false;
+        } else {
+            return false;
+        }
+        Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+        intent.addCategory(Intent.CATEGORY_BROWSABLE);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        try {
+            startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException ignored) {
+            return false;
+        }
     }
 
     public void scanQr(long id, boolean start) {

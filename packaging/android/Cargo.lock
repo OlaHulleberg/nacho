@@ -3882,6 +3882,7 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "android_logger",
+ "futures-channel",
  "gpui",
  "gpui-component",
  "gpui-mobile",
