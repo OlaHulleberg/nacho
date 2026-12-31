@@ -43,6 +43,13 @@ const ACCESS_ID_HEADER: &str = "CF-Access-Client-Id";
 const ACCESS_SECRET_HEADER: &str = "CF-Access-Client-Secret";
 
 pub(crate) async fn mount<H: Host>(host: &H) -> Result<(), HostError> {
+    let _ = call_void(
+        host,
+        "service.ui.shell",
+        "unregister_plugin",
+        &json!({ "plugin_id": ID }),
+    )
+    .await;
     let cfg = load_config(host).await?;
     sync_provider_preset(host, &cfg).await;
     if !cloud::selected(host).await? {
@@ -210,6 +217,9 @@ pub(crate) async fn dispatch<H: Host>(
 ) -> Result<Value, HostError> {
     if service == crate::manifest::UPDATE_SERVICE {
         return managed::dispatch(host, method, input).await;
+    }
+    if service == UI_SERVICE && method == "render_ui" {
+        return Ok(Value::Null);
     }
     if service == services::ACP_REMOTE && method == "sync_stale_status" && is_deferred_sync(&input)
     {
@@ -416,6 +426,7 @@ async fn dispatch_ui<H: Host>(
     input: Value,
 ) -> Result<Value, HostError> {
     match method {
+        "render_ui" => Ok(Value::Null),
         "ui_action" => ui_action(host, decode(input)?).await,
         _ => Err(unknown(UI_SERVICE, method)),
     }

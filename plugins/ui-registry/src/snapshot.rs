@@ -16,12 +16,26 @@ use crate::store;
 #[derive(Deserialize)]
 struct KernelStatusRes {
     plugins: Vec<PluginStatusEntry>,
+    #[serde(default)]
+    active_services: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct PluginStatusEntry {
     id: String,
     state: Value,
+}
+
+struct ActiveKernel {
+    plugins: BTreeSet<String>,
+    services: BTreeSet<String>,
+}
+
+impl ActiveKernel {
+    fn has_provider(&self, provider: &RegisterUiProviderReq) -> bool {
+        self.plugins.contains(&provider.plugin_id)
+            && (self.services.is_empty() || self.services.contains(&provider.service))
+    }
 }
 
 #[derive(Clone)]
@@ -47,7 +61,7 @@ pub(crate) async fn load_meta<H: Host>(host: &H) -> Result<RegistryMeta, HostErr
         ),
         join2(
             store::list::<_, RegisterKeybindingsReq>(host, store::KEYBINDINGS),
-            active_plugins(host),
+            active_kernel(host),
         ),
     )
     .await;
@@ -58,11 +72,11 @@ pub(crate) async fn load_meta<H: Host>(host: &H) -> Result<RegistryMeta, HostErr
     let mut keybinding_sets = keybinding_sets?;
 
     if let Some(active) = active? {
-        surfaces.retain(|surface| active.contains(&surface.plugin_id));
-        providers.retain(|provider| active.contains(&provider.plugin_id));
-        themes.retain(|theme| active.contains(&theme.plugin_id));
-        layouts.retain(|layout| active.contains(&layout.plugin_id));
-        keybinding_sets.retain(|set| active.contains(&set.plugin_id));
+        surfaces.retain(|surface| active.plugins.contains(&surface.plugin_id));
+        providers.retain(|provider| active.has_provider(provider));
+        themes.retain(|theme| active.plugins.contains(&theme.plugin_id));
+        layouts.retain(|layout| active.plugins.contains(&layout.plugin_id));
+        keybinding_sets.retain(|set| active.plugins.contains(&set.plugin_id));
     }
 
     surfaces.sort_by(order_surface);
@@ -84,10 +98,20 @@ pub(crate) async fn build<H: Host>(
     include_surfaces: bool,
     client_context: Option<UiClientContext>,
 ) -> Result<UiSnapshot, HostError> {
+    build_with_options(host, include_surfaces, client_context, false).await
+}
+
+pub(crate) async fn build_with_options<H: Host>(
+    host: &H,
+    include_surfaces: bool,
+    client_context: Option<UiClientContext>,
+    bypass_cache: bool,
+) -> Result<UiSnapshot, HostError> {
     let meta = load_meta(host).await?;
     let mut cached = BTreeMap::new();
     let req = UiRenderReq {
         client_context,
+        bypass_cache,
         ..UiRenderReq::default()
     };
     let rendered = render_providers_incremental(
@@ -212,7 +236,7 @@ fn merge_keybindings(sets: Vec<RegisterKeybindingsReq>) -> Vec<UiKeybinding> {
     bindings
 }
 
-async fn active_plugins<H: Host>(host: &H) -> Result<Option<BTreeSet<String>>, HostError> {
+async fn active_kernel<H: Host>(host: &H) -> Result<Option<ActiveKernel>, HostError> {
     let Ok(status) = call_json::<_, _, KernelStatusRes>(
         host,
         services::KERNEL_CONTROL,
@@ -223,13 +247,14 @@ async fn active_plugins<H: Host>(host: &H) -> Result<Option<BTreeSet<String>>, H
     else {
         return Ok(None);
     };
-    let active = status
+    let plugins = status
         .plugins
         .into_iter()
         .filter(|entry| entry.state.as_str() == Some("Active"))
         .map(|entry| entry.id)
         .collect();
-    Ok(Some(active))
+    let services = status.active_services.into_iter().collect();
+    Ok(Some(ActiveKernel { plugins, services }))
 }
 
 fn order_surface(left: &UiSurface, right: &UiSurface) -> Ordering {

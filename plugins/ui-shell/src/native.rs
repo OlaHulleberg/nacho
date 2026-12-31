@@ -46,6 +46,13 @@ impl ShellNativePlugin {
                 .parse_json::<Option<UiRenderReq>>()?
                 .unwrap_or_default()
         };
+        if req.bypass_cache {
+            let cache = Mutex::new(SlotCache::new());
+            let surface = render::window(host, &cache, req)
+                .await
+                .map_err(kernel_error)?;
+            return Payload::json(&surface);
+        }
         let surface = render::window(host, &self.cache, req)
             .await
             .map_err(kernel_error)?;
@@ -239,10 +246,10 @@ impl PluginInstance for ShellNativePlugin {
             let host = ContextHost { ctx };
             if nacho_kernel::dispatch::is_staging() {
                 let value = request_json(&input)?;
-                let output = api::dispatch(&host, service, method, value)
+                let outcome = api::dispatch(&host, service, method, value)
                     .await
                     .map_err(kernel_error)?;
-                return Payload::json(&output);
+                return Payload::json(&outcome.value);
             }
             if service == SERVICE && method == "render_ui" {
                 return self.render_window(&host, &input).await;
@@ -254,21 +261,25 @@ impl PluginInstance for ShellNativePlugin {
                 return self.list_extensions_cached(&host).await;
             }
             let value = request_json(&input)?;
-            let output = api::dispatch(&host, service, method, value)
+            let outcome = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
-            if method == "ui_action" {
-                self.cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .mark_all_slots_dirty();
-            } else if method != "get_state" {
-                self.cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .mark_all_dirty();
+            match outcome.invalidation {
+                api::Invalidation::AllSlots => {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_all_slots_dirty();
+                }
+                api::Invalidation::All => {
+                    self.cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .mark_all_dirty();
+                }
+                api::Invalidation::None => {}
             }
-            Payload::json(&output)
+            Payload::json(&outcome.value)
         })
     }
 }

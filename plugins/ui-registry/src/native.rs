@@ -83,6 +83,17 @@ impl UiRegistryNativePlugin {
     ) -> Result<Payload, KernelError> {
         let query = api::query(request_json(input)?).map_err(kernel_error)?;
         let include_surfaces = query.request.include_surfaces.unwrap_or(true);
+        if query.request.bypass_cache {
+            let built = snapshot::build_with_options(
+                host,
+                include_surfaces,
+                query.client_context,
+                true,
+            )
+            .await
+            .map_err(kernel_error)?;
+            return Payload::json(&built);
+        }
         let hit = {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.try_get_snapshot_bytes(include_surfaces, query.client_context.as_ref())
@@ -251,10 +262,10 @@ impl PluginInstance for UiRegistryNativePlugin {
             let host = ContextHost { ctx };
             if nacho_kernel::dispatch::is_staging() {
                 let value = request_json(&input)?;
-                let output = api::dispatch(&host, service, method, value)
+                let outcome = api::dispatch(&host, service, method, value)
                     .await
                     .map_err(kernel_error)?;
-                return Payload::json(&output);
+                return Payload::json(&outcome.value);
             }
             if service == services::UI && method == "get_snapshot" {
                 return self.serve_snapshot(&host, &input).await;
@@ -266,22 +277,23 @@ impl PluginInstance for UiRegistryNativePlugin {
             let action_id = value["action_id"].as_str().map(str::to_owned);
             let skip_invalidation = method == "dispatch_action"
                 && matches!(action_id.as_deref(), Some("download_file" | "load_older_history"));
-            let output = api::dispatch(&host, service, method, value)
+            let outcome = api::dispatch(&host, service, method, value)
                 .await
                 .map_err(kernel_error)?;
             if skip_invalidation
+                || !outcome.changed
                 || (method == "dispatch_action"
-                    && output["ok"] == true
-                    && output["data"]["changed"] == false)
+                    && outcome.value["ok"] == true
+                    && outcome.value["data"]["changed"] == false)
             {
-                return Payload::json(&output);
+                return Payload::json(&outcome.value);
             }
             let refresh_meta = method != "dispatch_action";
             self.cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .on_domain_invalidation(refresh_meta);
-            Payload::json(&output)
+            Payload::json(&outcome.value)
         })
     }
 }

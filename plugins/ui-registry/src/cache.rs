@@ -498,6 +498,7 @@ impl RegistryCache {
                     dirty_slots: slots.iter().cloned().collect(),
                     dirty_plugins: plugins.iter().cloned().collect(),
                     client_context,
+                    bypass_cache: false,
                 },
             ),
             _ => (

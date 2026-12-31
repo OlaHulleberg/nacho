@@ -49,6 +49,8 @@ pub struct UiRenderReq {
     pub dirty_plugins: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_context: Option<UiClientContext>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bypass_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -40,6 +40,8 @@ impl PluginStage {
         }
         let error = match result {
             Ok(payload) => payload.parse_json::<Option<UiSurface>>().err(),
+            Err(KernelError::Plugin { code, .. }) if code == "unknown_method" => None,
+            Err(KernelError::ServiceNotFound(_)) => None,
             Err(error) => Some(error.clone()),
         };
         if let Some(error) = error {
@@ -50,8 +52,11 @@ impl PluginStage {
         }
     }
 
-    async fn snapshot(kernel: &Kernel) -> Result<UiSnapshot, KernelError> {
-        let req = Payload::json(&json!({"include_surfaces":false}))?;
+    async fn snapshot(kernel: &Kernel, bypass_cache: bool) -> Result<UiSnapshot, KernelError> {
+        let req = Payload::json(&json!({
+            "include_surfaces": false,
+            "bypass_cache": bypass_cache,
+        }))?;
         let response = kernel
             .call_service(services::UI, "get_snapshot", req)
             .await?;
@@ -68,13 +73,13 @@ impl PluginStage {
             .iter()
             .any(|p| p.state == nacho_kernel::PluginState::Disabled);
         !disabled
-            || !Self::snapshot(kernel)
+            || !Self::snapshot(kernel, false)
                 .await
                 .is_ok_and(|snapshot| snapshot.root.is_none())
     }
 
     async fn validate(&self, kernel: &Kernel) -> Result<(), KernelError> {
-        let snapshot = Self::snapshot(kernel).await?;
+        let snapshot = Self::snapshot(kernel, true).await?;
         if let Some(error) = self
             .render_error
             .lock()

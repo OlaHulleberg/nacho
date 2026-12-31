@@ -104,9 +104,34 @@ impl UiRegistryPlugin {
         Ok(built)
     }
 
+    fn reset_journal(&self, host: &WasmHost) -> Result<(), PluginError> {
+        let prev_epoch = poll_once(load_journal(host))?.map_or(0, |j| j.epoch);
+        let journal = SyncJournal::reset(prev_epoch);
+        {
+            let mut state = self.lock_state();
+            state.cache.reset();
+            state.cursor = SyncCursor {
+                epoch: journal.epoch,
+                seq: journal.seq,
+            };
+        }
+        poll_once(save_journal(host, &journal))?;
+        Ok(())
+    }
+
     fn serve_snapshot(&self, host: &WasmHost, input: &Payload) -> Result<Payload, PluginError> {
         let query = api::query(request_json(input)?).map_err(plugin_error)?;
         let include_surfaces = query.request.include_surfaces.unwrap_or(true);
+        if query.request.bypass_cache {
+            let built = poll_once(snapshot::build_with_options(
+                host,
+                include_surfaces,
+                query.client_context,
+                true,
+            ))?
+            .map_err(plugin_error)?;
+            return Payload::json(&built);
+        }
         self.sync_from_storage(host, None)?;
         if let Some(body) = self
             .lock_state()
@@ -204,17 +229,7 @@ impl NachoPlugin for UiRegistryPlugin {
             let _ = ctx.subscribe(topic)?;
         }
         let host = WasmHost { ctx };
-        let prev_epoch = poll_once(load_journal(&host))?.map_or(0, |j| j.epoch);
-        let journal = SyncJournal::reset(prev_epoch);
-        {
-            let mut state = self.lock_state();
-            state.cache.reset();
-            state.cursor = SyncCursor {
-                epoch: journal.epoch,
-                seq: journal.seq,
-            };
-        }
-        poll_once(save_journal(&host, &journal))?;
+        self.reset_journal(&host)?;
         Ok(())
     }
 
@@ -245,12 +260,12 @@ impl NachoPlugin for UiRegistryPlugin {
             return self.serve_update(&host, &input);
         }
         let value = request_json(&input)?;
-        let output =
+        let outcome =
             poll_once(api::dispatch(&host, service, method, value))?.map_err(plugin_error)?;
-        if service == services::UI && method != "dispatch_action" {
-            self.record_op(SyncOp::Domain { refresh_meta: true })?;
+        if service == services::UI && method != "dispatch_action" && outcome.changed {
+            self.reset_journal(&host)?;
         }
-        Payload::json(&output)
+        Payload::json(&outcome.value)
     }
 }
 
