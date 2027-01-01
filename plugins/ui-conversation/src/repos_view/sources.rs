@@ -372,6 +372,8 @@ fn source_row_title(src: &RepoSourceView, syncing: bool) -> UiNode {
         ("Syncing…", UiTone::Accent)
     } else if src.last_error.is_some() {
         ("Sync failed", UiTone::Danger)
+    } else if src.last_synced_at.is_some() && src.fingerprint.trim().is_empty() {
+        ("Unsigned", UiTone::Warning)
     } else if src.last_synced_at.is_some() {
         ("Verified", UiTone::Success)
     } else {
