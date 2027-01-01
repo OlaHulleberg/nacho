@@ -416,6 +416,11 @@ async fn turn_failure<H: Host>(
     };
     let history =
         call_json::<_, _, GetEventsRes>(host, services::SESSION, "get_events", &req).await;
+    let recorded = history.as_ref().ok().is_some_and(|res| {
+        res.events
+            .iter()
+            .any(|ev| ev.seq > after_seq && ev.kind != "error")
+    });
     let latest = history
         .as_ref()
         .ok()
@@ -436,8 +441,18 @@ async fn turn_failure<H: Host>(
             .await
             .is_err()
         {
+            if recorded {
+                response.data = json!({"session_id": session_id, "prompt_recorded": true});
+            }
             return response;
         }
+    }
+    if recorded {
+        return done(json!({
+            "session_id": session_id,
+            "failed": true,
+            "prompt_recorded": true,
+        }));
     }
     response.message = None;
     response
@@ -907,4 +922,128 @@ async fn bind_runtime(
     };
     call_json::<_, _, Value>(host, services::RUNTIMES, "set_thread_runtime", &request).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::HostFuture;
+    use std::future::Future;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    struct TurnFailureHost {
+        events: Vec<Value>,
+        fail_append: bool,
+        appended: Mutex<Vec<Value>>,
+        #[cfg(not(target_os = "wasi"))]
+        cache: crate::chat::EventsCache,
+    }
+
+    impl TurnFailureHost {
+        fn new(events: Vec<Value>, fail_append: bool) -> Self {
+            Self {
+                events,
+                fail_append,
+                appended: Mutex::new(Vec::new()),
+                #[cfg(not(target_os = "wasi"))]
+                cache: Default::default(),
+            }
+        }
+    }
+
+    impl Host for TurnFailureHost {
+        #[cfg(not(target_os = "wasi"))]
+        fn events_cache(&self) -> &crate::chat::EventsCache {
+            &self.cache
+        }
+
+        fn call<'a>(
+            &'a self,
+            service: &'a str,
+            method: &'a str,
+            input: Value,
+        ) -> HostFuture<'a, Result<Value, HostError>> {
+            Box::pin(async move {
+                match (service, method) {
+                    (services::SESSION, "get_events") => Ok(json!({ "events": self.events })),
+                    (services::SESSION, "append_event") => {
+                        if self.fail_append {
+                            return Err(HostError::new("storage", "disk full"));
+                        }
+                        self.appended.lock().unwrap().push(input);
+                        Ok(json!({ "ok": true }))
+                    }
+                    _ => Err(HostError::new("unexpected", method)),
+                }
+            })
+        }
+
+        fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn ready<F: Future>(task: F) -> F::Output {
+        let mut task = std::pin::pin!(task);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(value) = task.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+    }
+
+    #[test]
+    fn turn_failure_consumes_draft_once_prompt_was_recorded() {
+        let host = TurnFailureHost::new(
+            vec![
+                json!({"seq": 4, "session_id": "s1", "kind": "user_message", "payload": {"content": "hello"}}),
+                json!({"seq": 5, "session_id": "s1", "kind": "error", "payload": {"content": "connection reset"}}),
+            ],
+            false,
+        );
+        let res = ready(turn_failure(
+            &host,
+            "s1",
+            3,
+            HostError::new("http", "connection reset"),
+        ));
+        assert!(res.ok);
+        assert_eq!(res.data["prompt_recorded"], true);
+        assert_eq!(res.data["failed"], true);
+        assert!(host.appended.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn turn_failure_keeps_draft_when_prompt_never_recorded() {
+        let host = TurnFailureHost::new(
+            vec![json!({"seq": 4, "session_id": "s1", "kind": "error", "payload": {"content": "offline"}})],
+            false,
+        );
+        let res = ready(turn_failure(
+            &host,
+            "s1",
+            3,
+            HostError::new("http", "offline"),
+        ));
+        assert!(!res.ok);
+        assert_ne!(res.data["prompt_recorded"], true);
+    }
+
+    #[test]
+    fn turn_failure_marks_prompt_recorded_even_when_error_append_fails() {
+        let host = TurnFailureHost::new(
+            vec![json!({"seq": 4, "session_id": "s1", "kind": "user_message", "payload": {"content": "hello"}})],
+            true,
+        );
+        let res = ready(turn_failure(
+            &host,
+            "s1",
+            3,
+            HostError::new("http", "connection reset"),
+        ));
+        assert!(!res.ok);
+        assert_eq!(res.data["prompt_recorded"], true);
+    }
 }

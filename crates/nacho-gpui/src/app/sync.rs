@@ -34,6 +34,83 @@ fn non_zero_version(version: u64) -> Option<u64> {
     (version > 0).then_some(version)
 }
 
+struct DispatchedOutcome {
+    seq: u64,
+    result: Option<Result<UiUpdateRes, String>>,
+    toast: Option<(String, bool)>,
+    restore: Option<super::drafts::ComposerDraftRestore>,
+    accepted: bool,
+    draft_consumed: bool,
+    snapshot_started: Instant,
+}
+
+impl DispatchedOutcome {
+    fn failed(seq: u64, err: String) -> Self {
+        Self {
+            seq,
+            result: Some(Err(err)),
+            toast: None,
+            restore: None,
+            accepted: false,
+            draft_consumed: false,
+            snapshot_started: Instant::now(),
+        }
+    }
+
+    fn into_completion(
+        self,
+        token: u64,
+        action_id: String,
+        surface_id: String,
+        drafts: Vec<super::drafts::Submission>,
+    ) -> ActionCompletion {
+        ActionCompletion {
+            token,
+            action_id,
+            surface_id,
+            seq: self.seq,
+            result: self.result,
+            toast: self.toast,
+            restore: self.restore,
+            drafts,
+            accepted: self.accepted,
+            draft_consumed: self.draft_consumed,
+        }
+    }
+}
+
+async fn run_dispatched_action(
+    transport: UiClient,
+    req: UiActionReq,
+    snapshot_gen: Arc<std::sync::atomic::AtomicU64>,
+    synced_version: Arc<std::sync::atomic::AtomicU64>,
+) -> Result<DispatchedOutcome, String> {
+    let res = transport.dispatch_ui_action(req).await;
+    let toast = extract_action_toast(&res);
+    let accepted = res.as_ref().is_ok_and(|out| out.ok);
+    let draft_consumed = res
+        .as_ref()
+        .is_ok_and(|out| out.ok || out.data["prompt_recorded"].as_bool() == Some(true));
+    let snapshot_started = Instant::now();
+    let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let since = non_zero_version(synced_version.load(Ordering::SeqCst));
+    let restore = extract_composer_draft(&res);
+    let result = match res {
+        Ok(_) if accepted => Some(transport.get_ui_update(since).await),
+        Ok(_) => None,
+        Err(err) => Some(Err(err)),
+    };
+    Ok(DispatchedOutcome {
+        seq,
+        result,
+        toast,
+        restore,
+        accepted,
+        draft_consumed,
+        snapshot_started,
+    })
+}
+
 struct ActionCompletion {
     token: u64,
     action_id: String,
@@ -44,6 +121,7 @@ struct ActionCompletion {
     restore: Option<super::drafts::ComposerDraftRestore>,
     drafts: Vec<super::drafts::Submission>,
     accepted: bool,
+    draft_consumed: bool,
 }
 
 fn pin_key(req: &UiActionReq, target: bool) -> String {
@@ -197,41 +275,21 @@ impl NachoApp {
         let _ = notify_tx.send(RefreshSignal::ActionStarted(Instant::now()));
         cx.spawn(async move |this, cx| {
             let gen_for_err = Arc::clone(&snapshot_gen);
-            let outcome = run_on_tokio(&runtime, async move {
-                let res = transport.dispatch_ui_action(req).await;
-                let toast = extract_action_toast(&res);
-                let accepted = res.as_ref().is_ok_and(|out| out.ok);
-                let snapshot_started = Instant::now();
-                let seq = snapshot_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                let since = non_zero_version(synced_version.load(Ordering::SeqCst));
-                let restore = extract_composer_draft(&res);
-                let update = match res {
-                    Ok(_) if accepted => Some(transport.get_ui_update(since).await),
-                    Ok(_) => None,
-                    Err(err) => Some(Err(err)),
-                };
-                Ok((seq, update, toast, restore, accepted, snapshot_started))
-            })
-            .await;
-            let (seq, result, toast, restore, accepted, snapshot_started) =
-                outcome.unwrap_or_else(|err| {
-                    let seq = gen_for_err.fetch_add(1, Ordering::SeqCst) + 1;
-                    (seq, Some(Err(err)), None, None, false, Instant::now())
-                });
-            let _ = notify_tx.send(RefreshSignal::ActionFinished { snapshot_started });
+            let outcome = run_on_tokio(
+                &runtime,
+                run_dispatched_action(transport, req, snapshot_gen, synced_version),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                let seq = gen_for_err.fetch_add(1, Ordering::SeqCst) + 1;
+                DispatchedOutcome::failed(seq, err)
+            });
+            let _ = notify_tx.send(RefreshSignal::ActionFinished {
+                snapshot_started: outcome.snapshot_started,
+            });
             let _ = this.update(cx, |this, cx| {
                 this.finish_dispatched_action(
-                    ActionCompletion {
-                        token,
-                        action_id,
-                        surface_id,
-                        seq,
-                        result,
-                        toast,
-                        restore,
-                        drafts,
-                        accepted,
-                    },
+                    outcome.into_completion(token, action_id, surface_id, drafts),
                     cx,
                 );
             });
@@ -291,7 +349,7 @@ impl NachoApp {
             self.ui_root.as_deref(),
             Instant::now(),
         );
-        self.finish_submissions(&done.surface_id, done.drafts, done.accepted);
+        self.finish_submissions(&done.surface_id, done.drafts, done.draft_consumed);
         cx.notify();
     }
 

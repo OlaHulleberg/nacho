@@ -13,6 +13,8 @@ pub struct Drafts {
     pub(super) fields: HashMap<String, String>,
     pub active: HashMap<String, String>,
     pending: HashMap<String, u64>,
+    pending_idle: HashMap<String, u64>,
+    committed: HashSet<u64>,
     next_pending: u64,
     pub edited: HashSet<String>,
     refocus: HashSet<String>,
@@ -186,6 +188,11 @@ impl NachoApp {
                 self.drafts.next_pending = self.drafts.next_pending.wrapping_add(1);
                 let token = self.drafts.next_pending;
                 self.drafts.pending.insert(key.clone(), token);
+                if self.drafts.bindings.get(key).is_none_or(Vec::is_empty) {
+                    self.drafts.pending_idle.insert(key.clone(), token);
+                } else {
+                    self.drafts.pending_idle.remove(key);
+                }
                 self.drafts.edited.remove(key);
                 submissions.push(Submission {
                     key: key.clone(),
@@ -227,8 +234,12 @@ impl NachoApp {
         if current {
             self.drafts.pending.remove(&key);
         }
+        if self.drafts.pending_idle.get(&key) == Some(&token) {
+            self.drafts.pending_idle.remove(&key);
+        }
+        let committed = self.drafts.committed.remove(&token);
         let edited = !current || self.drafts.edited.remove(&key);
-        if accepted {
+        if accepted || committed {
             return;
         }
         if !edited && let Some(replaced) = self.composers.insert(key.clone(), editor) {
@@ -249,6 +260,12 @@ impl NachoApp {
 }
 
 impl Drafts {
+    pub(super) fn mark_running(&mut self, key: &str) {
+        if let Some(token) = self.pending_idle.remove(key) {
+            self.committed.insert(token);
+        }
+    }
+
     pub(super) fn queue_restore(&mut self, draft: ComposerDraftRestore) {
         let Some(key) = self.active.get(&draft.field_id) else {
             return;
@@ -277,5 +294,24 @@ impl Drafts {
         {
             editor.focus_handle(cx).focus(window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_running_commits_only_matching_idle_composer() {
+        let mut drafts = Drafts::default();
+        drafts.pending_idle.insert("thread-a".into(), 1);
+        drafts.pending_idle.insert("thread-b".into(), 2);
+
+        drafts.mark_running("thread-a");
+
+        assert!(drafts.committed.contains(&1));
+        assert!(!drafts.committed.contains(&2));
+        assert!(!drafts.pending_idle.contains_key("thread-a"));
+        assert_eq!(drafts.pending_idle.get("thread-b"), Some(&2));
     }
 }
