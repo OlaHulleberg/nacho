@@ -397,6 +397,9 @@ fn advance_push_rev(state: &mut Baseline, response: &Value, batch_len: u64) {
     let Some(threads) = response["applied_threads"].as_u64() else {
         return;
     };
+    if threads > 0 && response.get("thread_heads").is_none() {
+        return;
+    }
     let Some(applied) = config.checked_add(threads) else {
         return;
     };
@@ -406,6 +409,37 @@ fn advance_push_rev(state: &mut Baseline, response: &Value, batch_len: u64) {
     {
         state.last_pull_rev = rev;
     }
+}
+
+async fn apply_pushed_heads(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    state: &mut Baseline,
+    response: &Value,
+) -> Result<bool, HostError> {
+    let Some(heads) = response["thread_heads"].as_array() else {
+        return Ok(false);
+    };
+    let mut queued = false;
+    for entry in heads {
+        let Some(id) = entry["session_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(last) = entry["last_seq"].as_u64().filter(|n| *n > 0) else {
+            continue;
+        };
+        let updated = entry["updated_at_ms"].as_u64().unwrap_or_default();
+        let root = root_session_id(host, id).await?;
+        let current = replay::cursor(host, &c.worker_url, &root, id)
+            .await?
+            .unwrap_or_default();
+        if last > current {
+            state.replay.insert(id.to_owned(), (updated, last));
+            queued = true;
+        }
+        window::update(host, id, Some(last), None, None).await?;
+    }
+    Ok(queued)
 }
 
 async fn push(
@@ -451,11 +485,16 @@ async fn push(
         }
         let batch_len = batch.len() as u64;
         let response = account::request(host, c, "/sync/push", Some(data)).await?;
+        let queued = apply_pushed_heads(host, c, state, &response).await?;
         advance_push_rev(state, &response, batch_len);
         for (key, value) in batch {
             state.track(&key, &value);
         }
         store::put(host, NAMESPACE, &state_key(c)?, state).await?;
+        if queued {
+            replay::pending(host, c, state, false).await?;
+            store::put(host, NAMESPACE, &state_key(c)?, state).await?;
+        }
     }
     Ok(count)
 }
@@ -517,6 +556,9 @@ async fn sync(host: &impl Host, c: &CloudflareConfig, mode: SyncMode) -> Result<
         }
         other => other?,
     };
+    if mode == SyncMode::Manual {
+        let _ = replay::probe_selected(host, c, true).await;
+    }
     Ok(
         json!({"ok":true,"last_pull_rev":state.last_pull_rev,"hydrated":true,"pushed":count,"summary":summary}),
     )

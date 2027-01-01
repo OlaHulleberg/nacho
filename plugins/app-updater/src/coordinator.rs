@@ -18,6 +18,7 @@ use std::collections::BTreeSet;
 pub(crate) enum Mode {
     Startup,
     Automatic,
+    ReconcileComponents,
     Check,
     Plugin(String),
     Install(String),
@@ -108,20 +109,34 @@ async fn dispatch_pass<H: Host>(
     }
 }
 
+async fn run_desktop_check<H: Host>(
+    host: &H,
+    initial: &UpdaterState,
+    mode: &Mode,
+) -> Result<(), HostError> {
+    host.live().view().reset_app_feedback();
+    api::emit_updated(host).await;
+    let _ = check_desktop(host, initial, mode).await;
+    state::change(host, |st| st.last_checked = Some(state::now())).await?;
+    api::emit_updated(host).await;
+    Ok(())
+}
+
 async fn execute_scheduled<H: Host>(
     host: &H,
     initial: &UpdaterState,
     pass: &mut Pass,
 ) -> Result<Value, HostError> {
-    if !matches!(pass.mode, Mode::Components(..) | Mode::Retry) && initial.auto_update {
-        host.live().view().reset_app_feedback();
-        api::emit_updated(host).await;
-        let _ = check_desktop(host, initial, &pass.mode).await;
-        state::change(host, |st| st.last_checked = Some(state::now())).await?;
-        api::emit_updated(host).await;
+    let scheduled = matches!(pass.mode, Mode::Startup | Mode::Automatic);
+    if scheduled && initial.auto_update {
+        run_desktop_check(host, initial, &pass.mode).await?;
     }
-    if !matches!(pass.mode, Mode::Components(..)) && initial.auto_update {
+    if (scheduled || pass.mode == Mode::Retry) && initial.auto_update {
         plugins::sync(host, pass).await?;
+    }
+    if scheduled {
+        enqueue(host, Mode::ReconcileComponents).await?;
+        return encode(&state::load(host).await?);
     }
     components::reconcile(host, pass).await?;
     match pass.mode {
@@ -130,7 +145,7 @@ async fn execute_scheduled<H: Host>(
             notify(host, &summary, false).await;
             Ok(Value::String(summary))
         }
-        Mode::Retry => Ok(Value::Null),
+        Mode::Retry | Mode::ReconcileComponents => Ok(Value::Null),
         _ => encode(&state::load(host).await?),
     }
 }

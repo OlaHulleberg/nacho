@@ -99,7 +99,7 @@ fn ignore_event(topic: &str, kind: &str) -> bool {
 async fn handle_update(host: &impl Host, config: &CloudflareConfig, topic: &str, kind: &str) {
     if topic == topics::UI_UPDATED && !host.independent_selection() {
         if matches!(kind, "state" | "retry_history") {
-            let _ = replay::catch_up_selected(host, config).await;
+            let _ = replay::catch_up_selected(host, config, kind == "retry_history").await;
             crate::followups_cache::selected(host, false).await;
         }
         let _ = watch::reconcile(host, config).await;

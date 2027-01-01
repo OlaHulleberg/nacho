@@ -53,20 +53,62 @@ pub(super) async fn migrate(
 pub(super) async fn catch_up_selected(
     host: &impl Host,
     c: &CloudflareConfig,
+    force_probe: bool,
 ) -> Result<(), HostError> {
     let mut state = baseline(host, c).await?;
-    if state.replay.is_empty() {
+    let mut fetched = false;
+    if !state.replay.is_empty() {
+        let before_len = state.replay.len();
+        pending(host, c, &mut state, false).await?;
+        if state.replay.len() != before_len {
+            fetched = true;
+            store::put(host, NAMESPACE, &state_key(c)?, &state).await?;
+            emit_pull(host).await?;
+        }
+    }
+    if !fetched {
+        let _ = probe_selected(host, c, force_probe).await;
+    }
+    Ok(())
+}
+
+pub(super) async fn probe_selected(
+    host: &impl Host,
+    c: &CloudflareConfig,
+    force: bool,
+) -> Result<(), HostError> {
+    if host.independent_selection() {
         return Ok(());
     }
-    let before_len = state.replay.len();
-    pending(host, c, &mut state, false).await?;
-    if state.replay.len() != before_len {
-        store::put(host, NAMESPACE, &state_key(c)?, &state).await?;
-        host.emit(
-            topics::UI_UPDATED,
-            json!({"kind":"sync_pull","id":RUNTIME_ID}),
-        )
-        .await?;
+    let studio = store::get::<Value, _>(host, "ui_state", "studio")
+        .await?
+        .unwrap_or_default();
+    let Some(id) = studio["selected_session_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    if store::get::<String, _>(host, "runtime_threads", id)
+        .await?
+        .as_deref()
+        != Some(RUNTIME_ID)
+    {
+        return Ok(());
+    }
+    let last_probed = store::get::<String, _>(host, NAMESPACE, "sync_probe_selected").await?;
+    if !force && last_probed.as_deref() == Some(id) {
+        return Ok(());
+    }
+    let _ = store::put_ephemeral(host, NAMESPACE, "sync_probe_selected", &id).await;
+    let root = root_session_id(host, id).await?;
+    let prev = cursor(host, &c.worker_url, &root, id)
+        .await?
+        .unwrap_or_default();
+    let next = delta(host, c, &root, id).await?;
+    if next > prev {
+        window::update(host, id, Some(next), None, Some(SessionEventSyncPhase::Ready)).await?;
+        emit_pull(host).await?;
     }
     Ok(())
 }

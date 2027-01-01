@@ -93,6 +93,40 @@ pub(super) async fn apply(
     }
 }
 
+fn already_satisfied(installed: &Value, desired: &Value) -> bool {
+    if desired.is_null() {
+        return installed.is_null();
+    }
+    if installed == desired {
+        return true;
+    }
+    let (Some(inst_ver), Some(want_ver)) = (
+        installed["version"].as_str().and_then(|v| semver::Version::parse(v).ok()),
+        desired["version"].as_str().and_then(|v| semver::Version::parse(v).ok()),
+    ) else {
+        return false;
+    };
+    let same_repo = installed["repo_id"].as_str() == desired["repo_id"].as_str();
+    let inst_key = installed["repo_public_key"].as_str().unwrap_or_default();
+    let want_key = desired["repo_public_key"].as_str().unwrap_or_default();
+    let same_key = inst_key.is_empty()
+        || want_key.is_empty()
+        || inst_key.eq_ignore_ascii_case(want_key);
+    same_repo && same_key && inst_ver >= want_ver
+}
+
+async fn plugin_repos_busy(host: &impl Host) -> bool {
+    let Ok(ops) = host
+        .call(services::PLUGIN_REPOS, "operations", Value::Null)
+        .await
+    else {
+        return false;
+    };
+    ["syncing", "updating"]
+        .iter()
+        .any(|field| ops[field].as_array().is_some_and(|items| !items.is_empty()))
+}
+
 pub(super) async fn reconcile(host: &impl Host, state: &mut Baseline) -> Result<(), HostError> {
     if state.pending.is_empty() {
         return Ok(());
@@ -100,8 +134,14 @@ pub(super) async fn reconcile(host: &impl Host, state: &mut Baseline) -> Result<
     let installed = store::get::<Value, _>(host, "plugin_repos", "installed")
         .await?
         .unwrap_or_default();
-    state.pending.retain(|id, record| installed[id] != *record);
+    state
+        .pending
+        .retain(|id, record| !already_satisfied(&installed[id], record));
     if state.pending.is_empty() {
+        return Ok(());
+    }
+    if plugin_repos_busy(host).await {
+        timers::schedule(host, timers::RECONCILE, 5_000).await;
         return Ok(());
     }
     let _ = host
