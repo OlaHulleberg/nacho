@@ -398,12 +398,13 @@ fn top_bar(label: &str, sidebar_open: bool) -> UiNode {
         nodes::text("/", TextSize::Sm, UiTone::Muted),
     ]));
     left.push(nodes::header::title(label));
-    let back = Action::new("settings-back", "service.ui.shell", "back")
+    let close = Action::new("settings-close", "service.ui.shell", "back")
         .icon("x")
-        .tooltip("Back")
+        .tooltip("Close Settings")
         .variant(ButtonVariant::Icon)
+        .payload(json!({"exit_view": "settings"}))
         .build();
-    nodes::header::bar(nodes::header::identity(None, left), vec![back])
+    nodes::header::bar(nodes::header::identity(None, left), vec![close])
 }
 
 struct NavView<'a> {

@@ -60,6 +60,7 @@ impl NavHistory {
         &mut self,
         host: &impl Host,
         forward: bool,
+        skip_view: Option<&str>,
         studio: &mut StudioState,
     ) -> Result<bool, HostError> {
         let (source, opposite) = if forward {
@@ -71,7 +72,10 @@ impl NavHistory {
             if let Some(tab) = &mut target.settings_tab {
                 *tab = state::normalize_settings_tab(tab).to_owned();
             }
-            if self.current.as_ref() == Some(&target) || !valid(host, &target).await? {
+            if skip_view.is_some_and(|view| target.view == view)
+                || self.current.as_ref() == Some(&target)
+                || !valid(host, &target).await?
+            {
                 continue;
             }
             studio.navigate(&target.view);
@@ -179,11 +183,36 @@ pub(crate) async fn forget(
     save(host, &history).await
 }
 
+pub(crate) async fn back(
+    host: &impl Host,
+    payload: &serde_json::Value,
+) -> Result<UiActionRes, HostError> {
+    let skip_view = state::payload_string(payload, "exit_view");
+    step_with_skip(host, false, skip_view.as_deref()).await
+}
+
+pub(crate) async fn exit_view(
+    host: &impl Host,
+    payload: &serde_json::Value,
+) -> Result<UiActionRes, HostError> {
+    let studio = state::load(host).await?;
+    let view = state::payload_string(payload, "view").unwrap_or(studio.active_view);
+    step_with_skip(host, false, Some(&view)).await
+}
+
 pub(crate) async fn step(host: &impl Host, forward: bool) -> Result<UiActionRes, HostError> {
+    step_with_skip(host, forward, None).await
+}
+
+async fn step_with_skip(
+    host: &impl Host,
+    forward: bool,
+    skip_view: Option<&str>,
+) -> Result<UiActionRes, HostError> {
     let mut studio = state::load(host).await?;
     let mut history = load(host).await?;
     history.observe((&studio).into());
-    let navigated = history.advance(host, forward, &mut studio).await?
+    let navigated = history.advance(host, forward, skip_view, &mut studio).await?
         || (!forward && fallback_chat(&mut history, &mut studio));
     if navigated {
         persist(host, &history, &studio).await?;
@@ -226,4 +255,107 @@ pub(crate) fn back_target(history: &NavHistory) -> Option<UiActionTarget> {
 
 pub(crate) fn forward_target(history: &NavHistory) -> Option<UiActionTarget> {
     (!history.forward.is_empty()).then(|| target("forward"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::HostFuture;
+    use serde_json::Value;
+    use std::future::Future;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    #[derive(Default)]
+    struct Memory(Mutex<Value>);
+
+    impl Host for Memory {
+        fn call<'a>(
+            &'a self,
+            _: &'a str,
+            method: &'a str,
+            input: Value,
+        ) -> HostFuture<'a, Result<Value, HostError>> {
+            Box::pin(async move {
+                let mut kv = self.0.lock().unwrap();
+                let key = input["key"].as_str().unwrap_or_default();
+                match method {
+                    "kv_get" => Ok(json!({"value": kv[key]})),
+                    "kv_put" => {
+                        kv[key] = input["value"].clone();
+                        Ok(Value::Null)
+                    }
+                    "get_session" => Err(HostError::new("service_not_found", services::SESSION)),
+                    _ => panic!("unexpected method {method}"),
+                }
+            })
+        }
+
+        fn emit<'a>(&'a self, _: &'a str, _: Value) -> HostFuture<'a, Result<(), HostError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    fn ready<F: Future>(task: F) -> F::Output {
+        let mut task = std::pin::pin!(task);
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            if let Poll::Ready(value) = task.as_mut().poll(&mut cx) {
+                return value;
+            }
+        }
+    }
+
+    fn page(view: &str, id: &str, tab: &str) -> StudioState {
+        StudioState {
+            active_view: view.into(),
+            selected_session_id: Some(id.into()),
+            settings_tab: tab.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exit_settings_skips_previous_settings_pages_and_returns_to_prior_view() {
+        ready(async {
+            let host = &Memory::default();
+            let pages = [
+                page("chat", "thread-a", "general"),
+                page("settings", "thread-a", "__index"),
+                page("settings", "thread-a", "general"),
+                page("settings", "thread-a", "__index"),
+            ];
+            reconcile(host, &pages[0]).await.unwrap();
+            for pair in pages.windows(2) {
+                record_transition(host, (&pair[0]).into(), &pair[1])
+                    .await
+                    .unwrap();
+            }
+            let res = back(host, &json!({"exit_view": "settings"})).await.unwrap();
+            assert_eq!(res.data["navigated"], true);
+            assert_eq!(res.data["active_view"], "chat");
+            assert_eq!(res.data["selected_session_id"], "thread-a");
+        });
+    }
+
+    #[test]
+    fn exit_settings_on_cold_boot_falls_back_to_chat() {
+        ready(async {
+            let host = &Memory::default();
+            let pages = [
+                page("settings", "thread-a", "__index"),
+                page("settings", "thread-a", "workspaces"),
+                page("settings", "thread-a", "__index"),
+            ];
+            reconcile(host, &pages[0]).await.unwrap();
+            for pair in pages.windows(2) {
+                record_transition(host, (&pair[0]).into(), &pair[1])
+                    .await
+                    .unwrap();
+            }
+            let res = back(host, &json!({"exit_view": "settings"})).await.unwrap();
+            assert_eq!(res.data["navigated"], true);
+            assert_eq!(res.data["active_view"], "chat");
+        });
+    }
 }
