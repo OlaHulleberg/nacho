@@ -4,6 +4,66 @@ use nacho_contracts::runtime::{ComputeState, ComputeStatus};
 use nacho_contracts::workspace_git::WorkspaceGitAccessRes;
 use serde::Deserialize;
 
+#[derive(Debug)]
+pub(crate) struct ContainerError {
+    pub code: String,
+    pub message: String,
+}
+
+fn non_empty_error(raw: String, fallback: impl FnOnce() -> String) -> String {
+    if !raw.trim().is_empty() {
+        return raw;
+    }
+    let message = fallback();
+    if message.trim().is_empty() {
+        "unknown container error".to_owned()
+    } else {
+        message
+    }
+}
+
+impl From<String> for ContainerError {
+    fn from(raw: String) -> Self {
+        Self {
+            code: "cf_container".to_owned(),
+            message: non_empty_error(raw, || "unknown container error".to_owned()),
+        }
+    }
+}
+
+impl From<&str> for ContainerError {
+    fn from(raw: &str) -> Self {
+        Self::from(raw.to_owned())
+    }
+}
+
+impl From<ContainerError> for String {
+    fn from(error: ContainerError) -> Self {
+        error.message
+    }
+}
+
+fn parse_container_error(status: u16, path: &str, body: &str) -> ContainerError {
+    let parsed = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+    let code = parsed["code"]
+        .as_str()
+        .filter(|code| {
+            matches!(
+                *code,
+                "sandbox_quota_exhausted" | "sandbox_rate_limited" | "sandbox_start_failed"
+            )
+        })
+        .unwrap_or("cf_container");
+    let raw = parsed["error"]
+        .as_str()
+        .or_else(|| parsed.as_str())
+        .unwrap_or(body);
+    ContainerError {
+        code: code.to_owned(),
+        message: non_empty_error(raw.to_owned(), || format!("Container HTTP {status} at {path}")),
+    }
+}
+
 #[derive(Deserialize, Default)]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 struct SandboxStatusPayload {
@@ -34,6 +94,7 @@ fn parse_probe_payload(session_id: &str, text: &str) -> ContainerProbe {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 fn sleeping_status(session_id: &str, size: Option<String>) -> ComputeStatus {
     ComputeStatus {
         session_id: session_id.to_owned(),
@@ -129,7 +190,10 @@ mod wasm {
     use wasm_bindgen_futures::JsFuture;
     use worker::{Env, Headers, Method, Request, RequestInit, Response, Stub};
 
-    use super::{ContainerProbe, merge_git_env, parse_probe_payload, sleeping_status};
+    use super::{
+        ContainerError, ContainerProbe, merge_git_env, non_empty_error, parse_container_error,
+        parse_probe_payload, sleeping_status,
+    };
     use crate::deadline;
     use crate::stream_cf::{ExecChunk, StreamHub};
 
@@ -137,19 +201,17 @@ mod wasm {
     pub const CONTAINER_BACKEND: &str = "cf-container";
 
     const CONTAINER_BASE_URL: &str = "https://sandbox.internal";
+
     pub(crate) async fn workspace_call<T: serde::de::DeserializeOwned>(
-        env: &Env, sql:&worker::SqlStorage,
+        env: &Env,
+        sql: &worker::SqlStorage,
         id: &str,
         method: &str,
         body: Value,
-    ) -> Result<T, String> {
+    ) -> Result<T, ContainerError> {
         let stub = container_stub(env, id)?;
-        let mut req = build_request(sql,
-            id,
-            Method::Post,
-            &format!("/ws/v2/{method}"),
-            Some(body.to_string()),
-        )?;
+        let path = format!("/ws/v2/{method}");
+        let mut req = build_request(sql, id, Method::Post, &path, Some(body.to_string()))?;
         if method == "attach" || method == "info" && body["owner_do"].is_string() {
             let headers = req.headers_mut().map_err(|e| e.to_string())?;
             headers
@@ -162,25 +224,24 @@ mod wasm {
                 .set("x-nacho-owner-epoch", &body["epoch"].to_string())
                 .map_err(|e| e.to_string())?;
         }
-        let mut response = stub_fetch(&stub, req).await?;
-        let text = response_text(&mut response).await?;
-        if response.status_code() >= 400 {
-            return Err(text);
-        }
-        serde_json::from_str(&text).map_err(|e| e.to_string())
+        let response = stub_fetch(&stub, req, &path).await?;
+        let text = checked_text(response, &path).await?;
+        serde_json::from_str(&text).map_err(|e| ContainerError::from(e.to_string()))
     }
 
     pub(crate) async fn workspace_blob(
-        env: &Env, sql:&worker::SqlStorage,
+        env: &Env,
+        sql: &worker::SqlStorage,
         id: &str,
         key: &str,
         data: Option<Vec<u8>>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, ContainerError> {
         if key.len() != 64 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("invalid hash".into());
         }
         let stub = container_stub(env, id)?;
-        let url = format!("{CONTAINER_BASE_URL}/ws/v2/blob/{key}");
+        let path = format!("/ws/v2/blob/{key}");
+        let url = format!("{CONTAINER_BASE_URL}{path}");
         let mut init = RequestInit::new();
         let headers = Headers::new();
         stamp(&headers,sql,id)?;
@@ -193,11 +254,12 @@ mod wasm {
                 .with_body(Some(js_sys::Uint8Array::from(bytes.as_slice()).into()));
         }
         let req = Request::new_with_init(&url, &init).map_err(|e| e.to_string())?;
-        let mut response = stub_fetch(&stub, req).await?;
-        if response.status_code() >= 400 {
-            return Err("blob transfer failed".into());
-        }
-        response.bytes().await.map_err(|e| e.to_string())
+        let mut response = stub_fetch(&stub, req, &path).await?;
+        check_status(&mut response, &path).await?;
+        response
+            .bytes()
+            .await
+            .map_err(|e| ContainerError::from(e.to_string()))
     }
 
     #[derive(Serialize)]
@@ -333,11 +395,29 @@ mod wasm {
         Request::new_with_init(&url, &init).map_err(|e| e.to_string())
     }
 
-    async fn stub_fetch(stub: &Stub, req: Request) -> Result<Response, String> {
+    async fn stub_fetch(stub: &Stub, req: Request, path: &str) -> Result<Response, ContainerError> {
         deadline::within(300_000, stub.fetch_with_request(req))
             .await
-            .ok_or_else(|| "Container request timed out".to_owned())?
-            .map_err(|e| e.to_string())
+            .ok_or_else(|| format!("Container request timed out at {path}"))?
+            .map_err(|error| {
+                non_empty_error(error.to_string(), || format!("Container fetch failed at {path}")).into()
+            })
+    }
+
+    async fn check_status(resp: &mut Response, path: &str) -> Result<(), ContainerError> {
+        let status = resp.status_code();
+        if status >= 400 {
+            let body = response_text(resp).await.map_err(|error| {
+                ContainerError::from(format!("Container HTTP {status} at {path}: {error}"))
+            })?;
+            return Err(parse_container_error(status, path, &body));
+        }
+        Ok(())
+    }
+
+    async fn checked_text(mut resp: Response, path: &str) -> Result<String, ContainerError> {
+        check_status(&mut resp, path).await?;
+        response_text(&mut resp).await.map_err(ContainerError::from)
     }
 
     async fn response_text(resp: &mut Response) -> Result<String, String> {
@@ -348,45 +428,35 @@ mod wasm {
     }
 
     async fn fetch_probe(
-        env: &Env, sql:&worker::SqlStorage,
+        env: &Env,
+        sql: &worker::SqlStorage,
         session_id: &str,
         ensure: bool,
-        timeout_ms: u64,
-    ) -> Option<ContainerProbe> {
-        let stub = container_stub(env, session_id).ok()?;
-        let request = if ensure {
-            build_request(sql,
-                session_id,
-                Method::Post,
-                "/__sandbox/ensure",
-                Some("{}".to_owned()),
-            )
+    ) -> Result<ContainerProbe, ContainerError> {
+        let stub = container_stub(env, session_id)?;
+        let (method, path, body, timeout_ms) = if ensure {
+            (Method::Post, "/__sandbox/ensure", Some("{}".to_owned()), 60_000)
         } else {
-            build_request(sql, session_id, Method::Get, "/__sandbox/status", None)
-        }.ok()?;
-        let text = deadline::within(timeout_ms, async move {
-            let mut resp = stub
-                .fetch_with_request(request)
-                .await
-                .map_err(|e| e.to_string())?;
-            resp.text().await.map_err(|e| e.to_string())
-        })
-        .await?
-        .ok()?;
-        Some(parse_probe_payload(session_id, &text))
-    }
-
-    pub async fn probe(env: &Env, sql:&worker::SqlStorage, session_id: &str) -> Option<ContainerProbe> {
-        fetch_probe(env,sql, session_id, false, 3_500).await
+            (Method::Get, "/__sandbox/status", None, 3_500)
+        };
+        let request = build_request(sql, session_id, method, path, body)?;
+        let work = async {
+            let response = stub_fetch(&stub, request, path).await?;
+            checked_text(response, path).await
+        };
+        let text = deadline::within(timeout_ms, work)
+            .await
+            .ok_or_else(|| format!("Container request timed out at {path}"))??;
+        Ok(parse_probe_payload(session_id, &text))
     }
 
     pub async fn status(env: &Env, sql:&worker::SqlStorage, session_id: &str) -> ComputeStatus {
         if container_stub(env, session_id).is_err() {
             return isolate_only_status(session_id);
         }
-        match probe(env,sql, session_id).await {
-            Some(probe) => probe.status,
-            None => sleeping_status(session_id, None),
+        match fetch_probe(env, sql, session_id, false).await {
+            Ok(probe) => probe.status,
+            Err(_) => sleeping_status(session_id, None),
         }
     }
 
@@ -493,7 +563,7 @@ mod wasm {
             "/__sandbox/sleep",
             Some("{}".to_owned()),
         )?;
-        if stub_fetch(&stub, req).await?.status_code() >= 400 {
+        if stub_fetch(&stub, req, "/__sandbox/sleep").await?.status_code() >= 400 {
             return Err("Workspace handoff failed".into());
         }
         Ok(status(env,sql, session_id).await)
@@ -507,7 +577,7 @@ mod wasm {
             "/__sandbox/import-file",
             Some(body.to_string()),
         )?;
-        match stub_fetch(&stub, request).await?.status_code() {
+        match stub_fetch(&stub, request, "/__sandbox/import-file").await?.status_code() {
             200 => Ok(()),
             409 => Err("Destination exists or is not a safe workspace path".into()),
             _ => Err("Could not import file into the Linux sandbox".into()),
@@ -528,7 +598,7 @@ mod wasm {
             "/__sandbox/attachment",
             Some(body),
         )?;
-        let response = stub_fetch(&stub, request).await?;
+        let response = stub_fetch(&stub, request, "/__sandbox/attachment").await?;
         match response.status_code() {
             200 => Ok(()),
             413 => Err("Expected a regular file up to 512 MiB".into()),
@@ -551,7 +621,7 @@ mod wasm {
             "/read-bytes",
             Some(body),
         )?;
-        let mut response = stub_fetch(&stub, request).await?;
+        let mut response = stub_fetch(&stub, request, "/read-bytes").await?;
         match response.status_code() {
             200 => response.json().await.map_err(|e| e.to_string()),
             413 => Err("Expected a regular file up to 4 MiB".into()),
@@ -563,16 +633,9 @@ mod wasm {
         env: &Env, sql:&worker::SqlStorage,
         req: &ExecRequest,
         git: Option<&GitExecContext<'_>>,
-    ) -> Result<ContainerProbe, String> {
-        if git.is_some_and(|item| item.handle.is_some()) {
-            fetch_probe(env,sql, &req.session_id, true, 60_000)
-                .await
-                .ok_or_else(|| "Container ensure request timed out".to_owned())
-        } else {
-            probe(env,sql, &req.session_id)
-                .await
-                .ok_or_else(|| "Container status probe timed out".to_owned())
-        }
+    ) -> Result<ContainerProbe, ContainerError> {
+        let ensure = git.is_some_and(|item| item.handle.is_some());
+        fetch_probe(env, sql, &req.session_id, ensure).await
     }
 
     struct StreamTarget<'a> {
@@ -618,13 +681,9 @@ mod wasm {
                 .fetch_with_request(http_req)
                 .await
                 .map_err(|e| e.to_string())?;
-            if resp.status_code() >= 400 {
-                let text = response_text(&mut resp).await?;
-                return Err(format!(
-                    "container exec failed ({}): {text}",
-                    resp.status_code()
-                ));
-            }
+            check_status(&mut resp, "/exec/stream")
+                .await
+                .map_err(String::from)?;
             stream_sse_response(target, &mut resp).await
         };
         deadline::within(deadline::exec_ms(req.timeout_ms), work)
@@ -638,7 +697,7 @@ mod wasm {
         req: &ExecRequest,
         ctx: &ExecContext<'_>,
         event_session_id: &str,
-    ) -> Result<ExecResult, String> {
+    ) -> Result<ExecResult, ContainerError> {
         let git = ctx.git.as_ref();
         let _command = ctx.gates.execution(&req.session_id).await;
         let probe = select_probe(env,&ctx.broker.sql(), req, git).await?;
@@ -681,8 +740,7 @@ mod wasm {
                 result.pending = finished.pending;
                 Ok(result)
             }
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
+            (Err(error), _) | (Ok(_), Err(error)) => Err(error.into()),
         }
     }
 
@@ -776,3 +834,44 @@ mod wasm {
 
 #[cfg(target_arch = "wasm32")]
 pub use wasm::*;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_startup_errors_preserve_code_and_message() {
+        for code in [
+            "sandbox_quota_exhausted",
+            "sandbox_start_failed",
+            "sandbox_rate_limited",
+        ] {
+            let body = serde_json::json!({"code": code, "error": "no container instance"});
+            let error = parse_container_error(503, "/__sandbox/ensure", &body.to_string());
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, "no container instance");
+            let after_dispatch = ContainerError::from(String::from(error));
+            assert_eq!(after_dispatch.code, "cf_container");
+        }
+    }
+
+    #[test]
+    fn empty_http_errors_include_status_and_path() {
+        for body in ["", "  ", r#"{"error":""}"#] {
+            let error = parse_container_error(500, "/ws/v2/info", body);
+            assert_eq!(error.code, "cf_container");
+            assert!(error.message.contains("500"));
+            assert!(error.message.contains("/ws/v2/info"));
+        }
+    }
+
+    #[test]
+    fn empty_raw_errors_use_non_empty_fallback() {
+        assert_eq!(
+            non_empty_error(String::new(), || "fetch failed".into()),
+            "fetch failed"
+        );
+        assert!(!non_empty_error(" ".into(), String::new).is_empty());
+        assert!(!ContainerError::from("").message.is_empty());
+    }
+}

@@ -1,5 +1,5 @@
 use super::*;
-use crate::container_cf::{workspace_blob, workspace_call};
+use crate::container_cf::{ContainerError, workspace_blob, workspace_call};
 use nacho_contracts::exec::{ExecRequest, ExecResult, RepoHydration};
 use nacho_contracts::services;
 use nacho_contracts::workspace_git::{SandboxTarget, WorkspaceGitAccessReq, WorkspaceGitAccessRes};
@@ -10,6 +10,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use worker::{Env, Storage, send::SendWrapper};
+
+type ContainerResult<T> = std::result::Result<T, ContainerError>;
 
 pub(crate) struct Store {
     storage: SendWrapper<Storage>,
@@ -93,7 +95,7 @@ impl SandboxOwner<'_> {
         id: &str,
         method: &str,
         mut body: Value,
-    ) -> Result<T> {
+    ) -> ContainerResult<T> {
         match self {
             Self::Container(env,db) => workspace_call(env,&db.sql(), id, method, body).await,
             Self::Boat(ctx, handoff) => {
@@ -110,13 +112,13 @@ impl SandboxOwner<'_> {
                 .await
                 .map_err(err)?
                 .parse_json()
-                .map_err(err)
+                .map_err(|error| ContainerError::from(err(error)))
             }
         }
     }
     async fn get(&self, id: &str, key: &str) -> Result<Vec<u8>> {
         match self {
-            Self::Container(env,db) => workspace_blob(env,&db.sql(), id, key, None).await,
+            Self::Container(env, db) => Ok(workspace_blob(env, &db.sql(), id, key, None).await?),
             Self::Boat(..) => {
                 let v: Value = self.call(id, "blob/get", json!({"hash":key})).await?;
                 serde_json::from_value(v["bytes"].clone()).map_err(err)
@@ -420,7 +422,7 @@ async fn hydrate_container_repo(
     env: &Env,
     id: &str,
     attach: &ContainerAttachCtx<'_>,
-) -> Result<bool> {
+) -> ContainerResult<bool> {
     let stored = load_repo_hydration(db, id);
     let hydration = attach.hydration.or(stored.as_ref());
     if !has_repo_source(hydration, has_git_binding(db, id)) {
@@ -444,7 +446,7 @@ async fn hydrate_container_repo(
         "env": env_vars,
         "helper": helper,
     });
-    let res: Result<Value> = workspace_call(env,&db.sql(), id, "hydrate-repo", body).await;
+    let res: ContainerResult<Value> = workspace_call(env,&db.sql(), id, "hydrate-repo", body).await;
     if let (Some(ctx), Some(h)) = (attach.ctx, handle.as_deref()) {
         finish_hydrate_handle(ctx, h).await;
     }
@@ -457,7 +459,7 @@ pub(crate) async fn attach_container(
     env: &Env,
     id: &str,
     attach: &ContainerAttachCtx<'_>,
-) -> Result<u64> {
+) -> ContainerResult<u64> {
     let info: WorkspaceInfo = workspace_call(env,&db.sql(), id, "info", json!({})).await?;
     let binding = Owner {
         kind: "container",
@@ -475,7 +477,7 @@ pub(crate) async fn attach_container(
 }
 
 impl SandboxOwner<'_> {
-    async fn put(&self, id: &str, key: &str, bytes: Vec<u8>) -> Result<()> {
+    async fn put(&self, id: &str, key: &str, bytes: Vec<u8>) -> ContainerResult<()> {
         match self {
             Self::Container(env,db) => {
                 workspace_blob(env,&db.sql(), id, key, Some(bytes)).await?;
@@ -489,7 +491,7 @@ impl SandboxOwner<'_> {
         Ok(())
     }
 
-    async fn put_batch(&self, id: &str, items: Vec<(String, Vec<u8>)>) -> Result<()> {
+    async fn put_batch(&self, id: &str, items: Vec<(String, Vec<u8>)>) -> ContainerResult<()> {
         if items.is_empty() {
             return Ok(());
         }
@@ -542,7 +544,7 @@ async fn promote(
     remote: &SandboxOwner<'_>,
     owner: Owner<'_>,
     attach: &ContainerAttachCtx<'_>,
-) -> Result<u64> {
+) -> ContainerResult<u64> {
     let state = b.ensure_state()?;
     if state.owner_kind != "isolate" && state.owner_kind != owner.kind {
         return Err("owner fenced".into());
@@ -623,7 +625,7 @@ async fn send_overlay(
     b: &Broker<'_, Store>,
     remote: &SandboxOwner<'_>,
     seed: &Manifest,
-) -> Result<Value> {
+) -> ContainerResult<Value> {
     let git = git_state(b)?;
     let bundle = serde_json::from_value::<ManifestEntry>(git["bundle"].clone()).ok();
     let hashes = seed

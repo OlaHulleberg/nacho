@@ -13,6 +13,31 @@ const READY_POLL_MS = 150;
 const SESSION_ID_KEY = "session_id";
 const CARGO_CACHE_KEY = "cache/cargo-registry-v1.tar.zst";
 
+const START_RETRY_MS = [300, 900];
+const CAPACITY_ERROR = /quota|max[_ -]?instances|no container instance|maximum (?:amount|number) of containers|capacity|rate[_ -]?limit/i;
+const TRANSIENT_START_ERROR = /temporar|transient|unavailable|timed? ?out|overloaded|try again|connection reset/i;
+
+function containerErrorText(error) {
+  try {
+    return String(error?.message || (error ?? "")).trim() || "unknown container error";
+  } catch (_) {
+    return "unknown container error";
+  }
+}
+
+function containerFailure(error, path) {
+  const message = containerErrorText(error);
+  const startup = error?.nachoStage === "start"
+    || /ctx\.container is unavailable|nacho-sandboxd did not become healthy/i.test(message);
+  let code = "cf_container";
+  if ((startup || path !== "/exec/stream") && CAPACITY_ERROR.test(message)) {
+    code = "sandbox_quota_exhausted";
+  } else if (startup) {
+    code = "sandbox_start_failed";
+  }
+  return Response.json({ code, error: message, path }, { status: code === "cf_container" ? 500 : 503 });
+}
+
 function sanitizeKeyPart(raw) {
   return String(raw || "")
     .trim()
@@ -186,9 +211,17 @@ export class SandboxContainer extends DurableObject {
   }
 
   async ensureRunning() {
-    if (this.stopping) await this.stopping.catch(() => {});
-    if (!this.starting) this.starting = this.startContainer().finally(() => { this.starting = null; });
-    return this.starting;
+    try {
+      if (this.stopping) await this.stopping.catch(() => {});
+      if (!this.starting) {
+        this.starting = this.startContainer().finally(() => { this.starting = null; });
+      }
+      return await this.starting;
+    } catch (error) {
+      const failure = new Error(containerErrorText(error), { cause: error });
+      failure.nachoStage = "start";
+      throw failure;
+    }
   }
 
   async startContainer() {
@@ -198,7 +231,19 @@ export class SandboxContainer extends DurableObject {
     }
     if (!container.running) {
       this.bootId = null;
-      await container.start({ enableInternet: true, env: {NACHO_SESSION_ID:this.sessionId || "default"} });
+      for (let attempt = 0; !container.running; attempt++) {
+        try {
+          await container.start({ enableInternet: true, env: { NACHO_SESSION_ID: this.sessionId || "default" } });
+          break;
+        } catch (error) {
+          const message = containerErrorText(error);
+          const delay = START_RETRY_MS[attempt];
+          if (!delay || !(CAPACITY_ERROR.test(message) || TRANSIENT_START_ERROR.test(message))) {
+            throw error;
+          }
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
+      }
       await this.renewTimeout(container);
       await this.waitUntilReady(container);
       await this.restoreFromR2(container);
@@ -327,8 +372,26 @@ export class SandboxContainer extends DurableObject {
   }
 
   async fetch(request) {
+    let path = "/";
+    try {
+      const url = new URL(request.url);
+      path = url.pathname;
+      const response = await this.handleRequest(request, url);
+      if (response.status < 400) return response;
+      const body = await response.text();
+      let message = body;
+      try {
+        message = JSON.parse(body)?.error ?? body;
+      } catch (_) {}
+      const error = String(message).trim() || `Container HTTP ${response.status} at ${path}`;
+      return Response.json({ code: "cf_container", error, path }, { status: response.status });
+    } catch (error) {
+      return containerFailure(error, path);
+    }
+  }
+
+  async handleRequest(request, url) {
     await this.rememberSession(request);
-    const url = new URL(request.url);
     if (this.stopping) {
       const handoff = request.method === "POST" && /^\/ws\/v2\/(?:commit|changes|fs\/git_export)$/.test(url.pathname)
         || request.method === "GET" && /^\/ws\/v2\/blob\/[a-f0-9]{64}$/.test(url.pathname);
@@ -344,9 +407,6 @@ export class SandboxContainer extends DurableObject {
       return this.withBootHeader(Response.json(payload));
     }
     if (url.pathname === "/__sandbox/ensure") {
-      if (!this.ctx.container) {
-        return Response.json(await this.statusPayload());
-      }
       await this.ensureRunning();
       const payload = await this.statusPayload();
       return this.withBootHeader(Response.json(payload));
@@ -365,7 +425,7 @@ export class SandboxContainer extends DurableObject {
     if (attachment && !this.ctx.container?.running) return new Response(null, {status: 409});
     const container = attachment ? this.ctx.container : await this.ensureRunning();
     const port = container.getTcpPort(SANDBOX_PORT);
-    if (this.stopping) return this.fetch(request);
+    if (this.stopping) return this.handleRequest(request, url);
     const targetUrl = `http://sandbox.internal${url.pathname}${url.search}`;
     const proxied = new Request(targetUrl, request);
     this.inFlight += 1;
