@@ -1157,7 +1157,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.101"
+version = "0.1.102"
 dependencies = [
  "getrandom",
  "nacho-contracts",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-shell"
-version = "0.1.35"
+version = "0.1.36"
 dependencies = [
  "nacho-contracts",
  "nacho-kernel",

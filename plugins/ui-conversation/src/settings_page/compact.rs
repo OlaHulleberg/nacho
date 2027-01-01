@@ -2,13 +2,14 @@ use super::*;
 
 pub(super) fn page(tab: &str, children: Vec<UiNode>) -> Vec<UiNode> {
     let back = if tab == INDEX {
-        let arrow = Action::new("settings-back", "service.ui.shell", "back")
-            .icon("arrow-left")
-            .tooltip("Back")
+        let close = Action::new("settings-close", "service.ui.shell", "back")
+            .icon("x")
+            .tooltip("Close Settings")
             .variant(ButtonVariant::Icon)
+            .payload(json!({"exit_view": "settings"}))
             .build();
         vec![
-            arrow,
+            close,
             nodes::bold("Settings", TextSize::Base, UiTone::Default),
         ]
     } else {
@@ -120,5 +121,81 @@ pub(super) fn row(id: &str, label: &str, icon: &str, hint: Option<String>) -> Ui
             text,
             nodes::icon("chevron-right", 16, UiTone::Muted),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_by_id<'a>(node: &'a UiNode, target: &str) -> Option<&'a UiNode> {
+        match node {
+            UiNode::ActionButton { id, .. } if id == target => Some(node),
+            UiNode::Box { children, .. }
+            | UiNode::Clickable { children, .. }
+            | UiNode::Scroll { children, .. }
+            | UiNode::Overlay { children, .. }
+            | UiNode::Column { children, .. }
+            | UiNode::Row { children, .. }
+            | UiNode::Grid { children, .. }
+            | UiNode::Card { children, .. }
+            | UiNode::Collapsible { children, .. } => {
+                children.iter().find_map(|child| find_by_id(child, target))
+            }
+            UiNode::SplitPane { first, second, .. } => {
+                find_by_id(first, target).or_else(|| find_by_id(second, target))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn compact_index_uses_exit_button_for_settings() {
+        let nodes = page(INDEX, Vec::new());
+        let close = nodes
+            .iter()
+            .find_map(|node| find_by_id(node, "settings-close"))
+            .expect("settings-close button");
+        let UiNode::ActionButton {
+            icon,
+            tooltip,
+            service,
+            action_id,
+            payload,
+            ..
+        } = close
+        else {
+            panic!("expected action button");
+        };
+        assert_eq!(icon.as_deref(), Some("x"));
+        assert_eq!(tooltip.as_deref(), Some("Close Settings"));
+        assert_eq!(service, "service.ui.shell");
+        assert_eq!(action_id, "back");
+        assert_eq!(*payload, json!({"exit_view": "settings"}));
+    }
+
+    #[test]
+    fn compact_subpage_keeps_back_to_settings_index() {
+        let nodes = page("general", Vec::new());
+        let back = nodes
+            .iter()
+            .find_map(|node| find_by_id(node, "settings-back"))
+            .expect("settings-back button");
+        let UiNode::ActionButton {
+            icon,
+            label,
+            service,
+            action_id,
+            payload,
+            ..
+        } = back
+        else {
+            panic!("expected action button");
+        };
+        assert_eq!(icon.as_deref(), Some("arrow-left"));
+        assert_eq!(label.as_deref(), Some("Settings"));
+        assert_eq!(service, "service.ui.shell");
+        assert_eq!(action_id, "set_view");
+        assert_eq!(*payload, json!({"view": "settings", "tab": INDEX}));
     }
 }

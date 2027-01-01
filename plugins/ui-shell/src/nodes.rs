@@ -179,6 +179,7 @@ fn navigation_preview() -> Box<ActionPreview> {
         (SERVICE, "set_view"),
         (SERVICE, "back"),
         (SERVICE, "forward"),
+        (SERVICE, "exit_view"),
         (SERVICE, "select_session"),
         ("service.ui.sidebar", "new_thread"),
         ("service.ui.sidebar", "pick_thread"),
