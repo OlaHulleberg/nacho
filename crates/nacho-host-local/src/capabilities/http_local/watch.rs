@@ -1,13 +1,15 @@
 use super::*;
 use crate::capabilities::kernel_control::PluginStage;
 use nacho_contracts::http::{
-    HttpStreamStateReq, HttpStreamStateRes, HttpUnwatchReq, HttpWatchRes, HttpWatchTransport,
+    HttpStreamStateReq, HttpStreamStateRes, HttpUnwatchReq, HttpWatchRes, HttpWatchSendReq,
+    HttpWatchSendRes, HttpWatchTransport,
 };
 use nacho_kernel::dispatch::staging_context;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{MutexGuard, PoisonError};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::Message;
 
 mod transport;
 mod websocket;
@@ -23,6 +25,7 @@ pub(super) struct Watches {
 }
 
 struct ActiveWatch {
+    outbound: Option<mpsc::Sender<Message>>,
     session: Option<String>,
     generation: u64,
     cancel: oneshot::Sender<&'static str>,
@@ -181,6 +184,43 @@ impl LocalHttpPlugin {
         })
     }
 
+    pub(super) fn watch_send(
+        &self,
+        caller: &Caller,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let req: HttpWatchSendReq = input.parse_json()?;
+        let id = watch_id(caller, &req.key)?;
+        if staging_context::<PluginStage>().is_some() {
+            return Err(KernelError::plugin("staging", "Cannot send during staging"));
+        }
+        let message = match req.encoding.as_deref() {
+            None | Some("utf8" | "utf-8" | "text") => Message::Text(req.data.into()),
+            Some("base64") => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(req.data)
+                    .map_err(|_| KernelError::plugin("watch_send", "Invalid base64"))?;
+                Message::Binary(bytes.into())
+            }
+            _ => return Err(KernelError::plugin("watch_send", "Unsupported encoding")),
+        };
+        let active = lock(&self.watches.active);
+        let watch = active
+            .get(&id)
+            .ok_or_else(|| KernelError::plugin("watch_send", "No active watch"))?;
+        if req.generation.is_some_and(|g| g != watch.generation) {
+            return Err(KernelError::plugin("watch_send", "Stale generation"));
+        }
+        let sender = watch
+            .outbound
+            .as_ref()
+            .ok_or_else(|| KernelError::plugin("watch_send", "WebSocket required"))?;
+        sender
+            .try_send(message)
+            .map_err(|err| KernelError::plugin("watch_send", err.to_string()))?;
+        Payload::json(&HttpWatchSendRes { sent: true })
+    }
+
     fn arm(&self, active: &mut Active, id: WatchId, spec: Spec, ctx: Context) {
         let client = self.client.clone();
         let gate = self.gate.clone();
@@ -191,10 +231,13 @@ impl LocalHttpPlugin {
             .unwrap_or_default();
         let generation = spec.generation;
         let (cancel, cancelled) = oneshot::channel();
+        let (sender, outbound) = mpsc::channel(64);
+        let websocket = spec.req.transport == HttpWatchTransport::Websocket;
         let (stop, stopped) = oneshot::channel();
         if let Some(old) = active.insert(
             id.clone(),
             ActiveWatch {
+                outbound: websocket.then_some(sender),
                 session,
                 generation,
                 cancel,
@@ -212,7 +255,7 @@ impl LocalHttpPlugin {
                 }
                 gate.wait().await;
                 match client.get_or_init(Self::build_client) {
-                    Ok(client) => events.run(client, &spec.req).await,
+                    Ok(client) => events.run(client, &spec.req, outbound).await,
                     Err(error) => json!({"reason":"error","error":error}),
                 }
             };
@@ -267,3 +310,6 @@ impl LocalHttpPlugin {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,5 +1,7 @@
 const UPDATER: &str = "service.ui.app_updater";
+const WASM_MAGIC: &[u8] = b"\0asm";
 mod batch_fetch;
+mod direct;
 mod summary;
 mod sync;
 pub(crate) mod updates;
@@ -27,6 +29,7 @@ use crate::model::{
     RefreshReposReq, RepoAuthState, RepoIdReq, RepoPluginEntry, RepoSource, SignedRepoIndex,
     StartAuthReq, ToggleRepoReq,
 };
+use crate::repo_url::{derive_repo_id, is_direct_wasm_url, normalize_repo_url, official_key};
 use crate::store;
 use sync::{refresh_repos, sync_single_source};
 use updates::{apply_available_updates, install_plugin, install_plugins, update_all};
@@ -220,7 +223,7 @@ async fn add_repo<H: Host>(host: &H, req: AddRepoReq) -> Result<PluginReposState
         &IndexFetchSpec {
             repo_id: None,
             repo_url: &url,
-            pinned_key: None,
+            pinned_key: official_key(&url),
             expected_fp,
             if_none_match: None,
         },
@@ -257,7 +260,7 @@ fn build_auth_required_source(
             .or_else(|| auth::extract_url_host(&meta.url))
             .unwrap_or(meta.repo_id),
         owner: String::new(),
-        description: "Sign in to load signed plugin catalog.".to_owned(),
+        description: "Sign in to load the plugin catalog.".to_owned(),
         url: meta.url,
         enabled: true,
         public_key: String::new(),
@@ -446,13 +449,19 @@ fn resolve_download_url(
     Ok((url.to_owned(), accept))
 }
 
+struct VerifiedWasm {
+    base64: String,
+    sha256: String,
+    direct: bool,
+}
+
 fn verify_wasm_response(
     source: &RepoSource,
     entry: &RepoPluginEntry,
     signed_in: bool,
     url: &str,
     resp: HttpResponse,
-) -> Result<String, HostError> {
+) -> Result<VerifiedWasm, HostError> {
     if !(200..300).contains(&resp.status) {
         if matches!(resp.status, 401 | 403 | 404)
             && !signed_in
@@ -475,15 +484,26 @@ fn verify_wasm_response(
     let bytes = STANDARD
         .decode(trimmed)
         .map_err(|err| HostError::new("invalid_wasm_body", err.to_string()))?;
-    crypto::verify_sha256(&bytes, &entry.sha256)?;
-    Ok(trimmed.to_owned())
+    let direct = source.is_direct_artifact(entry);
+    if direct && !bytes.starts_with(WASM_MAGIC) {
+        return Err(HostError::new(
+            "invalid_wasm_body",
+            format!("{url} did not return a WebAssembly module"),
+        ));
+    }
+    let sha256 = crypto::verify_artifact(&bytes, &entry.sha256, direct)?;
+    Ok(VerifiedWasm {
+        base64: trimmed.to_owned(),
+        sha256,
+        direct,
+    })
 }
 
 async fn download_verified_wasm<H: Host>(
     host: &H,
     source: &RepoSource,
     entry: &RepoPluginEntry,
-) -> Result<String, HostError> {
+) -> Result<VerifiedWasm, HostError> {
     let signed_in = matches!(
         auth::compute_auth_state(host, source).await,
         RepoAuthState::SignedIn { .. }
@@ -518,6 +538,9 @@ async fn fetch_index_outcome<H: Host>(
     host: &H,
     spec: &IndexFetchSpec<'_>,
 ) -> Result<IndexFetch, HostError> {
+    if is_direct_wasm_url(spec.repo_url) {
+        return direct::load_index(host, spec).await;
+    }
     let url = index_url(spec.repo_url);
     let resp = http_get_with_auth_conditional(
         host,
@@ -728,7 +751,8 @@ fn build_catalog_item(
     let status = if !compatible {
         CatalogStatus::Incompatible
     } else if let Some(current) = installed_version.as_deref() {
-        let sha_changed = ctx.persisted.contains(&entry.id)
+        let sha_changed = !entry.sha256.is_empty()
+            && ctx.persisted.contains(&entry.id)
             && ctx
                 .installed_records
                 .get(&entry.id)
@@ -789,48 +813,6 @@ async fn read_persisted_ids<H: Host>(host: &H) -> BTreeSet<String> {
         .and_then(|val| serde_json::from_value::<PersistedPluginsRes>(val).ok())
         .map(|res| res.plugins.into_iter().map(|p| p.plugin_id).collect())
         .unwrap_or_default()
-}
-
-fn normalize_repo_url(raw: &str) -> Result<String, HostError> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let stripped = trimmed.strip_suffix("/index.json").unwrap_or(trimmed);
-    if !stripped.starts_with("https://") && !stripped.starts_with("http://") {
-        return Err(HostError::new(
-            "invalid_url",
-            "Repository URL must start with https:// or http://",
-        ));
-    }
-    Ok(stripped.to_owned())
-}
-
-fn derive_repo_id(url: &str, existing: &[RepoSource]) -> String {
-    let host_part = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("repo");
-    let base: String = host_part
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let clean = base.trim_matches('-').to_owned();
-    let base_id = if clean.is_empty() {
-        "repo".to_owned()
-    } else {
-        clean
-    };
-    if !existing.iter().any(|src| src.id == base_id) {
-        return base_id;
-    }
-    let hash = crypto::sha256_hex(url.as_bytes());
-    format!("{base_id}-{}", &hash[..6])
 }
 
 fn decode_or_default<T: serde::de::DeserializeOwned + Default>(value: Value) -> T {

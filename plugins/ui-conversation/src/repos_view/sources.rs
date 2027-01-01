@@ -403,11 +403,18 @@ fn elapsed_seconds(_: u64) -> Option<u64> {
 }
 
 fn last_sync(src: &RepoSourceView) -> String {
+    let signed = !src.fingerprint.trim().is_empty();
     let Some(timestamp) = src.verified_at_secs else {
         return if src.last_synced_at.is_some() {
-            "Verified index · Last sync time unknown".into()
-        } else {
+            if signed {
+                "Verified index · Last sync time unknown".into()
+            } else {
+                "Unsigned repo · Last sync time unknown".into()
+            }
+        } else if signed {
             "Signature not checked yet".into()
+        } else {
+            "Not synced yet".into()
         };
     };
     let age = elapsed_seconds(timestamp);
@@ -423,8 +430,13 @@ fn last_sync(src: &RepoSourceView) -> String {
     } else {
         "plugins"
     };
+    let trust = if signed {
+        "Signature verified"
+    } else {
+        "Unsigned repo"
+    };
     format!(
-        "Last successful sync {when} · Signature verified · {} {unit}",
+        "Last successful sync {when} · {trust} · {} {unit}",
         src.plugin_count
     )
 }

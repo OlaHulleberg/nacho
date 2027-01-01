@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::batch_fetch::{self, BatchCatalog, DownloadTarget, Prepared};
 use super::{
-    build_state, download_verified_wasm, emit_updated, find_catalog_entry,
+    build_state, direct, download_verified_wasm, emit_updated, find_catalog_entry,
     read_contracts_version,
 };
 use crate::host::{Host, HostError, encode};
-use nacho_contracts::protocol::{PluginArtifact, PluginBatchReq};
+use nacho_contracts::protocol::PluginBatchReq;
 use nacho_contracts::services;
 
 use crate::manifest::{ID, OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID};
@@ -38,6 +38,7 @@ pub(super) async fn install_plugin<H: Host>(
         .start(std::slice::from_ref(&req.plugin_id))?;
     let _ = emit_updated(host).await;
     let outcome = match prepare(host, &req, pin).await {
+        Ok(plugin) if plugin.direct => install_direct(host, plugin).await,
         Ok(plugin) => commit(host, vec![plugin], None).await,
         Err(error) => Err(error),
     };
@@ -75,28 +76,39 @@ async fn prepare<H: Host>(
             ),
         ));
     }
-    let wasm_b64 = download_verified_wasm(host, &source, &entry).await?;
-    let record = InstalledRecord {
-        plugin_id: entry.id.clone(),
-        version: entry.version,
-        repo_id: source.id,
-        repo_public_key: source.public_key,
-        sha256: entry.sha256,
-    };
-    let artifact = PluginArtifact {
-        plugin_id: entry.id,
-        version: record.version.clone(),
-        min_contracts_version: entry.min_contracts_version,
-        sha256: record.sha256.clone(),
-        wasm_base64: wasm_b64,
-    };
-    Ok((artifact, record))
+    let wasm = download_verified_wasm(host, &source, &entry).await?;
+    Ok(Prepared::new(&source, &entry, wasm))
 }
 
 #[derive(Default)]
 struct Batch {
     updated: BTreeMap<String, String>,
     deferred: bool,
+}
+
+async fn install_direct<H: Host>(host: &H, plugin: Prepared) -> Result<Batch, HostError> {
+    let (id, version) = direct::activate(host, plugin).await?;
+    Ok(Batch {
+        updated: BTreeMap::from([(id, version)]),
+        deferred: false,
+    })
+}
+
+async fn commit_selection<H: Host>(
+    host: &H,
+    prepared: Vec<Prepared>,
+    failed: &mut Vec<String>,
+) -> Result<Batch, HostError> {
+    let (direct, listed): (Vec<_>, Vec<_>) = prepared.into_iter().partition(|item| item.direct);
+    let mut batch = commit(host, listed, None).await?;
+    for plugin in direct {
+        let listed_id = plugin.artifact.plugin_id.clone();
+        match install_direct(host, plugin).await {
+            Ok(installed) => batch.updated.extend(installed.updated),
+            Err(_) => failed.push(listed_id),
+        }
+    }
+    Ok(batch)
 }
 
 async fn commit<H: Host>(
@@ -114,7 +126,10 @@ async fn commit<H: Host>(
     let background = original.is_some();
     let mut updated = BTreeMap::new();
     let mut plugins = Vec::new();
-    for (artifact, record) in prepared {
+    for Prepared {
+        artifact, record, ..
+    } in prepared
+    {
         updated.insert(artifact.plugin_id.clone(), record.version.clone());
         installed.insert(artifact.plugin_id.clone(), record);
         plugins.push(artifact);
@@ -245,7 +260,7 @@ pub(super) async fn install_plugins<H: Host>(
             Err(_) => failed.push(target.entry.id.clone()),
         }
     }
-    let committed = commit(host, prepared, None).await;
+    let committed = commit_selection(host, prepared, &mut failed).await;
     drop(guard);
     let _ = emit_updated(host).await;
     let batch = committed?;

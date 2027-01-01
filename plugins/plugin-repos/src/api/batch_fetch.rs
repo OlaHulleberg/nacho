@@ -5,7 +5,8 @@ use nacho_contracts::protocol::{ParallelCall, PluginArtifact};
 use nacho_contracts::services;
 
 use super::{
-    http_get_with_auth, read_contracts_version, resolve_download_url, verify_wasm_response,
+    VerifiedWasm, http_get_with_auth, read_contracts_version, resolve_download_url,
+    verify_wasm_response,
 };
 use crate::auth;
 use crate::catalog::{build_get_request, send_get_conditional};
@@ -16,7 +17,33 @@ use crate::model::{
 };
 use crate::store;
 
-pub(super) type Prepared = (PluginArtifact, InstalledRecord);
+pub(super) struct Prepared {
+    pub(super) artifact: PluginArtifact,
+    pub(super) record: InstalledRecord,
+    pub(super) direct: bool,
+}
+
+impl Prepared {
+    pub(super) fn new(source: &RepoSource, entry: &RepoPluginEntry, wasm: VerifiedWasm) -> Self {
+        Self {
+            artifact: PluginArtifact {
+                plugin_id: entry.id.clone(),
+                version: entry.version.clone(),
+                min_contracts_version: entry.min_contracts_version.clone(),
+                sha256: wasm.sha256.clone(),
+                wasm_base64: wasm.base64,
+            },
+            record: InstalledRecord {
+                plugin_id: entry.id.clone(),
+                version: entry.version.clone(),
+                repo_id: source.id.clone(),
+                repo_public_key: source.public_key.clone(),
+                sha256: wasm.sha256,
+            },
+            direct: wasm.direct,
+        }
+    }
+}
 
 pub(super) struct BatchCatalog {
     sources: Vec<RepoSource>,
@@ -208,26 +235,12 @@ pub(super) fn verify_target(
     target: &DownloadTarget,
     resp: Result<HttpResponse, HostError>,
 ) -> Result<Prepared, HostError> {
-    let wasm_b64 = verify_wasm_response(
+    let wasm = verify_wasm_response(
         &target.source,
         &target.entry,
         target.signed_in,
         &target.url,
         resp?,
     )?;
-    let record = InstalledRecord {
-        plugin_id: target.entry.id.clone(),
-        version: target.entry.version.clone(),
-        repo_id: target.source.id.clone(),
-        repo_public_key: target.source.public_key.clone(),
-        sha256: target.entry.sha256.clone(),
-    };
-    let artifact = PluginArtifact {
-        plugin_id: target.entry.id.clone(),
-        version: record.version.clone(),
-        min_contracts_version: target.entry.min_contracts_version.clone(),
-        sha256: record.sha256.clone(),
-        wasm_base64: wasm_b64,
-    };
-    Ok((artifact, record))
+    Ok(Prepared::new(&target.source, &target.entry, wasm))
 }

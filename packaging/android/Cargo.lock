@@ -4185,7 +4185,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-plugin-repos"
-version = "0.1.23"
+version = "0.1.24"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -4425,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "nacho-ui-conversation"
-version = "0.1.103"
+version = "0.1.104"
 dependencies = [
  "getrandom 0.4.4",
  "nacho-contracts",

@@ -358,6 +358,7 @@ impl PluginInstance for LocalHttpPlugin {
             }
             match method {
                 "watch" => self.watch(caller, input),
+                "watch_send" => self.watch_send(caller, input),
                 "unwatch" => self.unwatch(caller, input),
                 "stream_state" => self.stream_state(input),
                 "request" => self.request(input).await,

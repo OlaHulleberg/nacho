@@ -100,6 +100,8 @@ pub mod workspace;
 pub mod workspace_git;
 pub mod exec;
 pub mod agent;
+pub mod plugin_abi;
+pub mod relay;
 pub mod protocol;
 pub mod ui;
 pub mod accounts;

@@ -2,12 +2,15 @@ use super::*;
 use nacho_contracts::protocol::ParallelCall;
 
 async fn stored_index_matches_source<H: Host>(host: &H, source: &RepoSource) -> bool {
-    if source.public_key.is_empty() || source.verified_at_secs.is_none() {
+    if source.verified_at_secs.is_none() {
         return false;
     }
     let Ok(Some(stored)) = store::load_index(host, &source.id).await else {
         return false;
     };
+    if source.public_key.trim().is_empty() {
+        return source.is_unpinned() && stored.is_unsigned();
+    }
     stored
         .repo
         .public_key
@@ -40,14 +43,12 @@ pub(super) async fn sync_single_source<H: Host>(host: &H, repo_id: &str) -> Resu
     let Some(source) = sources.iter().find(|s| s.id == repo_id && s.enabled) else {
         return Ok(());
     };
-    let pinned = (!source.public_key.is_empty()).then_some(source.public_key.as_str());
-    let expected = pinned.is_none().then_some(source.fingerprint.as_str());
     let if_none_match = conditional_etag(host, source).await;
     let spec = IndexFetchSpec {
         repo_id: Some(repo_id),
         repo_url: &source.url,
-        pinned_key: pinned,
-        expected_fp: expected,
+        pinned_key: source.pinned_key(),
+        expected_fp: source.expected_fingerprint(),
         if_none_match: if_none_match.as_deref(),
     };
     let outcome = fetch_index_outcome(host, &spec).await;
@@ -158,6 +159,10 @@ async fn sync_sources_parallel<H: Host>(host: &H, ids: &[String]) -> Result<bool
         let Some(source) = sources.iter().find(|s| s.id == *id && s.enabled) else {
             continue;
         };
+        if is_direct_wasm_url(&source.url) {
+            sync_single_source(host, id).await?;
+            continue;
+        }
         let url = index_url(&source.url);
         let auth_header = auth::resolve_auth_header(host, &source.id, &url).await?;
         let if_none_match = conditional_etag(host, source).await;
@@ -227,18 +232,22 @@ async fn evaluate_parallel_item<H: Host>(
     let raw = result.map_err(|msg| HostError::new("http_error", msg))?;
     let resp: HttpResponse =
         serde_json::from_value(raw).map_err(|err| HostError::new("invalid_index", err.to_string()))?;
-    let pinned = (!item.source.public_key.is_empty()).then_some(item.source.public_key.as_str());
-    let expected = pinned.is_none().then_some(item.source.fingerprint.as_str());
     let spec = IndexFetchSpec {
         repo_id: Some(&item.source.id),
         repo_url: &item.source.url,
-        pinned_key: pinned,
-        expected_fp: expected,
+        pinned_key: item.source.pinned_key(),
+        expected_fp: item.source.expected_fingerprint(),
         if_none_match: item.if_none_match.as_deref(),
     };
     interpret_index_response(host, &spec, &item.url, resp).await
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) fn now() -> Option<u64> {
+    None
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn now() -> Option<u64> {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -250,11 +259,12 @@ pub(super) fn now() -> Option<u64> {
 fn sync_error(err: &HostError) -> &'static str {
     match err.code.as_str() {
         "duplicate_repo" => "This repository is already listed.",
-        "invalid_url" => "Enter a repository address starting with HTTP or HTTPS.",
+        "invalid_url" => "Enter a repository address, a GitHub owner/repo, or a direct .wasm link.",
         "auth_required" => "Sign in to sync this repository.",
         "key_mismatch" | "fingerprint_mismatch" => {
             "The signing key does not match the trusted key."
         }
+        "unsigned_index" => "This repository is unsigned, but a signing key is required.",
         "invalid_signature" | "bad_signature" | "invalid_key" | "invalid_hex" => {
             "Could not verify the repository signature."
         }

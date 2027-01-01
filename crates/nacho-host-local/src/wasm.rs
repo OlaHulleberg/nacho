@@ -9,7 +9,7 @@ use nacho_kernel::{
 };
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
-use wasmtime::component::{Component, Linker, ResourceTable};
+use wasmtime::component::{Linker, ResourceTable};
 use wasmtime::{Cache, CacheConfig, Config, Engine, Store, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 
@@ -17,17 +17,25 @@ const EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_ACTIVE_TICKS: u32 = 500;
 const MAX_STORES: usize = 8;
 
-mod bindings {
-    wasmtime::component::bindgen!({
-        path: "../nacho-wit/wit",
-        world: "plugin",
-        imports: { default: async },
-        exports: { default: async },
-    });
+mod component;
+mod core;
+
+use nacho_contracts::plugin_abi::{
+    GuestRequest, PluginDescribe, Reply, is_component_module, is_core_module,
+};
+
+type Request = GuestRequest<Caller>;
+type Response = (Reply, Vec<u8>);
+
+enum Prepared {
+    Component(component::Pre),
+    Core(wasmtime::InstancePre<HostState>),
 }
 
-use bindings::nacho::kernel::host::Host;
-use bindings::nacho::kernel::types as wit;
+enum Instance {
+    Component(component::Instance),
+    Core(core::Instance),
+}
 
 struct HostState {
     wasi: WasiCtx,
@@ -51,108 +59,14 @@ impl HostState {
     }
 }
 
-impl WasiView for HostState {
-    fn ctx(&mut self) -> WasiCtxView<'_> {
-        WasiCtxView {
-            ctx: &mut self.wasi,
-            table: &mut self.table,
-        }
-    }
-}
-
-impl bindings::nacho::kernel::types::Host for HostState {}
-
-impl Host for HostState {
-    async fn provide_service(&mut self, service: String) -> Result<u64, wit::PluginError> {
-        let ctx = self.ctx.as_ref().ok_or_else(|| wit::PluginError {
-            code: "no_context".into(),
-            message: "plugin context is not active".into(),
-        })?;
-        ctx.provide_service(service)
-            .map(|h| h.0)
-            .map_err(kernel_err_to_wit)
-    }
-
-    async fn provide_service_scoped(
-        &mut self,
-        service: String,
-        policy: wit::CallerPolicy,
-    ) -> Result<u64, wit::PluginError> {
-        let ctx = self.ctx.as_ref().ok_or_else(|| wit::PluginError {
-            code: "no_context".into(),
-            message: "plugin context is not active".into(),
-        })?;
-        ctx.provide_service_with_policy(service, wit_to_caller_policy(policy))
-            .map(|h| h.0)
-            .map_err(kernel_err_to_wit)
-    }
-
-    async fn current_caller(&mut self) -> Option<wit::Caller> {
-        self.current_caller.clone().map(caller_to_wit)
-    }
-
-    async fn call_service(
-        &mut self,
-        service: String,
-        method: String,
-        input: wit::Payload,
-    ) -> Result<wit::Payload, wit::PluginError> {
-        let ctx = self.ctx.clone().ok_or_else(|| wit::PluginError {
-            code: "no_context".into(),
-            message: "plugin context is not active".into(),
-        })?;
-        self.host_call(ctx.call_service(&service, &method, wit_to_payload(input)))
-            .await
-            .map(payload_to_wit)
-            .map_err(kernel_err_to_wit)
-    }
-
-    async fn subscribe(&mut self, topic: String) -> Result<u64, wit::PluginError> {
-        let ctx = self.ctx.as_ref().ok_or_else(|| wit::PluginError {
-            code: "no_context".into(),
-            message: "plugin context is not active".into(),
-        })?;
-        ctx.subscribe(topic).map(|h| h.0).map_err(kernel_err_to_wit)
-    }
-
-    async fn intercept(&mut self, topic: String, priority: i32) -> Result<u64, wit::PluginError> {
-        let ctx = self.ctx.as_ref().ok_or_else(|| wit::PluginError {
-            code: "no_context".into(),
-            message: "plugin context is not active".into(),
-        })?;
-        ctx.intercept(topic, priority)
-            .map(|h| h.0)
-            .map_err(kernel_err_to_wit)
-    }
-
-    async fn emit(
-        &mut self,
-        topic: String,
-        data: wit::Payload,
-    ) -> Result<wit::Payload, wit::PluginError> {
-        let ctx = self.ctx.clone().ok_or_else(|| wit::PluginError {
-            code: "no_context".into(),
-            message: "plugin context is not active".into(),
-        })?;
-        self.host_call(ctx.emit(&topic, wit_to_payload(data)))
-            .await
-            .map(payload_to_wit)
-            .map_err(kernel_err_to_wit)
-    }
-
-    async fn dispose(&mut self, h: u64) {
-        if let Some(ctx) = self.ctx.as_ref() {
-            ctx.dispose(nacho_kernel::Handle(h));
-        }
-    }
-
-    async fn log(&mut self, level: String, message: String) {
+impl HostState {
+    fn log_message(&self, level: &str, message: &str) {
         let plugin = self
             .ctx
             .as_ref()
             .map(|c| c.owner().to_owned())
             .unwrap_or_else(|| "wasm".into());
-        match level.as_str() {
+        match level {
             "error" => error!(%plugin, "{message}"),
             "warn" => warn!(%plugin, "{message}"),
             "debug" => debug!(%plugin, "{message}"),
@@ -163,19 +77,26 @@ impl Host for HostState {
 
 struct WasmRuntime {
     store: Store<HostState>,
-    instance: bindings::Plugin,
+    instance: Instance,
+}
+
+fn invalid_reply() -> KernelError {
+    KernelError::plugin("abi", "Unexpected plugin response")
 }
 
 impl WasmRuntime {
-    async fn deliver_event(&mut self, topic: &str, data: Payload) -> Result<(), KernelError> {
-        self.store.data_mut().current_caller = None;
-        let res = self
-            .instance
-            .nacho_kernel_lifecycle()
-            .call_on_event(&mut self.store, topic, &payload_to_wit(data))
-            .await
-            .map_err(trap_to_kernel_err)?;
-        res.map_err(wit_to_kernel_err)
+    async fn call(&mut self, op: Request, body: Vec<u8>) -> Result<Response, KernelError> {
+        match &self.instance {
+            Instance::Component(i) => component::call(i, &mut self.store, op, body).await,
+            Instance::Core(i) => i.call(&mut self.store, op, body).await,
+        }
+    }
+
+    async fn notify(&mut self, op: Request, body: Vec<u8>) -> Result<(), KernelError> {
+        match self.call(op, body).await?.0 {
+            Reply::Ok => Ok(()),
+            _ => Err(invalid_reply()),
+        }
     }
 }
 
@@ -232,7 +153,7 @@ struct Stores {
 
 struct StorePool {
     engine: Engine,
-    pre: bindings::PluginPre<HostState>,
+    pre: Prepared,
     available: Semaphore,
     stores: Mutex<Stores>,
 }
@@ -294,14 +215,7 @@ impl StorePool {
         drop(idle);
         let _permit = self.permit().await?;
         let mut rt = self.runtime(last, ctx.clone()).await?;
-        let call = rt
-            .instance
-            .nacho_kernel_lifecycle()
-            .call_unmount(&mut rt.store);
-        in_plugin_scope(ctx.owner(), call)
-            .await
-            .map_err(trap_to_kernel_err)?
-            .map_err(wit_to_kernel_err)
+        in_plugin_scope(ctx.owner(), rt.notify(Request::Unmount, Vec::new())).await
     }
 }
 
@@ -349,12 +263,13 @@ impl PluginInstance for WasmPluginInstance {
         Box::pin(async move {
             self.pool.lock().context = Some(ctx);
             let mounted = lifecycle_call(self.pool.call(async move |rt| {
-                rt.instance
-                    .nacho_kernel_lifecycle()
-                    .call_mount(&mut rt.store, &payload_to_wit(config))
-                    .await
-                    .map_err(trap_to_kernel_err)?
-                    .map_err(wit_to_kernel_err)
+                rt.notify(
+                    Request::Mount {
+                        content_type: config.content_type,
+                    },
+                    config.body,
+                )
+                .await
             }))
             .await;
             if mounted.is_err() {
@@ -394,14 +309,18 @@ impl PluginInstance for WasmPluginInstance {
             let result = self
                 .pool
                 .call(async move |rt| {
-                    rt.store.data_mut().current_caller = Some(caller.clone());
-                    rt.instance
-                        .nacho_kernel_lifecycle()
-                        .call_invoke_service(&mut rt.store, service, method, &payload_to_wit(input))
-                        .await
-                        .map_err(trap_to_kernel_err)?
-                        .map(wit_to_payload)
-                        .map_err(wit_to_kernel_err)
+                    let op = Request::Invoke {
+                        service: service.into(),
+                        method: method.into(),
+                        caller: caller.clone(),
+                        content_type: input.content_type,
+                    };
+                    match rt.call(op, input.body).await? {
+                        (Reply::Payload { content_type }, body) => {
+                            Ok(Payload { content_type, body })
+                        }
+                        _ => Err(invalid_reply()),
+                    }
                 })
                 .await;
             if method == "render_ui"
@@ -420,10 +339,16 @@ impl PluginInstance for WasmPluginInstance {
         topic: &'a str,
         data: Payload,
     ) -> BoxFuture<'a, Result<(), KernelError>> {
-        Box::pin(
-            self.pool
-                .call(async move |rt| rt.deliver_event(topic, data).await),
-        )
+        Box::pin(self.pool.call(async move |rt| {
+            rt.notify(
+                Request::Event {
+                    topic: topic.into(),
+                    content_type: data.content_type,
+                },
+                data.body,
+            )
+            .await
+        }))
     }
 
     fn on_intercept<'a>(
@@ -434,16 +359,19 @@ impl PluginInstance for WasmPluginInstance {
         Box::pin(event_call(
             DEFAULT_STANDARD_TIMEOUT,
             self.pool.call(async move |rt| {
-                rt.instance
-                    .nacho_kernel_lifecycle()
-                    .call_on_intercept(&mut rt.store, topic, &payload_to_wit(data))
-                    .await
-                    .map_err(trap_to_kernel_err)?
-                    .map(|outcome| match outcome {
-                        wit::InterceptOutcome::Pass(p) => InterceptOutcome::Pass(wit_to_payload(p)),
-                        wit::InterceptOutcome::Halt(p) => InterceptOutcome::Halt(wit_to_payload(p)),
-                    })
-                    .map_err(wit_to_kernel_err)
+                let op = Request::Intercept {
+                    topic: topic.into(),
+                    content_type: data.content_type,
+                };
+                match rt.call(op, data.body).await? {
+                    (Reply::Payload { content_type }, body) => {
+                        Ok(InterceptOutcome::Pass(Payload { content_type, body }))
+                    }
+                    (Reply::Halt { content_type }, body) => {
+                        Ok(InterceptOutcome::Halt(Payload { content_type, body }))
+                    }
+                    _ => Err(invalid_reply()),
+                }
             }),
         ))
     }
@@ -582,11 +510,7 @@ impl WasmtimeLoader {
         configure_disk_cache(&mut config, cache_dir.map(|path| path.join(target)));
 
         let engine = Engine::new(&config).map_err(|e| KernelError::Loader(e.to_string()))?;
-        let mut linker = Linker::new(&engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker)
-            .map_err(|e| KernelError::Loader(e.to_string()))?;
-        bindings::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)
-            .map_err(|e| KernelError::Loader(e.to_string()))?;
+        let linker = component::linker(&engine).map_err(|e| KernelError::Loader(e.to_string()))?;
         let epoch_ticker = Arc::new(EpochTicker::start(engine.clone())?);
 
         Ok(WasmState {
@@ -599,58 +523,50 @@ impl WasmtimeLoader {
     pub async fn load_async(&self, bytes: &[u8]) -> Result<Arc<WasmPluginInstance>, KernelError> {
         let state = self.runtime()?;
         let engine = state.engine.clone();
+        let linker = state.linker.clone();
         let owned = bytes.to_vec();
-        let component =
-            tokio::task::spawn_blocking(move || Component::from_binary(&engine, &owned))
-                .await
-                .map_err(|e| KernelError::Loader(format!("wasm compile task failed: {e}")))?
-                .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
-            instantiate_component(
-                &state.engine,
-                &state.linker,
-                component,
-                Arc::clone(&state.epoch_ticker),
-            ),
-        )
-        .await
-        .map_err(|_| KernelError::Loader("component initialization timed out".to_owned()))?
+        let pre = tokio::task::spawn_blocking(move || prepare(&engine, &linker, &owned))
+            .await
+            .map_err(|e| KernelError::Loader(format!("wasm compile task failed: {e}")))??;
+        initialize_plugin(state, pre).await
     }
 }
 
 impl PluginLoader for WasmtimeLoader {
     fn load(&self, bytes: &[u8]) -> Result<Arc<dyn PluginInstance>, KernelError> {
         let state = self.runtime()?;
-        let component = Component::from_binary(&state.engine, bytes)
-            .map_err(|e| KernelError::Loader(format!("invalid wasm component: {e}")))?;
-        let engine = state.engine.clone();
-        let linker = Arc::clone(&state.linker);
-        let handle = self.handle.clone();
-        let epoch_ticker = Arc::clone(&state.epoch_ticker);
-
-        let instance = tokio::task::block_in_place(|| {
-            handle.block_on(async move {
-                let loaded = tokio::time::timeout(
-                    Duration::from_secs(10),
-                    instantiate_component(&engine, &linker, component, epoch_ticker),
-                )
-                .await
-                .map_err(|_| {
-                    KernelError::Loader("component initialization timed out".to_owned())
-                })??;
-                Ok::<Arc<dyn PluginInstance>, KernelError>(loaded)
-            })
-        })?;
-
-        Ok(instance)
+        let pre = prepare(&state.engine, &state.linker, bytes)?;
+        let loaded =
+            tokio::task::block_in_place(|| self.handle.block_on(initialize_plugin(state, pre)))?;
+        Ok(loaded)
     }
 }
 
-async fn create_runtime(
+fn prepare(
     engine: &Engine,
-    pre: &bindings::PluginPre<HostState>,
-) -> Result<WasmRuntime, KernelError> {
+    linker: &Linker<HostState>,
+    bytes: &[u8],
+) -> Result<Prepared, KernelError> {
+    if is_core_module(bytes) {
+        core::prepare(engine, bytes).map(Prepared::Core)
+    } else if is_component_module(bytes) {
+        component::prepare(engine, linker, bytes).map(Prepared::Component)
+    } else {
+        return Err(KernelError::Loader("Invalid WASM header".into()));
+    }
+    .map_err(|e| KernelError::Loader(format!("invalid wasm plugin: {e}")))
+}
+
+async fn initialize_plugin(
+    state: &WasmState,
+    pre: Prepared,
+) -> Result<Arc<WasmPluginInstance>, KernelError> {
+    tokio::time::timeout(Duration::from_secs(10), instantiate(state, pre))
+        .await
+        .map_err(|_| KernelError::Loader("plugin initialization timed out".into()))?
+}
+
+async fn create_runtime(engine: &Engine, pre: &Prepared) -> Result<WasmRuntime, KernelError> {
     let wasi = WasiCtxBuilder::new().inherit_stdio().build();
     let mut store = Store::new(
         engine,
@@ -672,38 +588,31 @@ async fn create_runtime(
         Ok(UpdateDeadline::Yield(1))
     });
 
-    let instance = pre
-        .instantiate_async(&mut store)
-        .await
-        .map_err(|e| KernelError::Loader(format!("wasm instantiation failed: {e}")))?;
+    let instance = match pre {
+        Prepared::Component(p) => p
+            .instantiate_async(&mut store)
+            .await
+            .map(Instance::Component),
+        Prepared::Core(p) => core::Instance::new(p, &mut store).await.map(Instance::Core),
+    }
+    .map_err(|e| KernelError::Loader(format!("wasm instantiation failed: {e}")))?;
     Ok(WasmRuntime { store, instance })
 }
 
-async fn instantiate_component(
-    engine: &Engine,
-    linker: &Arc<Linker<HostState>>,
-    component: Component,
-    epoch_ticker: Arc<EpochTicker>,
+async fn instantiate(
+    state: &WasmState,
+    pre: Prepared,
 ) -> Result<Arc<WasmPluginInstance>, KernelError> {
-    let instance_pre = linker
-        .instantiate_pre(&component)
-        .map_err(|e| KernelError::Loader(format!("wasm pre-instantiation failed: {e}")))?;
-    let pre = bindings::PluginPre::new(instance_pre)
-        .map_err(|e| KernelError::Loader(format!("wasm bindings pre-instantiation failed: {e}")))?;
+    let engine = &state.engine;
     let mut rt = create_runtime(engine, &pre).await?;
-
-    let wit_manifest = rt
-        .instance
-        .nacho_kernel_lifecycle()
-        .call_describe(&mut rt.store)
-        .await
-        .map_err(trap_to_kernel_err)?;
-
+    let Reply::Describe(m) = rt.call(Request::Describe, Vec::new()).await?.0 else {
+        return Err(invalid_reply());
+    };
     let manifest = Manifest {
-        id: wit_manifest.id,
-        version: wit_manifest.version,
-        provides: wit_manifest.provides,
-        requires: wit_manifest.requires,
+        id: m.id,
+        version: m.version,
+        provides: m.provides,
+        requires: m.requires,
     };
 
     Ok(Arc::new(WasmPluginInstance {
@@ -717,67 +626,19 @@ async fn instantiate_component(
                 context: None,
             }),
         },
-        _epoch_ticker: epoch_ticker,
+        _epoch_ticker: state.epoch_ticker.clone(),
     }))
 }
 
-fn payload_to_wit(p: Payload) -> wit::Payload {
-    wit::Payload {
-        content_type: p.content_type,
-        body: p.body,
-    }
-}
-
-fn wit_to_payload(p: wit::Payload) -> Payload {
-    Payload {
-        content_type: p.content_type,
-        body: p.body,
-    }
-}
-
-fn caller_to_wit(caller: Caller) -> wit::Caller {
-    match caller {
-        Caller::Host => wit::Caller::Host,
-        Caller::Plugin(id) => wit::Caller::Plugin(id),
-    }
-}
-
-fn wit_to_caller_policy(policy: wit::CallerPolicy) -> CallerPolicy {
-    match policy {
-        wit::CallerPolicy::AllowAll => CallerPolicy::AllowAll,
-        wit::CallerPolicy::AllowList(allowed) => {
-            CallerPolicy::allow_list(allowed.allow_host, allowed.plugins)
-        }
-    }
-}
-
-fn kernel_err_to_wit(e: KernelError) -> wit::PluginError {
-    match e {
-        KernelError::Plugin { code, message } => wit::PluginError { code, message },
-        KernelError::AccessDenied { .. } => wit::PluginError {
-            code: "access_denied".into(),
-            message: e.to_string(),
-        },
-        KernelError::CallTimeout { .. } => wit::PluginError {
-            code: "timeout".into(),
-            message: e.to_string(),
-        },
-        KernelError::PluginOverloaded { .. } => wit::PluginError {
-            code: "overloaded".into(),
-            message: e.to_string(),
-        },
-        other => wit::PluginError {
-            code: "kernel".into(),
-            message: other.to_string(),
-        },
-    }
-}
-
-fn wit_to_kernel_err(e: wit::PluginError) -> KernelError {
-    KernelError::Plugin {
-        code: e.code,
-        message: e.message,
-    }
+fn plugin_error(error: KernelError) -> (String, String) {
+    let code = match error {
+        KernelError::Plugin { code, message } => return (code, message),
+        KernelError::AccessDenied { .. } => "access_denied",
+        KernelError::CallTimeout { .. } => "timeout",
+        KernelError::PluginOverloaded { .. } => "overloaded",
+        _ => "kernel",
+    };
+    (code.into(), error.to_string())
 }
 
 fn trap_to_kernel_err(e: wasmtime::Error) -> KernelError {
@@ -793,3 +654,5 @@ fn trap_to_kernel_err(e: wasmtime::Error) -> KernelError {
     }
 }
 
+#[cfg(test)]
+mod tests;

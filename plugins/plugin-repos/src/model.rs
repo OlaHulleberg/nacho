@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+use crate::manifest::{OFFICIAL_PUBLIC_KEY, OFFICIAL_REPO_ID};
+use crate::repo_url;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RepoAuthScope {
@@ -120,7 +123,9 @@ pub(crate) struct RepoMeta {
     pub owner: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
     pub url: String,
+    #[serde(default)]
     pub public_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<RepoAuthConfig>,
@@ -146,6 +151,7 @@ pub(crate) struct RepoPluginEntry {
     pub auth_wasm_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_accept: Option<String>,
+    #[serde(default)]
     pub sha256: String,
     #[serde(default)]
     pub size_bytes: u64,
@@ -168,10 +174,18 @@ pub(crate) struct RepoIndexPayload {
 pub(crate) struct SignedRepoIndex {
     pub format_version: u32,
     pub repo: RepoMeta,
+    #[serde(default)]
     pub generated_at: String,
     #[serde(default)]
     pub plugins: Vec<RepoPluginEntry>,
+    #[serde(default)]
     pub signature: String,
+}
+
+impl SignedRepoIndex {
+    pub fn is_unsigned(&self) -> bool {
+        self.repo.public_key.trim().is_empty() && self.signature.trim().is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +211,34 @@ pub(crate) struct RepoSource {
     pub etag_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag_public_key: Option<String>,
+}
+
+impl RepoSource {
+    pub fn pinned_key(&self) -> Option<&str> {
+        let stored = self.public_key.trim();
+        if !stored.is_empty() {
+            return Some(stored);
+        }
+        if self.id == OFFICIAL_REPO_ID {
+            return Some(OFFICIAL_PUBLIC_KEY);
+        }
+        repo_url::official_key(&self.url)
+    }
+
+    pub fn expected_fingerprint(&self) -> Option<&str> {
+        let stored = self.fingerprint.trim();
+        (self.pinned_key().is_none() && !stored.is_empty()).then_some(stored)
+    }
+
+    pub fn is_unpinned(&self) -> bool {
+        self.pinned_key().is_none() && self.expected_fingerprint().is_none()
+    }
+
+    pub fn is_direct_artifact(&self, entry: &RepoPluginEntry) -> bool {
+        self.is_unpinned()
+            && repo_url::is_direct_wasm_url(&self.url)
+            && entry.wasm_url == self.url
+    }
 }
 
 impl Default for RepoSource {

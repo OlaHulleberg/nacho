@@ -5,6 +5,34 @@ mod poll;
 
 pub use poll::poll_once;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginScope {
+    #[default]
+    Session,
+    Singleton,
+    Ui,
+    Client,
+}
+
+#[cfg(all(feature = "core", target_arch = "wasm32", not(target_os = "wasi")))]
+#[doc(hidden)]
+pub mod core;
+#[cfg(all(feature = "core", target_arch = "wasm32", not(target_os = "wasi")))]
+pub use core::{now_ms, random_fill};
+
+#[cfg(not(all(feature = "core", target_arch = "wasm32", not(target_os = "wasi"))))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __export_core_plugin {
+    ($plugin_ty:ident) => {};
+}
+
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+mod platform;
+#[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+pub use platform::{now_ms, random_fill};
+
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +48,7 @@ pub fn __set_default_caller_policy(policy: CallerPolicy) {
         .unwrap_or_else(|e| e.into_inner()) = policy;
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
+#[cfg(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core")))]
 fn default_caller_policy() -> CallerPolicy {
     DEFAULT_CALLER_POLICY
         .lock()
@@ -112,7 +140,7 @@ impl PluginCtx {
         }
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn provide_service(&self, _service: &str) -> Result<u64, PluginError> {
         Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
@@ -128,7 +156,7 @@ impl PluginCtx {
             .map_err(Into::into)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn provide_service_with_policy(
         &self,
         _service: &str,
@@ -142,7 +170,7 @@ impl PluginCtx {
         bindings::nacho::kernel::host::current_caller().map(Into::into)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn current_caller(&self) -> Option<Caller> {
         None
     }
@@ -159,7 +187,7 @@ impl PluginCtx {
             .map_err(Into::into)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn call_service(
         &self,
         _service: &str,
@@ -184,7 +212,7 @@ impl PluginCtx {
         bindings::nacho::kernel::host::subscribe(topic).map_err(Into::into)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn subscribe(&self, _topic: &str) -> Result<u64, PluginError> {
         Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
@@ -194,7 +222,7 @@ impl PluginCtx {
         bindings::nacho::kernel::host::intercept(topic, priority).map_err(Into::into)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn intercept(&self, _topic: &str, _priority: i32) -> Result<u64, PluginError> {
         Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
@@ -206,7 +234,7 @@ impl PluginCtx {
             .map_err(Into::into)
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn emit(&self, _topic: &str, _data: Payload) -> Result<Payload, PluginError> {
         Err(PluginError::new("host_only", "PluginCtx requires wasm32-wasip2 guest target"))
     }
@@ -220,7 +248,7 @@ impl PluginCtx {
         bindings::nacho::kernel::host::dispose(handle);
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn dispose(&self, _handle: u64) {}
 
     #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
@@ -228,12 +256,16 @@ impl PluginCtx {
         bindings::nacho::kernel::host::log(level, message);
     }
 
-    #[cfg(not(all(target_arch = "wasm32", target_os = "wasi")))]
+    #[cfg(not(all(target_arch = "wasm32", any(target_os = "wasi", feature = "core"))))]
     pub fn log(&self, _level: &str, _message: &str) {}
 }
 
 pub trait NachoPlugin: Default + 'static {
     fn describe(&self) -> Manifest;
+
+    fn scope(&self) -> PluginScope {
+        PluginScope::Session
+    }
 
     fn caller_policy(&self) -> CallerPolicy {
         CallerPolicy::AllowAll
@@ -366,6 +398,7 @@ mod wit_conversions {
 #[macro_export]
 macro_rules! export_plugin {
     ($plugin_ty:ident) => {
+        $crate::__export_core_plugin!($plugin_ty);
         #[cfg(all(target_arch = "wasm32", target_os = "wasi"))]
         mod __nacho_export {
             use super::$plugin_ty;
