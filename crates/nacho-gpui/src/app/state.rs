@@ -710,6 +710,9 @@ impl NachoApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TextareaState> {
+        if !spec.submit_bindings.is_empty() {
+            self.drafts.mark_running(key);
+        }
         self.drafts
             .bindings
             .insert(key.to_owned(), spec.submit_bindings.to_vec());
