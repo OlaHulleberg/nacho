@@ -194,6 +194,7 @@ async fn open_watch(
     watch.save(host, key).await?;
     if key == ACCOUNT {
         crate::followups_cache::selected(host, true).await;
+        let _ = replay::probe_selected(host, c, true).await;
         timers::schedule_pull(host, c).await;
         crate::decisions::on_account_open(host, c).await;
         if reconnected {

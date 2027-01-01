@@ -97,6 +97,11 @@ impl Thread {
     }
 }
 
+pub(super) struct UpsertOutcome {
+    pub applied: bool,
+    pub higher_head: Option<(i64, i64)>,
+}
+
 impl Db {
     fn write_thread(&self, t: &Thread, next_rev: Option<i64>) -> Result<()> {
         let rev = match next_rev {
@@ -140,7 +145,7 @@ impl Db {
     }
 
     pub fn upsert(&self, next: Thread, index: Option<(String, bool)>) -> Result<bool> {
-        self.upsert_at(next, index, None)
+        Ok(self.upsert_at(next, index, None)?.applied)
     }
 
     pub(super) fn upsert_at(
@@ -148,10 +153,11 @@ impl Db {
         mut next: Thread,
         index: Option<(String, bool)>,
         next_rev: Option<i64>,
-    ) -> Result<bool> {
+    ) -> Result<UpsertOutcome> {
         if !next.valid() {
             return Err(INVALID);
         }
+        let incoming_seq = next.last_seq;
         let has_meta = index.as_ref().is_some_and(|(_, meta)| *meta);
         let mut body = index.map(|(body, _)| body);
         let mut refresh = true;
@@ -177,13 +183,18 @@ impl Db {
                     body = None;
                 }
             }
-            let previous = (old.title.clone(), old.deleted);
+            let previous = (old.title.clone(), old.deleted, old.updated_at_ms, old.last_seq);
             let Some(merged) = next.merge(old) else {
-                return Ok(false);
+                let higher_head = (previous.3 > incoming_seq).then_some((previous.2, previous.3));
+                return Ok(UpsertOutcome {
+                    applied: false,
+                    higher_head,
+                });
             };
             next = merged;
             refresh = next.title != previous.0 || next.deleted != previous.1 || body.is_some();
         }
+        let higher_head = (next.last_seq > incoming_seq).then_some((next.updated_at_ms, next.last_seq));
         self.write_thread(&next, next_rev)?;
         if next.deleted {
             let _ = self.delete_decision_root(&next.session_id);
@@ -191,7 +202,10 @@ impl Db {
         if refresh {
             self.refresh_index(&next, body)?;
         }
-        Ok(true)
+        Ok(UpsertOutcome {
+            applied: true,
+            higher_head,
+        })
     }
 
     fn refresh_index(&self, thread: &Thread, body: Option<String>) -> Result<()> {

@@ -43,6 +43,12 @@ pub(super) async fn sync<H: Host>(host: &H, pass: &Pass) -> Result<(), HostError
     record(host, pending, result).await
 }
 
+fn is_transient_busy(error: &HostError) -> bool {
+    error.code == "busy"
+        || error.message.contains("another plugin update is in progress")
+        || error.message.contains("Already in progress")
+}
+
 async fn record<H: Host>(
     host: &H,
     pending: Vec<&inventory::Plugin>,
@@ -56,6 +62,9 @@ async fn record<H: Host>(
             let key = item.key();
             view.clear(&key);
             match &result {
+                Err(error) if is_transient_busy(error) => {
+                    view.deferred.insert(key);
+                }
                 Err(_) => {
                     view.failed.insert(key);
                 }

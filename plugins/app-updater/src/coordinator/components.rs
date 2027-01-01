@@ -7,7 +7,7 @@ pub(super) async fn reconcile<H: Host>(host: &H, pass: &mut Pass) -> Result<(), 
         Mode::Components(_, owner) => owner.clone(),
         _ => None,
     };
-    let launch = if pass.mode == Mode::Startup {
+    let launch = if matches!(pass.mode, Mode::Startup | Mode::ReconcileComponents) {
         host.live().take_launch()
     } else {
         None

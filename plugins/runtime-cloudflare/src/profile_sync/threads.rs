@@ -147,6 +147,23 @@ fn merge(row: &mut Value, local: &Value, dirty: bool) {
     }
 }
 
+async fn record_remote_head(
+    host: &impl Host,
+    state: &mut Baseline,
+    lookup: &ThreadLookup,
+    id: &str,
+    head: (u64, u64),
+) -> Result<(), HostError> {
+    let (updated, last) = head;
+    if last > lookup.cursor(&state.source, id).unwrap_or_default() {
+        state.replay.insert(id.to_owned(), (updated, last));
+    }
+    if last > 0 {
+        window::update(host, id, Some(last), None, None).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn apply(
     host: &impl Host,
     state: &mut Baseline,
@@ -172,7 +189,7 @@ pub(super) async fn apply(
     if let Some(old) = local.get(&key) {
         let dirty = state.hashes.get(&key) != Some(&hash(&key, old));
         if dirty && state.hashes.get(&key) == Some(&remote_hash) {
-            return Ok(());
+            return record_remote_head(host, state, lookup, &id, (updated, last)).await;
         }
         merge(&mut row, old, dirty);
         if !state.hydrated && row["deleted"] == false {
@@ -195,13 +212,10 @@ pub(super) async fn apply(
         state.hashes.remove(&format!("projects:session:{id}"));
         return Ok(());
     }
-    if last > lookup.cursor(&state.source, &id).unwrap_or_default() {
-        state.replay.insert(id.clone(), (updated, last));
-    }
     row["id"] = json!(id);
     let meta = decode::<SessionMeta>(row.clone())?;
     store::put(host, "sessions", &id, &meta).await?;
-    window::update(host, &id, Some(last), None, None).await?;
+    record_remote_head(host, state, lookup, &id, (updated, last)).await?;
     store::put(host, "runtime_threads", &id, &RUNTIME_ID).await?;
     let model = parse(&row["model_json"])?;
     write(host, "thread_model", &id, &model).await?;

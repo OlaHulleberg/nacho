@@ -258,15 +258,30 @@ impl Db {
                 config += 1;
             }
         }
+        let mut thread_heads = Vec::new();
         for thread in push.threads {
-            if self.upsert_at(thread, None, Some(rev + 1))? {
+            let session_id = thread.session_id.clone();
+            let outcome = self.upsert_at(thread, None, Some(rev + 1))?;
+            if outcome.applied {
                 rev += 1;
                 threads += 1;
+            }
+            if let Some((updated_at_ms, last_seq)) = outcome.higher_head {
+                thread_heads.push(json!({
+                    "session_id": session_id,
+                    "updated_at_ms": updated_at_ms,
+                    "last_seq": last_seq,
+                }));
             }
         }
         if rev > start_rev {
             self.set_rev(rev)?;
         }
-        Ok(json!({"rev":rev,"applied_config":config,"applied_threads":threads}))
+        Ok(json!({
+            "rev": rev,
+            "applied_config": config,
+            "applied_threads": threads,
+            "thread_heads": thread_heads,
+        }))
     }
 }

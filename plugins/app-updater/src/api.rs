@@ -292,7 +292,7 @@ pub(crate) fn desktop_check_req(initial: &UpdaterState, background: bool) -> Che
     CheckUpdateReq {
         endpoints: vec![initial.effective_feed_url()],
         pubkey: initial.effective_pubkey(),
-        timeout_secs: Some(20),
+        timeout_secs: Some(if background { 8 } else { 20 }),
         background,
     }
 }
