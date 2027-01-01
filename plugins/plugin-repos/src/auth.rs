@@ -818,8 +818,21 @@ fn normalize_scheme(raw: Option<&str>) -> String {
 
 fn random_urlsafe(byte_len: usize) -> Result<String, HostError> {
     let mut buf = vec![0u8; byte_len];
-    getrandom::fill(&mut buf).map_err(|err| HostError::new("rng", err.to_string()))?;
+    fill_random(&mut buf)?;
     Ok(URL_SAFE_NO_PAD.encode(&buf))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn fill_random(buf: &mut [u8]) -> Result<(), HostError> {
+    getrandom::fill(buf).map_err(|err| HostError::new("rng", err.to_string()))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn fill_random(_: &mut [u8]) -> Result<(), HostError> {
+    Err(HostError::new(
+        "rng",
+        "Browser sign-in is unavailable because this host has no secure randomness.",
+    ))
 }
 
 fn build_authorize_url(base: &str, params: &[(&str, &str)]) -> String {

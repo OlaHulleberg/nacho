@@ -227,3 +227,18 @@ pub struct SessionReplayBeforeRes {
     #[serde(default)]
     pub visible: u32,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpWatchSendReq {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    pub data: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HttpWatchSendRes {
+    pub sent: bool,
+}

@@ -27,9 +27,14 @@ impl Events {
         }
     }
 
-    pub(super) async fn run(&self, client: &reqwest::Client, req: &HttpWatchReq) -> Value {
+    pub(super) async fn run(
+        &self,
+        client: &reqwest::Client,
+        req: &HttpWatchReq,
+        outbound: mpsc::Receiver<Message>,
+    ) -> Value {
         let result = match req.transport {
-            HttpWatchTransport::Websocket => websocket::run(self, req).await,
+            HttpWatchTransport::Websocket => websocket::run(self, req, outbound).await,
             HttpWatchTransport::Sse => self.sse(client, req).await,
         };
         result.unwrap_or_else(|err| json!({"error":err.to_string()}))

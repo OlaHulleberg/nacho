@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "Ergonomic Rust SDK for authoring hot-swappable Nacho WASM Component plugins."
 
+[features]
+core = []
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

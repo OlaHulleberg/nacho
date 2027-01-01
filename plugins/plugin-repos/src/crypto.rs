@@ -15,42 +15,48 @@ pub(crate) fn verify_index(
             format!("unsupported repo index format {}", index.format_version),
         ));
     }
+    if index.is_unsigned() {
+        if pinned_key.is_some() || expected_fingerprint.is_some() {
+            return Err(HostError::new(
+                "unsigned_index",
+                "repository index is unsigned but a signing key is required",
+            ));
+        }
+        return Ok((String::new(), String::new()));
+    }
     let pub_hex = index.repo.public_key.trim().to_ascii_lowercase();
-    if let Some(pinned) = pinned_key.map(str::trim).filter(|s| !s.is_empty())
-        && !pinned.eq_ignore_ascii_case(&pub_hex)
-    {
+    if pinned_key.is_some_and(|pinned| !pinned.trim().eq_ignore_ascii_case(&pub_hex)) {
         return Err(HostError::new(
             "key_mismatch",
             "repository public key does not match pinned key",
         ));
     }
-    let pub_bytes = decode_hex(&pub_hex)?;
-    let pub_arr: [u8; 32] = pub_bytes
+    let pub_arr: [u8; 32] = decode_hex(&pub_hex)?
         .try_into()
         .map_err(|_| HostError::new("invalid_key", "public key must be 32 bytes"))?;
     let fp = fingerprint(&pub_arr);
-    if let Some(expected) = expected_fingerprint
-        .map(normalize_fingerprint)
-        .filter(|s| !s.is_empty())
-        && normalize_fingerprint(&fp) != expected
+    if expected_fingerprint
+        .is_some_and(|expected| normalize_fingerprint(expected) != normalize_fingerprint(&fp))
     {
         return Err(HostError::new(
             "fingerprint_mismatch",
             format!("repository fingerprint mismatch: got {fp}"),
         ));
     }
-    let verifying = VerifyingKey::from_bytes(&pub_arr)
+    verify_signature(index, &pub_arr)?;
+    Ok((pub_hex, fp))
+}
+
+fn verify_signature(index: &SignedRepoIndex, public_key: &[u8; 32]) -> Result<(), HostError> {
+    let verifying = VerifyingKey::from_bytes(public_key)
         .map_err(|err| HostError::new("invalid_key", err.to_string()))?;
-    let sig_bytes = decode_hex(index.signature.trim())?;
-    let sig_arr: [u8; 64] = sig_bytes
+    let sig_arr: [u8; 64] = decode_hex(index.signature.trim())?
         .try_into()
         .map_err(|_| HostError::new("invalid_signature", "signature must be 64 bytes"))?;
-    let signature = Signature::from_bytes(&sig_arr);
     let canonical = canonical_payload_bytes(index)?;
     verifying
-        .verify_strict(&canonical, &signature)
-        .map_err(|err| HostError::new("bad_signature", format!("signature rejected: {err}")))?;
-    Ok((pub_hex, fp))
+        .verify_strict(&canonical, &Signature::from_bytes(&sig_arr))
+        .map_err(|err| HostError::new("bad_signature", format!("signature rejected: {err}")))
 }
 
 pub(crate) fn canonical_payload_bytes(index: &SignedRepoIndex) -> Result<Vec<u8>, HostError> {
@@ -63,15 +69,29 @@ pub(crate) fn canonical_payload_bytes(index: &SignedRepoIndex) -> Result<Vec<u8>
     serde_json::to_vec(&payload).map_err(|err| HostError::new("encode", err.to_string()))
 }
 
-pub(crate) fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), HostError> {
+pub(crate) fn verify_artifact(
+    bytes: &[u8],
+    expected_hex: &str,
+    checksum_optional: bool,
+) -> Result<String, HostError> {
     let actual = sha256_hex(bytes);
-    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+    let expected = expected_hex.trim();
+    if expected.is_empty() {
+        if checksum_optional {
+            return Ok(actual);
+        }
         return Err(HostError::new(
-            "checksum_mismatch",
-            format!("wasm sha256 mismatch: expected {}, got {actual}", expected_hex.trim()),
+            "missing_checksum",
+            "repository entry has no sha256 checksum",
         ));
     }
-    Ok(())
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(HostError::new(
+            "checksum_mismatch",
+            format!("wasm sha256 mismatch: expected {expected}, got {actual}"),
+        ));
+    }
+    Ok(actual)
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {

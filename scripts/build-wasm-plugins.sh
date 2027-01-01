@@ -13,6 +13,13 @@ else
   DIRS=(plugins/*)
 fi
 
+TARGET=wasm32-wasip2
+FEATURES=()
+if [[ "${NACHO_WASM_CORE:-0}" == 1 ]]; then
+  TARGET=wasm32-unknown-unknown
+  FEATURES=(--features nacho-sdk/core)
+fi
+
 BUILT=0
 for dir in "${DIRS[@]}"; do
   dir="${dir%/}"
@@ -24,9 +31,9 @@ for dir in "${DIRS[@]}"; do
   fi
   crate_name="$(awk -F'"' '/^name[[:space:]]*=/{print $2; exit}' "$dir/Cargo.toml")"
   artifact_name="${crate_name//-/_}.wasm"
-  echo "==> Building $dir ($artifact_name, wasm32-wasip2)"
-  cargo build --manifest-path "$dir/Cargo.toml" --target wasm32-wasip2 --release
-  wasm="$CARGO_TARGET_DIR/wasm32-wasip2/release/$artifact_name"
+  echo "==> Building $dir ($artifact_name, $TARGET)"
+  cargo build --manifest-path "$dir/Cargo.toml" --target "$TARGET" "${FEATURES[@]}" --release
+  wasm="$CARGO_TARGET_DIR/$TARGET/release/$artifact_name"
   if [ -f "$wasm" ]; then
     cp "$wasm" "$OUT_DIR/$artifact_name"
     BUILT=$((BUILT + 1))

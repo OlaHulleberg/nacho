@@ -22,7 +22,11 @@ fn connector() -> Result<Connector, KernelError> {
     }
 }
 
-pub(super) async fn run(events: &Events, req: &HttpWatchReq) -> Result<Value, KernelError> {
+pub(super) async fn run(
+    events: &Events,
+    req: &HttpWatchReq,
+    outbound: mpsc::Receiver<Message>,
+) -> Result<Value, KernelError> {
     let mut request = req.url.as_str().into_client_request().map_err(header_err)?;
     for (name, value) in &req.headers {
         let name = HeaderName::from_bytes(name.as_bytes()).map_err(header_err)?;
@@ -45,7 +49,7 @@ pub(super) async fn run(events: &Events, req: &HttpWatchReq) -> Result<Value, Ke
             events
                 .emit("open", json!({"status":response.status().as_u16()}))
                 .await;
-            receive(events, socket).await
+            receive(events, socket, outbound).await
         }
         Err(Error::Http(response)) => {
             let status = response.status().as_u16();
@@ -55,12 +59,15 @@ pub(super) async fn run(events: &Events, req: &HttpWatchReq) -> Result<Value, Ke
     }
 }
 
-async fn receive(events: &Events, mut socket: Socket) -> Result<Value, KernelError> {
+async fn receive(
+    events: &Events,
+    mut socket: Socket,
+    mut outbound: mpsc::Receiver<Message>,
+) -> Result<Value, KernelError> {
     let mut next_ping = Instant::now() + PING_INTERVAL;
     let mut deadline = None;
     loop {
         let frame = tokio::select! {
-            biased;
             _ = sleep_until(deadline.unwrap_or(next_ping)) => {
                 if deadline.is_some() {
                     return Ok(json!({"reason":"timeout","error":"WebSocket heartbeat timed out"}));
@@ -69,6 +76,12 @@ async fn receive(events: &Events, mut socket: Socket) -> Result<Value, KernelErr
                     .await.map_err(header_err)?.map_err(header_err)?;
                 next_ping = Instant::now() + PING_INTERVAL;
                 deadline = Some(Instant::now() + PONG_TIMEOUT);
+                continue;
+            }
+            message = outbound.recv() => {
+                let Some(message) = message else { return Ok(json!({})) };
+                timeout(PONG_TIMEOUT, socket.send(message))
+                    .await.map_err(header_err)?.map_err(header_err)?;
                 continue;
             }
             frame = socket.next() => frame,
