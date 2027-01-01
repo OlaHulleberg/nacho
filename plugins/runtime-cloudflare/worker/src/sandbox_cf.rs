@@ -88,7 +88,7 @@ impl CfContainerBackendPlugin {
                 .unwrap_or(&req.exec.session_id),
         )
         .await
-        .map_err(|err| KernelError::plugin("cf_container", err))?;
+        .map_err(|err| KernelError::plugin(err.code, err.message))?;
         let elapsed_secs = ((js_sys::Date::now() - start_ms).max(0.0) / 1000.0)
             .ceil()
             .max(1.0) as u64;

@@ -290,7 +290,7 @@ impl CfExecRouterPlugin {
                 }
                 Ok(res)
             }
-            Err(err) => Ok(error_exec_result(err, CONTAINER_BACKEND)),
+            Err(err) => Ok(error_exec_result(err.message, CONTAINER_BACKEND)),
         }
     }
 

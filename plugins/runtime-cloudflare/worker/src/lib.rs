@@ -8,7 +8,7 @@ mod approval_resume;
 mod busy;
 #[cfg(target_arch="wasm32")]
 mod update_sql;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 mod container_cf;
 #[cfg(target_arch = "wasm32")]
 mod deadline;
@@ -49,7 +49,7 @@ mod pool;
 mod output_ticket;
 #[cfg(target_arch = "wasm32")]
 mod sandbox_cf;
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", test))]
 mod sandbox_errors;
 #[cfg(target_arch = "wasm32")]
 mod storage_do;
