@@ -319,6 +319,10 @@ impl StreamHub {
         })
     }
 
+    pub fn active_turns(&self) -> usize {
+        self.state().runs.len()
+    }
+
     pub fn is_root_session(&self, session_id: &str) -> bool {
         self.state().runs.contains_key(session_id)
     }

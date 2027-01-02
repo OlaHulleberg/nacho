@@ -6,6 +6,8 @@ pub(crate) mod edge;
 mod enrollment;
 mod index;
 #[cfg(target_arch = "wasm32")]
+mod plugins;
+#[cfg(target_arch = "wasm32")]
 mod routes;
 mod sync;
 mod threads;

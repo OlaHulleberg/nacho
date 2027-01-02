@@ -42,6 +42,12 @@ mod mcp_route;
 #[cfg(target_arch = "wasm32")]
 mod peer_threads;
 #[cfg(target_arch = "wasm32")]
+mod plugin_cf;
+#[cfg(target_arch = "wasm32")]
+mod plugin_proxy;
+#[cfg(target_arch = "wasm32")]
+mod plugin_store;
+#[cfg(target_arch = "wasm32")]
 mod transfer_objects;
 #[cfg(target_arch = "wasm32")]
 mod pool;

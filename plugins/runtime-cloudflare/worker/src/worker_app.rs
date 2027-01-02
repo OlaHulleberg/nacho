@@ -73,18 +73,20 @@ mod followups;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod inbound;
 #[cfg(target_arch = "wasm32")]
+mod plugins;
+#[cfg(target_arch = "wasm32")]
 pub(crate) mod turns;
 #[cfg(target_arch = "wasm32")]
 mod webhooks;
 #[cfg(target_arch = "wasm32")]
-use boot::Role;
+pub(crate) use boot::Role;
 
 #[cfg(target_arch = "wasm32")]
 pub(crate) const SESSION_BINDING: &str = "NACHO_SESSION";
 #[cfg(target_arch = "wasm32")]
 const NOT_FOUND: &str = "not_found";
 #[cfg(target_arch = "wasm32")]
-const UI_OBJECT: &str = "ui";
+pub(crate) const UI_OBJECT: &str = "ui";
 #[cfg(target_arch = "wasm32")]
 const WORKER_API_VERSION: u32 = 6;
 #[cfg(target_arch = "wasm32")]
@@ -292,7 +294,7 @@ fn object_name(path: &str) -> Option<&str> {
         return Some(sandbox_cf::SANDBOX_POOL_OBJECT);
     }
     let (id, endpoint) = split_session_path(path)?;
-    if id.starts_with("zone:") {
+    if id.starts_with("zone:") || id.starts_with("plugin:") {
         return None;
     }
     match id {
@@ -350,7 +352,7 @@ async fn read_json<T: DeserializeOwned>(req: &mut Request) -> Result<T, KernelEr
 async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Response> {
     let path = req.path();
     let mut req = req.clone_mut()?;
-    if path.starts_with("/internal/") {
+    if path.starts_with("/internal/") || path.starts_with("/sync/internal/") {
         return not_found_response();
     }
     req.headers_mut()?.delete(PUBLIC_ORIGIN_HEADER)?;
@@ -400,7 +402,8 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
 #[durable_object]
 #[derive(Clone)]
 pub struct NachoSessionDo {
-    role: Role,
+    role: Rc<std::cell::Cell<Role>>,
+    dynamic: Arc<crate::plugin_store::DynamicPlugins>,
     account_ready: std::cell::Cell<bool>,
     fast_tables_ready: std::cell::Cell<bool>,
     last_turn: Rc<std::cell::Cell<Option<u64>>>,
@@ -483,6 +486,10 @@ async fn bind_repo_id(
 
 #[cfg(target_arch = "wasm32")]
 impl NachoSessionDo {
+    fn role(&self) -> Role {
+        self.role.get()
+    }
+
     fn ensure_fast_tables(&self, sql: &SqlStorage) -> Result<(), KernelError> {
         if !self.fast_tables_ready.get() {
             storage_do::ensure_tables(sql)?;
@@ -517,7 +524,7 @@ impl NachoSessionDo {
     fn status(&self, kernel: &Kernel) -> Result<Response, KernelError> {
         let mut value = serde_json::to_value(kernel.status()).map_err(json_failure)?;
         value["release"] = release();
-        value["role"] = json!(self.role);
+        value["role"] = json!(self.role());
         json_response(&value, 200)
     }
 
@@ -527,7 +534,7 @@ impl NachoSessionDo {
         deleted: bool,
         previous: Option<nacho_contracts::session::SessionMeta>,
     ) {
-        if self.role == Role::Session {
+        if self.role() == Role::Session {
             let env = self.env.clone();
             let sql = self.state.storage().sql();
             let id = id.to_owned();
@@ -551,7 +558,7 @@ impl NachoSessionDo {
     }
 
     async fn scope_service(&self,service:&str,method:&str,value:&mut Value)->Result<Option<Response>,KernelError>{
-        if self.role == Role::Session
+        if self.role() == Role::Session
             && matches!(
                 service,
                 services::ORCHESTRATION | services::GITHUB | services::SWARM
@@ -576,7 +583,7 @@ impl NachoSessionDo {
                 }
             }
         }
-        if self.role == Role::Session
+        if self.role() == Role::Session
             && service == services::PERMISSIONS
             && matches!(method, "evaluate" | "accessible_zones")
         {
@@ -610,12 +617,12 @@ impl NachoSessionDo {
         let mut value: Value = input.parse_json()?;
         if let Some(response)=self.scope_service(service,method,&mut value).await?{return Ok(response)}
         let input=Payload::json(&value)?;
-        if !(self.role == Role::Ui && service == services::PERMISSIONS)
-            && pool::blocked(service, method, &value, self.role == Role::Pool)
+        if !(self.role() == Role::Ui && service == services::PERMISSIONS)
+            && pool::blocked(service, method, &value, self.role() == Role::Pool)
         {
             return json_response(&json!({"error":"use_pool_management"}), 403);
         }
-        if self.role == Role::Session
+        if self.role() == Role::Session
             && service == services::ORCHESTRATION
             && matches!(
                 method,
@@ -624,7 +631,7 @@ impl NachoSessionDo {
         {
             hydrate_session_providers(kernel).await;
         }
-        if self.role == Role::Pool
+        if self.role() == Role::Pool
             && service == services::SANDBOXES
             && method == "record_usage"
             && value.get("operation_id").is_some()
@@ -785,7 +792,7 @@ impl NachoSessionDo {
     ) -> Result<Option<Response>, KernelError> {
         match (req.method().as_ref(), endpoint) {
             ("GET", "turn/stream") => {
-                let idle = if self.role == Role::Session {
+                let idle = if self.role() == Role::Session {
                     self.ensure_fast_tables(&self.turns.sql())?;
                     let list = self.turns.queue.list(session_id)?;
                     self.hub.seed_followups(session_id, json!(list));
@@ -800,7 +807,7 @@ impl NachoSessionDo {
             (
                 "POST",
                 "service/service.loop/followups_read" | "service/service.loop/followups_apply",
-            ) if self.role == Role::Session => self
+            ) if self.role() == Role::Session => self
                 .fast_followups(session_id, endpoint, req)
                 .await
                 .map(Some),
@@ -898,7 +905,7 @@ impl NachoSessionDo {
     }
 
     async fn demote_idle(&self) -> Result<(), KernelError> {
-        if self.role != Role::Session {
+        if self.role() != Role::Session {
             return Ok(());
         }
         let db = crate::workspace_broker::Store::new(self.state.storage());
@@ -1086,7 +1093,7 @@ impl NachoSessionDo {
     }
 
     async fn dispatch_ui(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
-        if self.role != Role::Ui {
+        if self.role() != Role::Ui {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         }
         let kernel = self.kernel().await?;
@@ -1112,7 +1119,7 @@ impl NachoSessionDo {
         due: Vec<ScheduleTimerReq>,
         now: u64,
     ) -> worker::Result<()> {
-        let role = self.role;
+        let role = self.role();
         let (resume_timers, mut timers) = if role == Role::Session {
             due.into_iter()
                 .partition(|timer| approval_resume::is_resume_timer(&timer.topic))
@@ -1295,10 +1302,10 @@ impl NachoSessionDo {
         path: &str,
         req: &mut Request,
     ) -> Result<Option<Response>, KernelError> {
-        if self.role == Role::Session {
+        if self.role() == Role::Session {
             return self.session_update(path, req).await;
         }
-        if self.role != Role::Pool {
+        if self.role() != Role::Pool {
             return Ok(None);
         }
         if req.method() == worker::Method::Post
@@ -1357,7 +1364,7 @@ impl NachoSessionDo {
         path: &str,
         req: &mut Request,
     ) -> Result<Response, KernelError> {
-        if self.role != Role::Session {
+        if self.role() != Role::Session {
             return not_found_response().map_err(worker_failure);
         }
         self.remember_origin(req);
@@ -1400,7 +1407,7 @@ impl NachoSessionDo {
     }
 
     async fn github(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
-        if self.role != Role::Ui {
+        if self.role() != Role::Ui {
             return not_found_response().map_err(worker_failure);
         }
         let kernel = self.kernel().await?;
@@ -1408,7 +1415,7 @@ impl NachoSessionDo {
             .await
     }
     async fn git_route(&self, path: &str, req: &mut Request) -> Result<Response, KernelError> {
-        if self.role != Role::Session {
+        if self.role() != Role::Session {
             return not_found_response().map_err(worker_failure);
         }
         let kernel = if path == "/internal/git/intent" {
@@ -1425,7 +1432,7 @@ impl NachoSessionDo {
         if let Some(response) = webhooks::dispatch(self, req).await {
             return response;
         }
-        if self.role == Role::Session
+        if self.role() == Role::Session
             && path == "/internal/workspace/demote"
             && req.method().as_ref() == "POST"
         {
@@ -1439,7 +1446,7 @@ impl NachoSessionDo {
                 .await?;
             return json_response(&json!({"ok":true}), 200);
         }
-        if self.role == Role::Session && path == "/internal/output-ticket" {
+        if self.role() == Role::Session && path == "/internal/output-ticket" {
             return crate::output_ticket::resolve(&self.state, req);
         }
         if path.starts_with("/internal/orchestration/") {
@@ -1448,7 +1455,7 @@ impl NachoSessionDo {
         if path.starts_with("/internal/git/") {
             return self.git_route(&path, req).await;
         }
-        if inbound::handles(self.role, &path) {
+        if inbound::handles(self.role(), &path) {
             return inbound::serve(&self.kernel().await?, req).await;
         }
         if path.starts_with("/internal/github/") {
@@ -1461,7 +1468,7 @@ impl NachoSessionDo {
             let cmd = read_json(req).await?;
             return json_response(&self.alarms.apply(cmd).await?, 200);
         }
-        if self.role == Role::Pool
+        if self.role() == Role::Pool
             && let Some(method) = path.strip_prefix("/pool/")
         {
             return self.dispatch_pool_route(method, req).await;
@@ -1486,7 +1493,7 @@ impl NachoSessionDo {
     }
 
     fn remember_origin(&self, req: &Request) {
-        if self.role != Role::Session {
+        if self.role() != Role::Session {
             return;
         }
         let Ok(Some(raw)) = req.headers().get(PUBLIC_ORIGIN_HEADER) else {
@@ -1504,7 +1511,7 @@ impl NachoSessionDo {
     }
 
     fn restore_origin(&self) {
-        if self.role != Role::Session || self.origin.get().is_some() {
+        if self.role() != Role::Session || self.origin.get().is_some() {
             return;
         }
         let sql = self.state.storage().sql();
@@ -1591,7 +1598,7 @@ impl NachoSessionDo {
                     .start_turn(kernel, session_id, endpoint, req)
                     .await
             }
-            "attachments" if self.role == Role::Session => {
+            "attachments" if self.role() == Role::Session => {
                 let part: crate::attachment_upload::UploadPart = read_json(req).await?;
                 let logical = turns::resolve_logical(kernel, session_id, &part.session_id).await?;
                 if logical != part.session_id {
@@ -1629,13 +1636,27 @@ impl DurableObject for NachoSessionDo {
             role == Role::Pool,
             turn_heartbeat,
         ));
-        let turns = turns::TurnHost::new(state.clone(), env.clone(), hub.clone(), alarms.clone());
+        let role = Rc::new(std::cell::Cell::new(role));
+        let dynamic = Arc::new(crate::plugin_store::DynamicPlugins::new(
+            state.clone(),
+            env.clone(),
+            role.clone(),
+            hub.clone(),
+        ));
+        let turns = turns::TurnHost::new(
+            state.clone(),
+            env.clone(),
+            hub.clone(),
+            alarms.clone(),
+            dynamic.clone(),
+        );
         let origin = Arc::default();
         let automations = Arc::new(
             nacho_automations::AutomationsNativePlugin::new().with_origin(Arc::clone(&origin)),
         );
         Self {
             role,
+            dynamic,
             account_ready: Default::default(),
             fast_tables_ready: Default::default(),
             last_turn: last_turn.clone(),
@@ -1686,12 +1707,12 @@ impl DurableObject for NachoSessionDo {
     }
 
     async fn alarm(&self) -> worker::Result<Response> {
-        if self.role == Role::Account {
+        if self.role() == Role::Account {
             return Response::empty();
         }
         let now = js_sys::Date::now() as u64;
         let sql = self.state.storage().sql();
-        if self.role == Role::Pool {
+        if self.role() == Role::Pool {
             self.turn_gate
                 .restore(sql.clone())
                 .map_err(|e| worker::Error::RustError(e.to_string()))?;
@@ -1703,7 +1724,7 @@ impl DurableObject for NachoSessionDo {
         let elapsed = (js_sys::Date::now() as u64).saturating_sub(now);
         let remaining = alarm::ALARM_BUDGET_MS.saturating_sub(elapsed);
         let updates = self.updates.clone();
-        let role = self.role;
+        let role = self.role();
         let outcome = self
             .alarms
             .fire_with_idle_hook(remaining, |vm| {
@@ -1722,7 +1743,7 @@ impl DurableObject for NachoSessionDo {
         Response::empty()
     }
     async fn fetch(&self, mut req: Request) -> worker::Result<Response> {
-        if self.role == Role::Account {
+        if self.role() == Role::Account {
             return account::dispatch(
                 self.state.as_ref(),
                 &self.env,
@@ -1731,7 +1752,7 @@ impl DurableObject for NachoSessionDo {
             )
             .await;
         }
-        if self.role == Role::Pool
+        if self.role() == Role::Pool
             && self
                 .turn_gate
                 .restore(self.state.storage().sql())
@@ -1743,8 +1764,11 @@ impl DurableObject for NachoSessionDo {
             });
         }
         let path = req.path();
+        if path.starts_with(crate::plugin_proxy::PREFIX) {
+            return self.plugin_request(&mut req).await;
+        }
         if path.starts_with("/internal/channels/")
-            || self.role == Role::Zone
+            || self.role() == Role::Zone
             || path == "/internal/notify/channels-updated"
         {
             return match self.channel_request(&mut req).await {
@@ -1755,7 +1779,7 @@ impl DurableObject for NachoSessionDo {
         }
         match self.dispatch(&mut req).await {
             Ok(response) => Ok(response),
-            Err(error) => error_response(&error, (self.role == Role::Pool).then_some(&self.env)),
+            Err(error) => error_response(&error, (self.role() == Role::Pool).then_some(&self.env)),
         }
     }
 }
