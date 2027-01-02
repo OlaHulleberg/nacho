@@ -89,9 +89,13 @@ impl NachoClient {
     }
 
     pub fn for_remote(endpoint: &EndpointKind) -> Self {
-        match std::env::var("NACHO_REMOTE_TOKEN") {
-            Ok(token) if !token.trim().is_empty() => Self::new().with_bearer_token(endpoint, token),
-            _ => Self::new(),
+        let token = ["NACHO_REMOTE_TOKEN", "NACHO_DEVICE_TOKEN"]
+            .into_iter()
+            .filter_map(|name| std::env::var(name).ok())
+            .find(|token| !token.trim().is_empty());
+        match token {
+            Some(token) => Self::new().with_bearer_token(endpoint, token),
+            None => Self::new(),
         }
     }
 

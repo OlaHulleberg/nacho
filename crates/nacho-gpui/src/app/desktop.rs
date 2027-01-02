@@ -364,5 +364,21 @@ async fn run_ws_listener(
 }
 
 fn is_session_update(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw).is_ok_and(|v| v["method"] == "session/update")
+    serde_json::from_str::<Value>(raw)
+        .is_ok_and(|v| v["method"] == "session/update" || v["type"] == "ui_update")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_session_update;
+
+    #[test]
+    fn is_session_update_recognizes_local_and_remote_pushes() {
+        assert!(is_session_update(r#"{"method":"session/update"}"#));
+        assert!(is_session_update(
+            r#"{"type":"ui_update","update":{"kind":"patch"}}"#
+        ));
+        assert!(!is_session_update(r#"{"type":"pong"}"#));
+        assert!(!is_session_update("{"));
+    }
 }
