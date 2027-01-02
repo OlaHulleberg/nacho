@@ -6,7 +6,9 @@ on:
       crates/nacho-contracts/src/agent.rs, crates/nacho-contracts/src/decision.rs,
       crates/nacho-contracts/src/file_store.rs, crates/nacho-contracts/src/llm.rs,
       crates/nacho-contracts/src/providers.rs, crates/nacho-contracts/src/usage.rs,
-      plugins/sandbox-boat/helper/**, crates/nacho-contracts/src/workspace.rs, crates/nacho-workspace/**]
+      plugins/sandbox-boat/helper/**, crates/nacho-contracts/src/workspace.rs, crates/nacho-workspace/**,
+      crates/nacho-host-local/**, crates/nacho-contracts/src/plugin_abi.rs,
+      crates/nacho-contracts/src/relay.rs, crates/nacho-contracts/src/http.rs, crates/nacho-kernel/**]
   workflow_dispatch:
 permissions: {contents: read}
 concurrency:
@@ -49,8 +51,26 @@ jobs:
         with: {name: '${{ env.OWNER }}', path: '${{ env.OWNER }}'}
       - uses: actions/upload-artifact@v7
         with: {name: '${{ env.OUT }}', path: '${{ env.OUT }}'}
+  headless:
+    strategy:
+      matrix:
+        arch: [x86_64, aarch64]
+    runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
+    env:
+      OUT: nacho-headless-linux-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: headless-${{ matrix.arch }}
+      - run: |
+          cargo build --release --locked -p nacho-host-local --no-default-features --bin nacho-headless
+          install -s target/release/nacho-headless "$OUT"
+          "./$OUT" --help | grep -F "nacho-headless relay"
+      - uses: actions/upload-artifact@v7
+        with: {name: '${{ env.OUT }}', path: '${{ env.OUT }}'}
   publish:
-    needs: build
+    needs: [build, headless]
     permissions: {contents: write}
     runs-on: ubuntu-latest
     steps:
@@ -59,6 +79,8 @@ jobs:
         with: {pattern: nacho-acp-proxy-linux-*, merge-multiple: true, path: dist}
       - uses: actions/download-artifact@v8
         with: {pattern: nacho-workspaced-linux-*, merge-multiple: true, path: owner}
+      - uses: actions/download-artifact@v8
+        with: {pattern: nacho-headless-linux-*, merge-multiple: true, path: headless}
       - working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
@@ -90,4 +112,14 @@ jobs:
             gh release upload workspaced-latest ./* --clobber
           else
             gh release create workspaced-latest ./* --target "$GITHUB_SHA" --latest=false --notes "Latest workspace helper"
+          fi
+      - working-directory: headless
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum nacho-headless-linux-{aarch64,x86_64} > SHA256SUMS
+          if gh release view headless-latest >/dev/null 2>&1; then
+            gh release upload headless-latest ./* --clobber
+          else
+            gh release create headless-latest ./* --target "$GITHUB_SHA" --latest=false --notes "Latest headless device relay"
           fi

@@ -347,6 +347,9 @@ impl NachoSessionDo {
         plugins.push(Arc::new(
             nacho_automations::AutomationsNativePlugin::permissions_only(),
         ));
+        plugins.push(Arc::new(
+            nacho_plugin_repos::PluginReposNativePlugin::for_startup(),
+        ));
         plugins.extend(ui_plugins());
         plugins.push(Arc::new(DecisionsNativePlugin::new()));
         plugins.push(Arc::new(

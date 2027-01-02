@@ -29,7 +29,7 @@ const NAMESPACE: &str = "plugin_hub";
 const ID_KEY: &str = "plugin_id";
 const RECORD_KEY: &str = "record";
 const RESERVED_PREFIXES: [&str; 2] = ["nacho.cf.", "nacho.host."];
-const RESERVED_IDS: [&str; 52] = [
+const RESERVED_IDS: [&str; 53] = [
     "nacho.accounts",
     "nacho.acp-harness-agy",
     "nacho.acp-harness-claude",
@@ -51,6 +51,7 @@ const RESERVED_IDS: [&str; 52] = [
     "nacho.llm",
     "nacho.orchestration",
     "nacho.permissions",
+    "nacho.plugin-repos",
     "nacho.projects",
     "nacho.provider.alibaba-token-plan",
     "nacho.provider.anthropic",
