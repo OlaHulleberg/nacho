@@ -32,6 +32,12 @@ struct Upload {
 struct Transaction {
     uploads: Vec<String>,
     records: Vec<PluginRecord>,
+    committed: bool,
+}
+
+struct Written {
+    record: PluginRecord,
+    present: bool,
 }
 
 fn decode_module(encoded: &str) -> Result<Vec<u8>, KernelError> {
@@ -247,7 +253,8 @@ impl CfKernelControlPlugin {
             for upload in uploads {
                 self.stage(&registry, &mut transaction, upload).await?;
             }
-            self.commit(caller, &registry, &transaction, receipt).await
+            self.commit(caller, &registry, &mut transaction, receipt)
+                .await
         }
         .await;
         if let Err(error) = result {
@@ -353,12 +360,13 @@ impl CfKernelControlPlugin {
         &self,
         caller: &Caller,
         registry: &Registry,
-        transaction: &Transaction,
+        transaction: &mut Transaction,
         receipt: Option<KvPutReq>,
     ) -> Result<(), KernelError> {
         let records = &transaction.records;
         let body = json!({"plugins": records, "expected_rev": registry.rev});
         plugin_store::mutate(self.plugins.env(), "upsert", &body).await?;
+        transaction.committed = true;
         for record in records {
             let moved = record.scope != PluginScope::Singleton || !record.enabled;
             if moved
@@ -380,16 +388,19 @@ impl CfKernelControlPlugin {
         Ok(())
     }
 
-    async fn restore(
+    async fn revert_registry(
         &self,
         registry: &Registry,
-        records: &[PluginRecord],
-    ) -> Result<Registry, KernelError> {
+        written: &[Written],
+    ) -> Result<(), KernelError> {
         let env = self.plugins.env();
         let (current, _) = self.plugins.registry(true).await?;
         let mut previous = Vec::new();
-        for record in records {
-            let id = &record.plugin_id;
+        for item in written {
+            let id = &item.record.plugin_id;
+            if current.find(id) != item.present.then_some(&item.record) {
+                continue;
+            }
             match registry.find(id) {
                 wanted if wanted == current.find(id) => {}
                 Some(wanted) => previous.push(wanted.clone()),
@@ -399,11 +410,25 @@ impl CfKernelControlPlugin {
         if !previous.is_empty() {
             plugin_store::mutate(env, "upsert", &json!({"plugins": previous})).await?;
         }
-        for record in records {
+        Ok(())
+    }
+
+    async fn restore(
+        &self,
+        registry: &Registry,
+        written: &[Written],
+        committed: bool,
+    ) -> Result<Registry, KernelError> {
+        if committed {
+            self.revert_registry(registry, written).await?;
+        }
+        for item in written {
             let singleton = |r: &PluginRecord| r.scope == PluginScope::Singleton;
-            if singleton(record) || registry.find(&record.plugin_id).is_some_and(singleton) {
+            if singleton(&item.record)
+                || registry.find(&item.record.plugin_id).is_some_and(singleton)
+            {
                 self.plugins
-                    .sync_singleton(&self.kernel, &record.plugin_id, None)
+                    .sync_singleton(&self.kernel, &item.record.plugin_id, None)
                     .await?;
             }
         }
@@ -416,7 +441,18 @@ impl CfKernelControlPlugin {
         registry: &Registry,
         transaction: &Transaction,
     ) -> Result<(), KernelError> {
-        let current = self.restore(registry, &transaction.records).await?;
+        let written: Vec<Written> = transaction
+            .records
+            .iter()
+            .cloned()
+            .map(|record| Written {
+                record,
+                present: true,
+            })
+            .collect();
+        let current = self
+            .restore(registry, &written, transaction.committed)
+            .await?;
         for sha256 in &transaction.uploads {
             if !current.plugins.iter().any(|r| r.sha256 == *sha256) {
                 plugin_store::delete_wasm(self.plugins.env(), sha256).await?;
@@ -428,16 +464,18 @@ impl CfKernelControlPlugin {
     async fn guarded(
         &self,
         previous: PluginRecord,
+        written: Written,
+        committed: bool,
         result: Result<(), KernelError>,
     ) -> Result<(), KernelError> {
         let Err(error) = result else {
             return Ok(());
         };
         let registry = Registry {
-            plugins: vec![previous.clone()],
+            plugins: vec![previous],
             ..Registry::default()
         };
-        if let Err(failure) = self.restore(&registry, &[previous]).await {
+        if let Err(failure) = self.restore(&registry, &[written], committed).await {
             worker::console_error!("Plugin rollback failed: {}", failure);
         }
         Err(error)
@@ -448,14 +486,23 @@ impl CfKernelControlPlugin {
         previous: PluginRecord,
         enabled: bool,
     ) -> Result<(), KernelError> {
-        let result = self.apply_toggle(previous.clone(), enabled).await;
-        self.guarded(previous, result).await
+        let mut target = previous.clone();
+        let mut committed = false;
+        let result = self
+            .apply_toggle(&mut target, enabled, &mut committed)
+            .await;
+        let written = Written {
+            record: target,
+            present: true,
+        };
+        self.guarded(previous, written, committed, result).await
     }
 
     async fn apply_toggle(
         &self,
-        mut record: PluginRecord,
+        record: &mut PluginRecord,
         enabled: bool,
+        committed: &mut bool,
     ) -> Result<(), KernelError> {
         record.enabled = enabled;
         let env = self.plugins.env();
@@ -466,25 +513,40 @@ impl CfKernelControlPlugin {
                 .plugins
                 .sync_singleton(&self.kernel, &id, Some(record.clone()))
                 .await?;
-            plugin_store::mutate(env, "upsert", &json!({"plugins": [record]})).await?;
+            plugin_store::mutate(env, "upsert", &json!({"plugins": [&*record]})).await?;
+            *committed = true;
         } else {
             let body = json!({"plugin_id": id, "enabled": enabled});
             plugin_store::mutate(env, "enabled", &body).await?;
+            *committed = true;
             if singleton {
                 self.plugins.sync_singleton(&self.kernel, &id, None).await?;
             }
         }
-        check_failures(&self.plugins.publish(&self.kernel).await?, &[record])
+        check_failures(
+            &self.plugins.publish(&self.kernel).await?,
+            std::slice::from_ref(record),
+        )
     }
 
     pub(super) async fn remove(&self, previous: PluginRecord) -> Result<(), KernelError> {
-        let result = self.apply_remove(&previous).await;
-        self.guarded(previous, result).await
+        let mut committed = false;
+        let result = self.apply_remove(&previous, &mut committed).await;
+        let written = Written {
+            record: previous.clone(),
+            present: false,
+        };
+        self.guarded(previous, written, committed, result).await
     }
 
-    async fn apply_remove(&self, record: &PluginRecord) -> Result<(), KernelError> {
+    async fn apply_remove(
+        &self,
+        record: &PluginRecord,
+        committed: &mut bool,
+    ) -> Result<(), KernelError> {
         let body = json!({"plugin_id": record.plugin_id});
         plugin_store::mutate(self.plugins.env(), "remove", &body).await?;
+        *committed = true;
         if record.scope == PluginScope::Singleton {
             self.plugins
                 .sync_singleton(&self.kernel, &record.plugin_id, None)

@@ -127,6 +127,7 @@ fn loader_options(bytes: &[u8]) -> Result<JsValue, JsValue> {
     )?;
     set(&options, "mainModule", &JsValue::from_str(GLUE_MODULE))?;
     set(&options, "modules", &modules)?;
+    set(&options, "globalOutbound", &JsValue::NULL)?;
     Ok(options.into())
 }
 
