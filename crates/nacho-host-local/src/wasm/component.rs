@@ -63,7 +63,8 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
-        self.host_call(ctx.call_service(&service, &method, wit_to_payload(input)))
+        let payload = wit_to_payload(input);
+        self.host_call(async move { ctx.call_service(&service, &method, payload).await })
             .await
             .map(payload_to_wit)
             .map_err(kernel_err_to_wit)
@@ -96,7 +97,8 @@ impl Host for HostState {
             code: "no_context".into(),
             message: "plugin context is not active".into(),
         })?;
-        self.host_call(ctx.emit(&topic, wit_to_payload(data)))
+        let payload = wit_to_payload(data);
+        self.host_call(async move { ctx.emit(&topic, payload).await })
             .await
             .map(payload_to_wit)
             .map_err(kernel_err_to_wit)

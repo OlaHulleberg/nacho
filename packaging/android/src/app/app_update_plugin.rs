@@ -85,7 +85,8 @@ impl AndroidAppUpdatePlugin {
         let _guard = updater::INSTALL
             .try_lock()
             .map_err(|_| KernelError::plugin("busy", "Installation already in progress."))?;
-        if !installer::allowed()
+        if !installer::allowed_async()
+            .await
             .map_err(|_| KernelError::plugin("settings", "Could not open install settings."))?
         {
             return Err(KernelError::plugin(

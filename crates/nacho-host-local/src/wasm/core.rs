@@ -122,8 +122,10 @@ async fn dispatch(
             method,
             content_type,
         } => {
+            let ctx = ctx()?.clone();
+            let payload = Payload { content_type, body };
             return state
-                .host_call(ctx()?.call_service(&service, &method, Payload { content_type, body }))
+                .host_call(async move { ctx.call_service(&service, &method, payload).await })
                 .await
                 .map(output);
         }
@@ -131,8 +133,10 @@ async fn dispatch(
             topic,
             content_type,
         } => {
+            let ctx = ctx()?.clone();
+            let payload = Payload { content_type, body };
             return state
-                .host_call(ctx()?.emit(&topic, Payload { content_type, body }))
+                .host_call(async move { ctx.emit(&topic, payload).await })
                 .await
                 .map(output);
         }

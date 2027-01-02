@@ -111,3 +111,82 @@ async fn exercise_plugin(bytes: &[u8]) -> TestResult {
     assert!(!kernel.has_plugin("probe"));
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn on_pthread_stack() -> bool {
+    let marker = 0usize;
+    let sp = (&raw const marker) as usize;
+    let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+    unsafe {
+        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
+            return false;
+        }
+        let mut attr = attr.assume_init();
+        let mut base = std::ptr::null_mut();
+        let mut size = 0usize;
+        let ok = libc::pthread_attr_getstack(&attr, &mut base, &mut size) == 0;
+        libc::pthread_attr_destroy(&mut attr);
+        let start = base as usize;
+        ok && sp >= start && sp < start.saturating_add(size)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct StackCheckStorage(std::sync::atomic::AtomicBool);
+
+#[cfg(target_os = "linux")]
+impl nacho_kernel::PluginInstance for StackCheckStorage {
+    fn describe(&self) -> nacho_kernel::Manifest {
+        nacho_kernel::Manifest {
+            id: "test.stack-check-storage".into(),
+            version: "0.1.0".into(),
+            provides: vec![nacho_contracts::services::STORAGE.into()],
+            requires: vec![],
+        }
+    }
+
+    fn mount<'a>(
+        &'a self,
+        ctx: nacho_kernel::Context,
+        _: Payload,
+    ) -> nacho_kernel::BoxFuture<'a, Result<(), nacho_kernel::KernelError>> {
+        Box::pin(async move {
+            ctx.provide_service(nacho_contracts::services::STORAGE)?;
+            Ok(())
+        })
+    }
+
+    fn invoke_service<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a str,
+        _: Payload,
+    ) -> nacho_kernel::BoxFuture<'a, Result<Payload, nacho_kernel::KernelError>> {
+        Box::pin(async move {
+            if !on_pthread_stack() {
+                self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            Payload::json(&serde_json::json!({ "value": null }))
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_host_calls_run_on_os_pthread_stack() -> TestResult {
+    for bytes in [core_guest().to_vec(), compile_guest("wasm32-wasip2")?] {
+        let loader = WasmtimeLoader::new(tokio::runtime::Handle::current())?;
+        let instance = loader.load_async(&bytes).await?;
+        let kernel = Kernel::new();
+        let storage = Arc::new(StackCheckStorage(std::sync::atomic::AtomicBool::new(true)));
+        kernel.register_plugin(storage.clone(), Payload::empty()).await?;
+        kernel.register_plugin(instance, Payload::empty()).await?;
+        assert!(
+            storage.0.load(std::sync::atomic::Ordering::SeqCst),
+            "WASM host service call ran off the OS pthread stack"
+        );
+        kernel.unload("probe").await?;
+    }
+    Ok(())
+}

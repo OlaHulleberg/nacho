@@ -45,17 +45,32 @@ struct HostState {
     active_ticks: u32,
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl HostState {
-    async fn host_call<F: Future>(&mut self, call: F) -> F::Output {
-        let mut call = std::pin::pin!(call);
-        std::future::poll_fn(|cx| {
-            let result = call.as_mut().poll(cx);
+    async fn host_call<F>(&mut self, call: F) -> Result<Payload, KernelError>
+    where
+        F: Future<Output = Result<Payload, KernelError>> + Send + 'static,
+    {
+        let mut task = AbortOnDrop(tokio::spawn(call));
+        let joined = std::future::poll_fn(|cx| {
+            let result = std::pin::Pin::new(&mut task.0).poll(cx);
             if result.is_pending() {
                 self.active_ticks = 0;
             }
             result
         })
-        .await
+        .await;
+        match joined {
+            Ok(result) => result,
+            Err(err) => Err(KernelError::plugin("host_call", err.to_string())),
+        }
     }
 }
 
