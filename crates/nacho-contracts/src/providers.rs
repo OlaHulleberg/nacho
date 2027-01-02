@@ -31,21 +31,6 @@ impl ProviderErrorKind {
     pub const RATE_LIMITED_CODE: &str = "rate_limited";
     pub const AUTH_EXPIRED_CODE: &str = "auth_expired";
 
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::RateLimited => Self::RATE_LIMITED_CODE,
-            Self::AuthExpired => Self::AUTH_EXPIRED_CODE,
-        }
-    }
-
-    pub fn from_status(status: u16) -> Option<Self> {
-        match status {
-            429 => Some(Self::RateLimited),
-            401 | 403 => Some(Self::AuthExpired),
-            _ => None,
-        }
-    }
-
     pub fn from_error_code(code: &str) -> Option<Self> {
         match code.trim() {
             Self::RATE_LIMITED_CODE | "http_429" => Some(Self::RateLimited),

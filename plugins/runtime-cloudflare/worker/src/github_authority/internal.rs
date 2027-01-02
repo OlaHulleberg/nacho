@@ -1,5 +1,3 @@
-use std::collections::BTreeMap;
-
 #[cfg(target_arch = "wasm32")]
 use serde_json::Value;
 
@@ -132,11 +130,4 @@ pub(crate) fn decode_value<T: serde::de::DeserializeOwned>(value: Value) -> Resu
             "Cloud GitHub authority returned an invalid response.",
         )
     })
-}
-
-#[allow(dead_code)]
-pub(crate) fn internal_headers() -> BTreeMap<String, String> {
-    let mut headers = BTreeMap::new();
-    headers.insert(INTERNAL_HEADER.to_owned(), INTERNAL_VALUE.to_owned());
-    headers
 }

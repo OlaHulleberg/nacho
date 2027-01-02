@@ -62,8 +62,6 @@ pub enum ReasoningEffort {
 }
 
 impl ReasoningEffort {
-    pub const ALL: [Self; 5] = [Self::Off, Self::Low, Self::Medium, Self::High, Self::Extra];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",

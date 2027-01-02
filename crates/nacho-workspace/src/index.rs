@@ -47,7 +47,6 @@ pub struct Index {
     dirty: BTreeSet<String>,
     watch: Watch,
     full: bool,
-    pub last_scanned: usize,
 }
 fn skippable(e: &io::Error) -> bool {
     matches!(
@@ -90,7 +89,6 @@ impl Index {
             dirty: BTreeSet::new(),
             watch,
             full: true,
-            last_scanned: 0,
         }
     }
     pub(crate) fn load_with_watch(meta: &Path, m: &Manifest, watch: Watch) -> io::Result<Self> {
@@ -286,7 +284,6 @@ impl Index {
         let explicit_only = !self.watch.is_active() && explicit && !self.full;
         let rebuild = self.full;
         let paths = self.collect(a, m, &policy, explicit_only)?;
-        self.last_scanned = paths.len();
         if paths.is_empty() && !rebuild {
             return Ok(Vec::new());
         }

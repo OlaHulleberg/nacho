@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::binding::{BindingRow, TargetUpdate};
 use super::db::{Db, GitError, Result};
@@ -26,7 +26,6 @@ pub(crate) struct GitScopes {
 }
 
 #[derive(Debug, Clone)]
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) struct InvocationRow {
     pub zone_id: String,
     pub invocation_id: String,
@@ -164,7 +163,6 @@ impl Db {
     }
 }
 impl Db {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn find_invocation(&self, handle_or_id: &str) -> Result<Option<InvocationRow>> {
         if valid_handle_shape(handle_or_id) {
             self.invocation_by("handle_digest", &handle_digest(handle_or_id))
@@ -175,7 +173,6 @@ impl Db {
         }
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn pin_invocation_target(
         &self,
         invocation_id: &str,
@@ -194,7 +191,6 @@ impl Db {
         )
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn save_pending_intent(
         &self,
         invocation_id: &str,
@@ -213,7 +209,6 @@ impl Db {
         )
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn load_pending_intent(
         &self,
         invocation_id: &str,
@@ -231,7 +226,6 @@ impl Db {
         }))
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn load_finish_result(&self, invocation_id: &str) -> Result<Option<String>> {
         let row = self
             .rows(
@@ -242,7 +236,6 @@ impl Db {
         Ok(row.and_then(|value| value["response_json"].as_str().map(str::to_owned)))
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn save_finish_result(
         &self,
         invocation_id: &str,
@@ -317,7 +310,6 @@ impl Db {
         )
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn create_unbound_invocation(
         &self,
         req: PendingInvocation<'_>,
@@ -530,30 +522,6 @@ impl Db {
         )?;
         Ok(Some(row))
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn zero_oid() -> String {
-    "0".repeat(40)
-}
-
-#[allow(dead_code)]
-pub(crate) fn invocation_json(row: &InvocationRow) -> Value {
-    json!({
-        "invocation_id": row.invocation_id,
-        "kind": row.kind,
-        "root_session_id": row.root_session_id,
-        "workspace_session_id": row.workspace_session_id,
-        "binding_generation": row.binding_generation,
-        "owner": row.owner,
-        "repo": row.repo,
-        "provider_id": row.provider_id,
-        "provider_service": row.provider_service,
-        "instance_id": row.instance_id,
-        "instance_generation": row.instance_generation,
-        "deadline_ms": row.deadline_ms,
-        "state": row.state,
-    })
 }
 
 fn hex_lower(bytes: impl AsRef<[u8]>) -> String {

@@ -4,9 +4,6 @@ use nacho_kernel::Kernel;
 use rpc_acp::RpcAcpPlugin;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-pub const ACP_PROTOCOL_VERSION: u16 =
-    agent_client_protocol::schema::ProtocolVersion::LATEST.as_u16();
-
 pub async fn serve_stdio(kernel: Kernel, rpc: Arc<RpcAcpPlugin>) -> Result<(), std::io::Error> {
     serve_stdio_lines(tokio::io::stdin(), tokio::io::stdout(), kernel, rpc).await
 }

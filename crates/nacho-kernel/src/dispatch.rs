@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::plugin::PluginInstance;
-use crate::types::{Caller, Payload, PluginId};
+use crate::types::{Caller, Payload};
 
 pub const DEFAULT_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_STANDARD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,16 +61,13 @@ pub struct DispatchPolicy {
     pub long_running_timeout: Option<Duration>,
     pub stream_timeout: Option<Duration>,
     pub default_queue: PluginQueuePolicy,
-    blocking_methods: HashSet<String>,
     blocking_service_methods: HashMap<String, HashSet<String>>,
     service_classes: HashMap<String, CallClass>,
     method_classes: HashMap<String, HashMap<String, CallClass>>,
     default_method_classes: HashMap<String, CallClass>,
     prefix_classes: Vec<(String, String, CallClass)>,
     stream_selectors: HashMap<String, (String, HashSet<String>)>,
-    service_timeouts: HashMap<String, Option<Duration>>,
     method_timeouts: HashMap<String, HashMap<String, Option<Duration>>>,
-    plugin_queues: HashMap<PluginId, PluginQueuePolicy>,
 }
 
 impl Default for DispatchPolicy {
@@ -81,26 +78,18 @@ impl Default for DispatchPolicy {
             long_running_timeout: Some(DEFAULT_LONG_RUNNING_TIMEOUT),
             stream_timeout: None,
             default_queue: PluginQueuePolicy::default(),
-            blocking_methods: HashSet::new(),
             blocking_service_methods: HashMap::new(),
             service_classes: HashMap::new(),
             method_classes: HashMap::new(),
             default_method_classes: HashMap::new(),
             prefix_classes: Vec::new(),
             stream_selectors: HashMap::new(),
-            service_timeouts: HashMap::new(),
             method_timeouts: HashMap::new(),
-            plugin_queues: HashMap::new(),
         }
     }
 }
 
 impl DispatchPolicy {
-    pub fn with_blocking_method(mut self, method: impl Into<String>) -> Self {
-        self.blocking_methods.insert(method.into());
-        self
-    }
-
     pub fn with_blocking_service_method(
         mut self,
         service: impl Into<String>,
@@ -114,11 +103,9 @@ impl DispatchPolicy {
     }
 
     pub fn blocks_hot_swap(&self, service: &str, method: &str) -> bool {
-        self.blocking_methods.contains(method)
-            || self
-                .blocking_service_methods
-                .get(service)
-                .is_some_and(|methods| methods.contains(method))
+        self.blocking_service_methods
+            .get(service)
+            .is_some_and(|methods| methods.contains(method))
     }
 
     pub fn with_class_timeout(mut self, class: CallClass, timeout: Option<Duration>) -> Self {
@@ -176,15 +163,6 @@ impl DispatchPolicy {
         self
     }
 
-    pub fn with_service_timeout(
-        mut self,
-        service: impl Into<String>,
-        timeout: Option<Duration>,
-    ) -> Self {
-        self.service_timeouts.insert(service.into(), timeout);
-        self
-    }
-
     pub fn with_method_timeout(
         mut self,
         service: impl Into<String>,
@@ -195,20 +173,6 @@ impl DispatchPolicy {
             .entry(service.into())
             .or_default()
             .insert(method.into(), timeout);
-        self
-    }
-
-    pub fn with_default_queue(mut self, queue: PluginQueuePolicy) -> Self {
-        self.default_queue = queue;
-        self
-    }
-
-    pub fn with_plugin_queue(
-        mut self,
-        plugin_id: impl Into<PluginId>,
-        queue: PluginQueuePolicy,
-    ) -> Self {
-        self.plugin_queues.insert(plugin_id.into(), queue);
         self
     }
 
@@ -243,10 +207,6 @@ impl DispatchPolicy {
         CallClass::Standard
     }
 
-    pub fn resolve_timeout(&self, service: &str, method: &str) -> Option<Duration> {
-        self.timeout_for_input(service, method, &Payload::empty())
-    }
-
     pub fn timeout_for_input(
         &self,
         service: &str,
@@ -260,9 +220,6 @@ impl DispatchPolicy {
         {
             return timeout;
         }
-        if let Some(&timeout) = self.service_timeouts.get(service) {
-            return timeout;
-        }
         if let Some((field, values)) = self.stream_selectors.get(method)
             && let Ok(value) = input.parse_json::<serde_json::Value>()
             && value[field].as_str().is_some_and(|id| values.contains(id))
@@ -272,17 +229,8 @@ impl DispatchPolicy {
         self.class_timeout(self.resolve_class(service, method))
     }
 
-    pub fn resolve_queue(
-        &self,
-        plugin_id: &str,
-        instance_max_concurrency: Option<usize>,
-    ) -> PluginQueuePolicy {
-        let base = self
-            .plugin_queues
-            .get(plugin_id)
-            .copied()
-            .unwrap_or(self.default_queue);
-        base.normalized(instance_max_concurrency)
+    pub fn resolve_queue(&self, instance_max_concurrency: Option<usize>) -> PluginQueuePolicy {
+        self.default_queue.normalized(instance_max_concurrency)
     }
 }
 

@@ -117,13 +117,6 @@ impl Pool {
             .await
     }
 
-    pub async fn ready_descriptor(host: &impl Host, registry: &str) -> Option<Value> {
-        Self::discover(host)
-            .await?
-            .probe_cached(host, registry, ProbeMode::Cached, None)
-            .await
-    }
-
     pub async fn ready_descriptor_with_mode(
         host: &impl Host,
         registry: &str,

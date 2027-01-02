@@ -420,13 +420,12 @@ fn configure_disk_cache(config: &mut Config, cache_dir: Option<PathBuf>) {
 pub enum WasmTargetMode {
     #[default]
     Auto,
-    Native,
     Pulley,
 }
 
 impl WasmTargetMode {
     pub(crate) fn configure(self, config: &mut Config) -> wasmtime::Result<&'static str> {
-        if self == Self::Pulley || (self == Self::Auto && !native_available()) {
+        if self == Self::Pulley || !native_available() {
             config.target("pulley64")?;
             Ok("pulley64")
         } else {
@@ -472,10 +471,6 @@ impl WasmtimeLoader {
         cache_dir: Option<PathBuf>,
     ) -> Result<Self, KernelError> {
         Self::with_target_mode(handle, cache_dir, WasmTargetMode::Auto)
-    }
-
-    pub fn is_pulley(&self) -> bool {
-        self.runtime().is_ok_and(|state| state.engine.is_pulley())
     }
 
     pub fn with_target_mode(

@@ -214,15 +214,6 @@ impl Apply {
     pub fn fs_write(&self, rel: &str, data: &[u8], mode: Option<u32>) -> io::Result<()> {
         self.replace(rel, mode, |f| f.write_all(data))
     }
-    pub fn fs_edit(&self, rel: &str, old: &str, new: &str) -> io::Result<bool> {
-        let data = self.fs_read(rel)?;
-        let text = std::str::from_utf8(&data).map_err(|_| invalid("invalid text"))?;
-        if !text.contains(old) {
-            return Ok(false);
-        }
-        self.fs_write(rel, text.replacen(old, new, 1).as_bytes(), None)?;
-        Ok(true)
-    }
     pub fn fs_delete(&self, rel: &str) -> io::Result<()> {
         let result = self.resolve(rel, false).and_then(|(dir, path)| {
             self.trash(&dir, &path, rel)?;

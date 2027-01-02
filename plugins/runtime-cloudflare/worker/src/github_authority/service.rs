@@ -1,4 +1,3 @@
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 use std::collections::BTreeMap;
 
 use base64::Engine;
@@ -260,7 +259,7 @@ async fn send_github_request<H: AuthorityHost>(host: &H, req: HttpRequest) -> Re
         .await
         .map_err(host_failure)?;
     serde_json::from_value(value)
-        .map_err(|_| host_failure(HostError::new("http", "Invalid HTTP response.")))
+        .map_err(|_| host_failure(HostError::new("Invalid HTTP response.")))
 }
 
 impl GitHubApiCall<'_> {

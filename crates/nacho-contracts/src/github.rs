@@ -3,10 +3,6 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const NACHO_APP_ID: &str = "6285716";
-pub const NACHO_BOT_LOGIN: &str = "nacho-app[bot]";
-pub const NACHO_COAUTHOR_NAME: &str = "Nacho";
-pub const NACHO_COAUTHOR_EMAIL: &str = "370770757+nacho-app[bot]@users.noreply.github.com";
 pub const NACHO_COAUTHOR_TRAILER: &str =
     "Co-authored-by: Nacho <370770757+nacho-app[bot]@users.noreply.github.com>";
 

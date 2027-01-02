@@ -5,15 +5,12 @@ use serde_json::Value;
 
 #[derive(Debug, Clone)]
 pub(crate) struct HostError {
-    #[allow(dead_code)]
-    pub code: String,
     pub message: String,
 }
 
 impl HostError {
-    pub(crate) fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
         Self {
-            code: code.into(),
             message: message.into(),
         }
     }

@@ -56,19 +56,6 @@ pub fn event_record_owned(kind: &str, payload: Value) -> Value {
     serde_json::json!({ "kind": kind, "payload": payload })
 }
 
-pub fn event_from_record(seq: u64, session_id: &str, record: &Value) -> SessionEvent {
-    SessionEvent {
-        seq,
-        session_id: session_id.to_owned(),
-        kind: record
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        payload: record.get("payload").cloned().unwrap_or(Value::Null),
-    }
-}
-
 pub fn event_from_record_owned(seq: u64, session_id: &str, mut record: Value) -> SessionEvent {
     let kind = record
         .get("kind")

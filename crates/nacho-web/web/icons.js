@@ -223,16 +223,6 @@ const CASED_ELEMENTS = /** @type {Record<string, string>} */ ({
   clippath: "clipPath",
 });
 
-export const ICON_NAMES = Object.freeze(Object.keys(ICONS));
-
-/**
- * @param {string} name
- * @returns {boolean}
- */
-export function hasIcon(name) {
-  return Object.hasOwn(ICONS, name) || Object.hasOwn(ALIASES, name);
-}
-
 /**
  * @param {string} name
  * @returns {string}

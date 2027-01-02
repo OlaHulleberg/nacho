@@ -5,8 +5,6 @@ use nacho_contracts::github::{
     GithubCloudWritePolicy, GithubGitIdentity,
 };
 use serde_json::Value;
-
-#[cfg(target_arch = "wasm32")]
 use worker::SqlStorageValue as Param;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +98,6 @@ pub(crate) struct DeleteRepoPolicy<'a> {
     pub now: i64,
 }
 
-#[allow(dead_code)]
 pub(crate) struct IdentityUpdate<'a> {
     pub git_name: Option<&'a str>,
     pub git_email: Option<&'a str>,
@@ -117,10 +114,7 @@ pub(crate) struct CoauthorUpdate {
     pub now: i64,
 }
 
-#[cfg(target_arch = "wasm32")]
 pub(crate) struct Db(pub worker::SqlStorage);
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) struct Db(pub std::sync::Mutex<rusqlite::Connection>);
 
 #[derive(Debug, Clone)]
 pub(crate) struct AccountRow {
@@ -263,7 +257,6 @@ fn encode_repo_policies(policies: &[GithubCloudRepoPolicy]) -> Result<String> {
         .map_err(|_| AuthorityError::new(400, "invalid_policy", "Invalid repository policy."))
 }
 
-#[cfg(target_arch = "wasm32")]
 impl Db {
     pub(crate) fn initialize(&self) -> Result<()> {
         self.0
@@ -312,64 +305,6 @@ impl Db {
 
     pub(super) fn exec(&self, sql: &str, params: Vec<Param>) -> Result<()> {
         self.0.exec(sql, params).map_err(|_| storage_failure())?;
-        Ok(())
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Db {
-    pub(crate) fn initialize(&self) -> Result<()> {
-        let conn = self.0.lock().map_err(|_| storage_failure())?;
-        conn.execute_batch(include_str!("schema.sql"))
-            .map_err(|_| storage_failure())?;
-        drop(conn);
-        self.migrate()
-    }
-
-    pub(crate) fn rows(&self, sql: &str, params: Vec<Value>) -> Result<Vec<Value>> {
-        use rusqlite::{params_from_iter, types::Value as Bound};
-        let values = params.into_iter().map(|param| match param {
-            Value::Null => Bound::Null,
-            Value::Number(number) => Bound::Integer(number.as_i64().unwrap_or_default()),
-            Value::String(text) => Bound::Text(text),
-            _ => Bound::Null,
-        });
-        let conn = self.0.lock().map_err(|_| storage_failure())?;
-        let mut stmt = conn.prepare(sql).map_err(|_| storage_failure())?;
-        let names: Vec<String> = stmt.column_names().map(str::to_owned).collect();
-        let rows = stmt
-            .query_map(params_from_iter(values), |row| {
-                let mut item = serde_json::Map::new();
-                for (index, name) in names.iter().enumerate() {
-                    let value = match row.get::<_, Bound>(index)? {
-                        Bound::Null => Value::Null,
-                        Bound::Integer(number) => number.into(),
-                        Bound::Text(text) => text.into(),
-                        _ => Value::Null,
-                    };
-                    item.insert(name.clone(), value);
-                }
-                Ok(Value::Object(item))
-            })
-            .map_err(|_| storage_failure())?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|_| storage_failure())?);
-        }
-        Ok(out)
-    }
-
-    pub(super) fn exec(&self, sql: &str, params: Vec<Value>) -> Result<()> {
-        use rusqlite::{params_from_iter, types::Value as Bound};
-        let values = params.into_iter().map(|param| match param {
-            Value::Null => Bound::Null,
-            Value::Number(number) => Bound::Integer(number.as_i64().unwrap_or_default()),
-            Value::String(text) => Bound::Text(text),
-            _ => Bound::Null,
-        });
-        let conn = self.0.lock().map_err(|_| storage_failure())?;
-        conn.execute(sql, params_from_iter(values))
-            .map_err(|_| storage_failure())?;
         Ok(())
     }
 }
@@ -699,7 +634,6 @@ impl Db {
         self.load()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn set_git_identity(&self, update: IdentityUpdate<'_>) -> Result<AccountRow> {
         self.ensure_row(update.now)?;
         let current = self.load()?;

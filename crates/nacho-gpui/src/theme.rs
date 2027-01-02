@@ -28,7 +28,6 @@ pub struct NachoPalette {
     pub code_bg: Hsla,
     pub user_bubble: Hsla,
     pub border: Hsla,
-    pub border_strong: Hsla,
     pub hairline: Hsla,
     pub hairline_soft: Hsla,
     pub floating_edge: Hsla,
@@ -90,7 +89,6 @@ impl NachoPalette {
             code_bg: rgb(0x0C0D10).into(),
             user_bubble: rgb(0x1B1D23).into(),
             border: rgb(0x22242B).into(),
-            border_strong: rgb(0x343742).into(),
             hairline: gpui::transparent_black(),
             hairline_soft: gpui::transparent_black(),
             floating_edge: gpui::transparent_black(),
@@ -124,7 +122,6 @@ impl NachoPalette {
             code_bg: rgb(0xF2F2F5).into(),
             user_bubble: rgb(0xEBEBF0).into(),
             border: rgb(0xE4E4E8).into(),
-            border_strong: rgb(0xCFCFD8).into(),
             hairline: gpui::transparent_black(),
             hairline_soft: gpui::transparent_black(),
             floating_edge: gpui::transparent_black(),
@@ -151,7 +148,6 @@ impl NachoPalette {
         self.hairline = with_alpha(self.text, 0.07);
         self.hairline_soft = with_alpha(self.text, 0.06);
         self.floating_edge = with_alpha(self.text, 0.08);
-        self.border_strong = mix_srgb(self.border, self.text, 0.08);
         self.pressed = mix_srgb(self.hover, self.text, 0.045);
         self.control = mix_srgb(self.card, self.text, 0.045);
         self.accent_soft = with_alpha(self.accent, 0.10);
@@ -322,6 +318,7 @@ fn ensure_linux_fonts(cx: &App) {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn apply_gpui_theme(mode: NachoThemeMode, cx: &mut App) {
     ensure_linux_fonts(cx);
     apply_gpui_theme_with_patch(mode, &ThemePatch::default(), cx);

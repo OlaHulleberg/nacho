@@ -10,7 +10,6 @@ pub(crate) struct CanonicalRepo {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct BindingRow {
     pub session_id: String,
     pub workspace_session_id: String,
@@ -27,7 +26,6 @@ pub(crate) struct BindingRow {
     pub instance_id: String,
     pub instance_generation: u64,
     pub boot_id: Option<String>,
-    pub updated_at_ms: u64,
 }
 
 pub(crate) struct TargetUpdate<'a> {
@@ -60,7 +58,6 @@ fn segment_valid(segment: &str) -> bool {
         && !segment.ends_with(".git")
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn valid_repo_parts(owner: &str, repo: &str) -> bool {
     segment_valid(owner) && segment_valid(repo)
 }
@@ -147,7 +144,6 @@ fn parse_binding_row(row: &Value) -> Option<BindingRow> {
         instance_id: row["instance_id"].as_str().unwrap_or_default().to_owned(),
         instance_generation: row["instance_generation"].as_u64().unwrap_or_default(),
         boot_id: row["boot_id"].as_str().map(str::to_owned),
-        updated_at_ms: row["updated_at_ms"].as_u64().unwrap_or_default(),
     })
 }
 
@@ -162,7 +158,6 @@ impl Db {
         Ok(row.as_ref().and_then(parse_binding_row))
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn load_binding_for_workspace(
         &self,
         workspace_session_id: &str,

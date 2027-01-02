@@ -15,22 +15,6 @@ struct Stage {
 }
 
 impl Kernel {
-    pub async fn replace_batch<T: std::any::Any + Send + Sync>(
-        &self,
-        instances: Vec<Arc<dyn PluginInstance>>,
-        context: Arc<T>,
-        validate: impl Future<Output = Result<(), KernelError>>,
-        commit: impl FnOnce() -> Result<(), KernelError> + Send + 'static,
-    ) -> Result<(), KernelError> {
-        let options = BatchOptions {
-            context,
-            defer_if_busy: false,
-        };
-        self.replace_batch_with_options(instances, options, validate, commit)
-            .await?;
-        Ok(())
-    }
-
     pub async fn replace_batch_with_options<T: std::any::Any + Send + Sync>(
         &self,
         instances: Vec<Arc<dyn PluginInstance>>,

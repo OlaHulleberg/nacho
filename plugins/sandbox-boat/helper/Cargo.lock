@@ -259,7 +259,6 @@ dependencies = [
  "base64",
  "nacho-contracts",
  "nacho-workspace",
- "serde",
  "serde_json",
 ]
 

@@ -9,7 +9,7 @@ use crate::context::Context;
 use crate::dispatch::{DispatchCall, DispatchPolicy, PluginLane};
 use crate::lock_order::{LockRank, OrderedReadGuard, OrderedRwLock, OrderedWriteGuard};
 use crate::plugin::{PluginInstance, PluginLoader, ServiceOutput};
-use crate::scope::{DisposeFn, ScopeId, ScopeTree};
+use crate::scope::{ScopeId, ScopeTree};
 use crate::types::{
     Caller, CallerPolicy, Handle, InterceptOutcome, KernelError, Manifest, Payload, PluginId,
     PluginState,
@@ -178,24 +178,8 @@ impl KernelInner {
     }
 
     fn make_lane(&self, plugin_id: &str, instance: &Arc<dyn PluginInstance>) -> Arc<PluginLane> {
-        let queue = self
-            .policy
-            .resolve_queue(plugin_id, instance.max_concurrency());
+        let queue = self.policy.resolve_queue(instance.max_concurrency());
         Arc::new(PluginLane::new(plugin_id.to_owned(), queue))
-    }
-
-    pub(crate) fn fork_scope(&self, parent: ScopeId) -> Result<ScopeId, KernelError> {
-        self.write_reg().scopes.fork(parent)
-    }
-
-    pub(crate) fn track_custom_disposable(
-        &self,
-        scope: ScopeId,
-        cleanup: DisposeFn,
-    ) -> Result<Handle, KernelError> {
-        let mut reg = self.write_reg();
-        let handle = reg.scopes.alloc_handle();
-        reg.scopes.track(scope, handle, cleanup)
     }
 
     pub(crate) fn provide_service(
@@ -622,21 +606,12 @@ impl Kernel {
         self.inner.work.try_exclusive()
     }
 
-    pub fn dispatch_policy(&self) -> &DispatchPolicy {
-        &self.inner.policy
-    }
-
     pub fn load_instance_bytes(
         &self,
         bytes: &[u8],
     ) -> Result<Arc<dyn PluginInstance>, KernelError> {
         let loader = self.inner.loader.as_ref().ok_or(KernelError::NoLoader)?;
         loader.load(bytes)
-    }
-
-    pub async fn load_bytes(&self, bytes: &[u8], config: Payload) -> Result<PluginId, KernelError> {
-        let instance = self.load_instance_bytes(bytes)?;
-        self.register_plugin(instance, config).await
     }
 
     pub async fn register_plugins(
@@ -848,24 +823,6 @@ impl Kernel {
             .await
     }
 
-    pub async fn call_service_with_timeout(
-        &self,
-        service: &str,
-        method: &str,
-        input: Payload,
-        timeout: Option<Duration>,
-    ) -> Result<Payload, KernelError> {
-        self.inner
-            .call_service_with_timeout(ServiceCall {
-                caller: &Caller::Host,
-                service,
-                method,
-                input,
-                timeout,
-            })
-            .await
-    }
-
     pub async fn call_service_native(
         &self,
         service: &str,
@@ -885,24 +842,6 @@ impl Kernel {
     ) -> Result<ServiceOutput, KernelError> {
         self.inner
             .call_service_native(caller, service, method, input)
-            .await
-    }
-
-    pub async fn call_service_native_with_timeout(
-        &self,
-        service: &str,
-        method: &str,
-        input: Payload,
-        timeout: Option<Duration>,
-    ) -> Result<ServiceOutput, KernelError> {
-        self.inner
-            .call_service_native_with_timeout(ServiceCall {
-                caller: &Caller::Host,
-                service,
-                method,
-                input,
-                timeout,
-            })
             .await
     }
 

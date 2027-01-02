@@ -321,10 +321,6 @@ pub fn is_starting_conflict_error(err: &HostError) -> bool {
     err.code == "boat_sandbox_starting"
 }
 
-pub fn is_not_found_error(err: &HostError) -> bool {
-    err.code == "boat_not_found"
-}
-
 fn parse_optional_sandbox(id: &str, res: &Value) -> Result<Option<SandboxRecord>, HostError> {
     if !res.get("sandbox").is_some_and(Value::is_object) {
         return Ok(None);
