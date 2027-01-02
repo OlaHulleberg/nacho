@@ -49,6 +49,7 @@ nacho-agents-md = { path = "../../agents-md", features = ["native"] }
 nacho-thread-titles = { path = "../../thread-titles", features = ["native"] }
 nacho-ui-workbench = { path = "../../ui-workbench", features = ["native"] }
 nacho-plugin-usage = { path = "../../usage", features = ["native"] }
+nacho-plugin-repos = { path = "../../plugin-repos", features = ["native"] }
 nacho-boat-client = { path = "../../boat-client" }
 nacho-sandbox-registry = { path = "../../sandbox-registry", features = ["native"] }
 nacho-sandbox-boat = { path = "../../sandbox-boat", features = ["native"] }
