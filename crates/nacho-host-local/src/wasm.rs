@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use nacho_kernel::dispatch::{DEFAULT_STANDARD_TIMEOUT, in_plugin_scope};
+use nacho_kernel::dispatch::{DEFAULT_STANDARD_TIMEOUT, DispatchScope, in_plugin_scope};
 use nacho_kernel::{
     BoxFuture, Caller, CallerPolicy, Context, InterceptOutcome, KernelError, Manifest, Payload,
     PluginInstance, PluginLoader,
@@ -45,17 +45,33 @@ struct HostState {
     active_ticks: u32,
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 impl HostState {
-    async fn host_call<F: Future>(&mut self, call: F) -> F::Output {
-        let mut call = std::pin::pin!(call);
-        std::future::poll_fn(|cx| {
-            let result = call.as_mut().poll(cx);
+    async fn host_call<F>(&mut self, call: F) -> Result<Payload, KernelError>
+    where
+        F: Future<Output = Result<Payload, KernelError>> + Send + 'static,
+    {
+        let scope = DispatchScope::capture();
+        let mut task = AbortOnDrop(tokio::spawn(scope.run(call)));
+        let joined = std::future::poll_fn(|cx| {
+            let result = std::pin::Pin::new(&mut task.0).poll(cx);
             if result.is_pending() {
                 self.active_ticks = 0;
             }
             result
         })
-        .await
+        .await;
+        match joined {
+            Ok(result) => result,
+            Err(err) => Err(KernelError::plugin("host_call", err.to_string())),
+        }
     }
 }
 

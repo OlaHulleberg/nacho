@@ -48,9 +48,14 @@ pub(super) fn allowed() -> Result<bool, String> {
     })
 }
 
-pub(super) async fn commit(local: &Installed) -> Result<(), String> {
-    let mut result = RESULT.subscribe();
-    let committed = bridge::with_env(|env| {
+pub(super) async fn allowed_async() -> Result<bool, String> {
+    tokio::task::spawn_blocking(allowed)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn start_install() -> Result<(), String> {
+    bridge::with_env(|env| {
         let activity = bridge::activity(env)?;
         env.call_method(&activity, jni_str!("installUpdate"), jni_sig!("()V"), &[])
             .map(|_| ())
@@ -58,7 +63,14 @@ pub(super) async fn commit(local: &Installed) -> Result<(), String> {
                 env.exception_clear();
                 e.to_string()
             })
-    });
+    })
+}
+
+pub(super) async fn commit(local: &Installed) -> Result<(), String> {
+    let mut result = RESULT.subscribe();
+    let committed = tokio::task::spawn_blocking(start_install)
+        .await
+        .map_err(|_| "Could not start installation.")?;
     local.cleanup();
     committed.map_err(|_| "Could not start installation.")?;
     tokio::time::timeout(std::time::Duration::from_secs(300), result.changed())

@@ -323,11 +323,55 @@ mod native_lane {
         }
     }
 
-    #[derive(Default)]
+    #[derive(Clone, Default)]
     struct CallStack {
         ids: Vec<Arc<str>>,
         parent: std::sync::Weak<CallDisposables>,
         disposables: Arc<CallDisposables>,
+    }
+
+    pub struct DispatchScope {
+        deadline: Option<Option<Instant>>,
+        active_plugins: Option<CallStack>,
+        stage: Option<Option<Arc<dyn std::any::Any + Send + Sync>>>,
+        retiring: bool,
+    }
+
+    impl DispatchScope {
+        pub fn capture() -> Self {
+            Self {
+                deadline: DEADLINE.try_with(|at| *at).ok(),
+                active_plugins: ACTIVE_PLUGINS.try_with(Clone::clone).ok(),
+                stage: STAGE.try_with(Clone::clone).ok(),
+                retiring: RETIRING.try_with(|_| ()).is_ok(),
+            }
+        }
+
+        pub async fn run<F: Future>(self, call: F) -> F::Output {
+            let fut = async move {
+                match self.deadline {
+                    Some(deadline) => DEADLINE.scope(deadline, call).await,
+                    None => call.await,
+                }
+            };
+            let fut = async move {
+                match self.active_plugins {
+                    Some(stack) => ACTIVE_PLUGINS.scope(stack, fut).await,
+                    None => fut.await,
+                }
+            };
+            let fut = async move {
+                match self.stage {
+                    Some(stage) => STAGE.scope(stage, fut).await,
+                    None => fut.await,
+                }
+            };
+            if self.retiring {
+                RETIRING.scope((), fut).await
+            } else {
+                fut.await
+            }
+        }
     }
 
     pub fn on_caller_drop(cleanup: crate::scope::DisposeFn) -> Result<(), KernelError> {
@@ -779,7 +823,7 @@ pub fn plugin_call_depth(_plugin_id: &str) -> usize {
 pub(crate) use native_lane::{RETIRING, STAGE};
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use native_lane::{in_plugin_scope, on_caller_drop};
+pub use native_lane::{DispatchScope, in_plugin_scope, on_caller_drop};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn staging_context<T: std::any::Any + Send + Sync>() -> Option<Arc<T>> {
