@@ -45,7 +45,7 @@ const TIMER_ARMED_KEY: &str = "timer_armed";
 
 pub(crate) struct GroupPlan {
     pub(super) groups: BTreeMap<u64, SubagentGroup>,
-    completions: BTreeMap<u64, TaskView>,
+    status_updates: BTreeMap<u64, TaskView>,
     pub(super) launches: BTreeMap<u64, Vec<launched_threads::Launch>>,
     pub(crate) hidden_seqs: BTreeSet<u64>,
     pub(crate) expanded: BTreeSet<String>,
@@ -69,6 +69,12 @@ struct TurnBucket {
     capability_seqs: Vec<u64>,
 }
 
+impl TurnBucket {
+    fn is_empty(&self) -> bool {
+        self.launches.is_empty() && self.candidates.is_empty() && self.capability_seqs.is_empty()
+    }
+}
+
 impl GroupPlan {
     pub(crate) fn build(
         events: &[SessionEvent],
@@ -76,25 +82,30 @@ impl GroupPlan {
         tools: &ToolIndex,
         expanded: &BTreeSet<String>,
     ) -> Self {
-        let mut completions = BTreeMap::new();
-        let by_id = build_task_map(events, tasks, &mut completions);
-        let by_turn = collect_candidates(events, tools, &by_id);
+        let mut status_updates = BTreeMap::new();
+        let by_id = build_task_map(events, tasks, &mut status_updates);
+        let buckets = collect_candidates(events, tools, &by_id, &status_updates);
         let mut plan = Self {
             groups: BTreeMap::new(),
-            completions,
+            status_updates,
             launches: BTreeMap::new(),
             hidden_seqs: BTreeSet::new(),
             expanded: expanded.clone(),
         };
-        for (_, bucket) in by_turn {
+        for bucket in buckets {
             plan.push_group(bucket);
         }
         plan
     }
 
-    pub(super) fn completion(&self, seq: u64, providers: &ProvidersView) -> Option<UiNode> {
-        let task = self.completions.get(&seq)?;
-        Some(subagent_row(task, providers, 0, Some(seq)))
+    pub(super) fn status_update(
+        &self,
+        event: &SessionEvent,
+        providers: &ProvidersView,
+    ) -> Option<UiNode> {
+        let task = self.status_updates.get(&event.seq)?;
+        let event_ms = super::timestamps::time(event).unwrap_or(0);
+        Some(subagent_row(task, providers, event_ms, Some(event.seq)))
     }
 
     fn push_group(&mut self, bucket: TurnBucket) {
@@ -129,9 +140,10 @@ impl GroupPlan {
 fn build_task_map(
     events: &[SessionEvent],
     tasks: &[TaskView],
-    completions: &mut BTreeMap<u64, TaskView>,
+    status_updates: &mut BTreeMap<u64, TaskView>,
 ) -> BTreeMap<String, TaskView> {
     let mut revisions = BTreeMap::new();
+    let mut prev_states: BTreeMap<String, WorkState> = BTreeMap::new();
     let mut by_id: BTreeMap<String, TaskView> = tasks
         .iter()
         .map(|task| (task.task_id.clone(), task.clone()))
@@ -152,8 +164,9 @@ fn build_task_map(
             continue;
         }
         revisions.insert(view.task_id.clone(), view.revision);
-        if !is_active_state(view.work_state) {
-            completions.insert(event.seq, view.clone());
+        let prev = prev_states.insert(view.task_id.clone(), view.work_state);
+        if should_show_status(prev, view.work_state) {
+            status_updates.insert(event.seq, view.clone());
         }
         match by_id.get(&view.task_id) {
             Some(existing) if existing.revision >= view.revision => {}
@@ -165,45 +178,93 @@ fn build_task_map(
     by_id
 }
 
+fn should_show_status(prev: Option<WorkState>, current: WorkState) -> bool {
+    match prev {
+        Some(old) if old == current => false,
+        Some(_) => true,
+        None => current != WorkState::Working,
+    }
+}
+
+fn flush_bucket(buckets: &mut Vec<TurnBucket>, current: &mut TurnBucket) {
+    if !current.is_empty() {
+        buckets.push(std::mem::take(current));
+    }
+}
+
 fn collect_candidates(
     events: &[SessionEvent],
     tools: &ToolIndex,
     by_id: &BTreeMap<String, TaskView>,
-) -> BTreeMap<usize, TurnBucket> {
-    let mut by_turn: BTreeMap<usize, TurnBucket> = BTreeMap::new();
-    let mut turn = 0_usize;
+    status_updates: &BTreeMap<u64, TaskView>,
+) -> Vec<TurnBucket> {
+    let mut buckets = Vec::new();
+    let mut current = TurnBucket::default();
     for event in events {
         match event.kind.as_str() {
-            "user_message" => {
-                turn += 1;
-                continue;
+            "user_message"
+            | "assistant_message"
+            | "reasoning_summary"
+            | "compacted"
+            | "compaction_failed"
+            | "compaction_cancelled"
+            | "cancelled"
+            | "empty_response"
+            | "error" => flush_bucket(&mut buckets, &mut current),
+            "delegated_task_updated" if status_updates.contains_key(&event.seq) => {
+                flush_bucket(&mut buckets, &mut current);
             }
-            "tool_call" => {}
-            _ => continue,
-        }
-        if tools.duplicate_calls.contains(&event.seq) {
-            continue;
-        }
-        let name = tool_name(event);
-        if name == "orchestrator_capabilities" {
-            if tools.result(event).is_some_and(is_ok) {
-                by_turn.entry(turn).or_default().capability_seqs.push(event.seq);
+            "tool_call" => {
+                record_tool_call(event, tools, by_id, &mut buckets, &mut current);
             }
-            continue;
-        }
-        if name == "launch_thread"
-            && let Some(launch) = launched_threads::Launch::resolve(event, tools)
-        {
-            by_turn.entry(turn).or_default().launches.push(launch);
-        }
-        if name != "delegate_task" {
-            continue;
-        }
-        if let Some(candidate) = resolve_candidate(event, tools, by_id) {
-            by_turn.entry(turn).or_default().candidates.push(candidate);
+            _ => {}
         }
     }
-    by_turn
+    flush_bucket(&mut buckets, &mut current);
+    buckets
+}
+
+fn record_tool_call(
+    event: &SessionEvent,
+    tools: &ToolIndex,
+    by_id: &BTreeMap<String, TaskView>,
+    buckets: &mut Vec<TurnBucket>,
+    current: &mut TurnBucket,
+) {
+    if tools.duplicate_calls.contains(&event.seq) {
+        return;
+    }
+    let revised = super::tools::revised_call(event, tools);
+    let effective = revised.as_ref().unwrap_or(event);
+    if super::tools::is_bound_mcp_wrapper(effective) {
+        return;
+    }
+    match tool_name(effective) {
+        "orchestrator_capabilities" if tools.result(event).is_some_and(is_ok) => {
+            current.capability_seqs.push(event.seq);
+        }
+        "launch_thread" => {
+            if let Some(launch) = launched_threads::Launch::resolve(event, tools) {
+                if !current.candidates.is_empty() {
+                    flush_bucket(buckets, current);
+                }
+                current.launches.push(launch);
+            } else {
+                flush_bucket(buckets, current);
+            }
+        }
+        "delegate_task" => {
+            if let Some(candidate) = resolve_candidate(event, tools, by_id) {
+                if !current.launches.is_empty() {
+                    flush_bucket(buckets, current);
+                }
+                current.candidates.push(candidate);
+            } else {
+                flush_bucket(buckets, current);
+            }
+        }
+        _ => flush_bucket(buckets, current),
+    }
 }
 
 fn resolve_candidate(
@@ -560,9 +621,9 @@ fn subagent_row(
     let (title, tone) = task_title(task);
     let (id, title, timestamp) = match completion {
         Some(seq) => (
-            format!("subagent-completion-{}-{seq}", task.task_id),
-            format!("{} · {title}", completion_label(task.work_state)),
-            task.finished_at_ms,
+            format!("subagent-status-{}-{seq}", task.task_id),
+            format!("{} · {title}", status_label(task.work_state)),
+            task.finished_at_ms.or(task.started_at_ms),
         ),
         None => (
             format!("subagent-row-{}", task.task_id),
@@ -666,12 +727,13 @@ fn status_dot(color: &str) -> UiNode {
     )
 }
 
-fn completion_label(state: WorkState) -> &'static str {
+fn status_label(state: WorkState) -> &'static str {
     match state {
+        WorkState::Working => "Subagent resumed",
+        WorkState::WaitingForChildren => "Subagent waiting",
         WorkState::ResultAvailable => "Subagent completed",
         WorkState::Failed => "Subagent failed",
         WorkState::Cancelled => "Subagent cancelled",
-        _ => state_label(state),
     }
 }
 
@@ -686,7 +748,7 @@ fn state_color(state: WorkState) -> &'static str {
 
 fn preview_node(task: &TaskView) -> UiNode {
     let text = if is_active_state(task.work_state) {
-        "Running".to_owned()
+        state_label(task.work_state).to_owned()
     } else {
         settled_preview(task)
     };
@@ -716,7 +778,8 @@ fn settled_preview(task: &TaskView) -> String {
 
 fn state_label(state: WorkState) -> &'static str {
     match state {
-        WorkState::Working | WorkState::WaitingForChildren => "Running",
+        WorkState::Working => "Running",
+        WorkState::WaitingForChildren => "Waiting for subagents",
         WorkState::ResultAvailable => "Done",
         WorkState::Failed => "Failed",
         WorkState::Cancelled => "Cancelled",
@@ -791,7 +854,7 @@ fn group_duration_ms(tasks: &[TaskView], now_ms: u64) -> Option<u64> {
 fn task_duration_ms(task: &TaskView, now_ms: u64) -> Option<u64> {
     let start = task.started_at_ms?;
     if is_active_state(task.work_state) {
-        Some(now_ms.saturating_sub(start))
+        (now_ms > 0).then(|| now_ms.saturating_sub(start))
     } else {
         task.finished_at_ms
             .map(|finished| finished.saturating_sub(start))
