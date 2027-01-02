@@ -998,13 +998,3 @@ export async function handleGitProxy(request, env) {
     return errorResponse(502, "github_upstream_error", "GitHub upstream request failed.");
   }
 }
-
-export const _test = {
-  MAX_RECEIVE_PREFIX,
-  parseShallowLine,
-  validateCapabilities,
-  parseCommandPacket,
-  validateBranch,
-  asciiBytes,
-  bytesAscii,
-};

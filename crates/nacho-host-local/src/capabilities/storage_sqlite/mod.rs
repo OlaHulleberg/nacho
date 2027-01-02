@@ -122,10 +122,6 @@ impl SqliteStoragePlugin {
         Self::from_connection(connection, false)
     }
 
-    pub fn in_memory_fresh() -> Result<Self, KernelError> {
-        Self::from_connection(Connection::open_in_memory().map_err(storage_err)?, true)
-    }
-
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KernelError> {
         let connection = Connection::open(path).map_err(storage_err)?;
         let fresh_install = connection
@@ -133,20 +129,6 @@ impl SqliteStoragePlugin {
             .map_err(storage_err)?
             == 0;
         Self::from_connection(connection, fresh_install)
-    }
-
-    pub fn with_namespace_policy(self, namespace: impl Into<String>, policy: CallerPolicy) -> Self {
-        self.namespace_policies
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                namespace.into(),
-                NamespacePolicyEntry {
-                    owner: Caller::Host,
-                    policy,
-                },
-            );
-        self
     }
 
     fn from_connection(connection: Connection, fresh_install: bool) -> Result<Self, KernelError> {

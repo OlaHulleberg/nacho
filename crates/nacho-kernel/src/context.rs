@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::kernel::{KernelInner, ServiceCall, ServiceRegistration};
 use crate::plugin::{PluginInstance, ServiceOutput};
-use crate::scope::{DisposeFn, ScopeId};
+use crate::scope::ScopeId;
 use crate::types::{Caller, CallerPolicy, Handle, KernelError, Payload};
 
 #[derive(Clone)]
@@ -32,18 +32,6 @@ impl Context {
             Caller::Plugin(id) => id,
             Caller::Host => "",
         }
-    }
-
-    pub fn fork(&self) -> Result<Context, KernelError> {
-        let child_scope = self.inner.fork_scope(self.scope)?;
-        Ok(Context {
-            inner: Arc::clone(&self.inner),
-            #[cfg(not(target_arch = "wasm32"))]
-            mailbox: self.mailbox.clone(),
-            scope: child_scope,
-            caller: Arc::clone(&self.caller),
-            instance: self.instance.clone(),
-        })
     }
 
     pub fn provide_service(&self, service: impl Into<String>) -> Result<Handle, KernelError> {
@@ -143,10 +131,6 @@ impl Context {
 
     pub async fn emit(&self, topic: &str, data: Payload) -> Result<Payload, KernelError> {
         self.inner.emit(topic, data).await
-    }
-
-    pub fn on_dispose(&self, cleanup: DisposeFn) -> Result<Handle, KernelError> {
-        self.inner.track_custom_disposable(self.scope, cleanup)
     }
 
     pub fn dispose(&self, handle: Handle) {

@@ -50,7 +50,7 @@ impl AuthorityHost for ContextHost {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    HostError::new(error.to_string())
 }
 
 fn kernel_error(error: AuthorityError) -> KernelError {
@@ -61,7 +61,7 @@ fn response_json(payload: &Payload) -> Result<Value, HostError> {
     if payload.body.is_empty() {
         return Ok(Value::Null);
     }
-    payload.parse_json().map_err(|error| HostError::new("decode", error.to_string()))
+    payload.parse_json().map_err(|error| HostError::new(error.to_string()))
 }
 
 pub struct GithubAuthorityPlugin {

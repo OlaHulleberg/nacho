@@ -1,13 +1,8 @@
 use super::{Result, STORAGE};
-#[cfg(target_arch = "wasm32")]
 use serde_json::Value;
-#[cfg(target_arch = "wasm32")]
 use worker::SqlStorageValue as Param;
 
-#[cfg(target_arch = "wasm32")]
 pub(super) struct Db(pub worker::SqlStorage);
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) struct Db(pub rusqlite::Connection);
 
 impl Db {
     pub fn initialize(&self) -> Result<()> {
@@ -38,7 +33,6 @@ impl Db {
         Ok(())
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub fn rows(&self, sql: &str, params: Vec<Param>) -> Result<Vec<Value>> {
         self.0
             .exec(sql, params)

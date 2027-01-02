@@ -196,13 +196,6 @@ pub(crate) struct AppState {
 }
 
 #[cfg(feature = "desktop")]
-pub async fn boot_full_kernel(
-    db_path: Option<&Path>,
-) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
-    boot_full_kernel_with_options(db_path, false).await
-}
-
-#[cfg(feature = "desktop")]
 pub async fn boot_full_kernel_with_options(
     db_path: Option<&Path>,
     safe_mode: bool,
@@ -250,32 +243,6 @@ pub async fn boot_full_kernel_with_overrides(
         policy,
         Profile::Desktop(overrides),
         loader,
-    )
-    .await
-}
-
-#[cfg(feature = "mobile")]
-pub async fn boot_cloud_kernel(
-    db_path: &Path,
-    files_dir: &Path,
-    wasm_cache_dir: &Path,
-) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
-    boot_cloud_kernel_with_app_update(db_path, files_dir, wasm_cache_dir, None).await
-}
-
-#[cfg(feature = "mobile")]
-pub async fn boot_cloud_kernel_with_app_update(
-    db_path: &Path,
-    files_dir: &Path,
-    wasm_cache_dir: &Path,
-    app_update: Option<Arc<dyn nacho_kernel::PluginInstance>>,
-) -> Result<(Kernel, Arc<RpcAcpPlugin>), KernelError> {
-    boot_cloud_kernel_with_options(
-        db_path,
-        files_dir,
-        wasm_cache_dir,
-        app_update,
-        Arc::default(),
     )
     .await
 }
@@ -531,10 +498,6 @@ async fn mount_standard_plugins(
     kernel.register_plugins(extensions).await
 }
 
-pub fn build_router(kernel: Kernel, rpc: Arc<RpcAcpPlugin>) -> Router {
-    build_router_with_token(kernel, rpc, None)
-}
-
 pub fn build_router_with_token(
     kernel: Kernel,
     rpc: Arc<RpcAcpPlugin>,
@@ -574,14 +537,6 @@ pub fn build_router_with_staging_dir(
         ))
         .merge(crate::web::routes())
         .with_state(state)
-}
-
-pub async fn serve(
-    addr: SocketAddr,
-    kernel: Kernel,
-    rpc: Arc<RpcAcpPlugin>,
-) -> Result<(), std::io::Error> {
-    serve_with_token(addr, kernel, rpc, None).await
 }
 
 pub async fn serve_with_token(

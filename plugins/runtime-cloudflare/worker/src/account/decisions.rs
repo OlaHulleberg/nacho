@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-
 use super::{Db, INVALID, MAX_INT, Result, valid_key};
 use serde_json::{Value, json};
 

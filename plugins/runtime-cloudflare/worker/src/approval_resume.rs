@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-
 use serde_json::{Value, json};
 
 pub(crate) const TOPIC: &str = "loop.approval.resume";

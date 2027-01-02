@@ -107,44 +107,6 @@ export function withAlpha(hex, alpha) {
 }
 
 /**
- * @param {string} hex
- * @param {number} delta
- * @returns {string}
- */
-export function shiftLightness(hex, delta) {
-  const [r, g, b] = hexToRgb(hex).map((c) => c / 255);
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  const l = (max + min) / 2;
-  const d = max - min;
-  let hue = 0;
-  let sat = 0;
-  if (d !== 0) {
-    sat = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-    if (max === r) hue = (g - b) / d + (g < b ? 6 : 0);
-    else if (max === g) hue = (b - r) / d + 2;
-    else hue = (r - g) / d + 4;
-    hue /= 6;
-  }
-  const nl = Math.min(1, Math.max(0, l + delta));
-  const q = nl < 0.5 ? nl * (1 + sat) : nl + sat - nl * sat;
-  const p = 2 * nl - q;
-  /** @param {number} t */
-  const channel = (t) => {
-    const tt = t < 0 ? t + 1 : t > 1 ? t - 1 : t;
-    if (tt < 1 / 6) return p + (q - p) * 6 * tt;
-    if (tt < 1 / 2) return q;
-    if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
-    return p;
-  };
-  const out = sat === 0 ? [nl, nl, nl] : [channel(hue + 1 / 3), channel(hue), channel(hue - 1 / 3)];
-  return `#${out
-    .map((c) => Math.round(c * 255).toString(16).padStart(2, "0"))
-    .join("")
-    .toUpperCase()}`;
-}
-
-/**
  * @param {string} baseHex
  * @param {string} targetHex
  * @param {number} weight

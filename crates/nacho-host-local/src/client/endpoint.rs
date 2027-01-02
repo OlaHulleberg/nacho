@@ -1,5 +1,4 @@
 pub const DEFAULT_LOCAL_RPC_URL: &str = "http://127.0.0.1:7420/rpc";
-pub const DEFAULT_REMOTE_SESSION_ID: &str = "default";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointKind {

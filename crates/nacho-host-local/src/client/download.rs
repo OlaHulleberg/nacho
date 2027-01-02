@@ -237,34 +237,18 @@ impl UiTransport {
         Ok((file, writer, handle))
     }
 
-    pub async fn download_image(&self, req: &UiActionReq) -> Result<Vec<u8>, ClientError> {
-        self.image(req, None).await
-    }
-
     pub async fn download_image_with_context(
         &self,
         req: &UiActionReq,
         client: &UiClientContext,
     ) -> Result<Vec<u8>, ClientError> {
-        self.image(req, Some(client)).await
-    }
-
-    async fn image(
-        &self,
-        req: &UiActionReq,
-        context: Option<&UiClientContext>,
-    ) -> Result<Vec<u8>, ClientError> {
         if !is_image_download(req) {
             return Err(invalid());
         }
-        let download = self.request_download(req, context).await?;
+        let download = self.request_download(req, Some(client)).await?;
         let mut bytes = Vec::with_capacity(download.file.size_bytes as usize);
         write(&mut bytes, download).await?;
         Ok(bytes)
-    }
-
-    pub async fn save_download(&self, req: &UiActionReq, path: &Path) -> Result<(), ClientError> {
-        self.save_to_path(req, path, None).await
     }
 
     pub async fn save_download_with_context(
@@ -273,16 +257,7 @@ impl UiTransport {
         path: &Path,
         client: &UiClientContext,
     ) -> Result<(), ClientError> {
-        self.save_to_path(req, path, Some(client)).await
-    }
-
-    async fn save_to_path(
-        &self,
-        req: &UiActionReq,
-        path: &Path,
-        context: Option<&UiClientContext>,
-    ) -> Result<(), ClientError> {
-        let download = self.request_download(req, context).await?;
+        let download = self.request_download(req, Some(client)).await?;
         save(path, create(path).await.map_err(io_error)?, download).await
     }
 

@@ -66,8 +66,6 @@ impl TurnGate {
                 vec![(now.saturating_sub(crate::busy::TTL_MS) as i64).into()],
             );
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = count;
         let State { active, waiters } = &mut *state;
         for (_, tx) in waiters.extract_if(.., |(target, tx)| {
             tx.is_canceled()

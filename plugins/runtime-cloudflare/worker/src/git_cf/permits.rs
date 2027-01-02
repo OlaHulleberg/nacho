@@ -21,10 +21,8 @@ pub(crate) fn check_authorization(
 pub(crate) const PERMIT_CLAIM_WINDOW_MS: u64 = 120_000;
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct PermitRow {
     pub permit_id: String,
-    pub invocation_id: String,
     pub decision_id: Option<String>,
     pub write_request_id: Option<String>,
     pub authorization: String,
@@ -37,8 +35,6 @@ pub(crate) struct PermitRow {
     pub ref_name: String,
     pub old_oid: String,
     pub new_oid: String,
-    pub proof_verdict: Option<String>,
-    pub issued_at_ms: u64,
     pub expires_at_ms: u64,
     pub state: String,
 }
@@ -75,9 +71,10 @@ pub(crate) struct ClaimTuple<'a> {
 }
 
 fn parse_permit(row: &Value) -> Option<PermitRow> {
+    row["invocation_id"].as_str()?;
+    row["issued_at_ms"].as_u64()?;
     Some(PermitRow {
         permit_id: row["permit_id"].as_str()?.to_owned(),
-        invocation_id: row["invocation_id"].as_str()?.to_owned(),
         decision_id: row["decision_id"].as_str().map(str::to_owned),
         write_request_id: row["write_request_id"].as_str().map(str::to_owned),
         authorization: row["authorization"].as_str()?.to_owned(),
@@ -90,8 +87,6 @@ fn parse_permit(row: &Value) -> Option<PermitRow> {
         ref_name: row["ref_name"].as_str()?.to_owned(),
         old_oid: row["old_oid"].as_str()?.to_owned(),
         new_oid: row["new_oid"].as_str()?.to_owned(),
-        proof_verdict: row["proof_verdict"].as_str().map(str::to_owned),
-        issued_at_ms: row["issued_at_ms"].as_u64()?,
         expires_at_ms: row["expires_at_ms"].as_u64()?,
         state: row["state"].as_str()?.to_owned(),
     })
@@ -290,7 +285,6 @@ impl Db {
         parse_permit(&value).ok_or_else(|| GitError::new(500, "git_permit", "Cloud Git permit claim failed."))
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn peek_claimable_permit(&self, tuple: ClaimTuple<'_>) -> Result<PermitRow> {
         let row = self
             .rows(
@@ -314,7 +308,6 @@ impl Db {
             .ok_or_else(|| GitError::new(403, "permit_unavailable", "No matching Cloud Git permit is available."))
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn list_permits(&self, invocation_id: &str) -> Result<Vec<PermitRow>> {
         let rows = self.rows(
             "SELECT * FROM git_permit WHERE invocation_id=? ORDER BY issued_at_ms ASC",
@@ -323,7 +316,6 @@ impl Db {
         Ok(rows.iter().filter_map(parse_permit).collect())
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     pub(crate) fn finish_permit(&self, permit_id: &str, next_state: &str, now: i64) -> Result<bool> {
         if !matches!(next_state, "spent" | "failed" | "unknown" | "expired") {
             return Err(GitError::bad_request("Invalid terminal permit state."));
@@ -351,25 +343,5 @@ impl Db {
             ],
         )?;
         Ok(true)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn update_permit_state(
-        &self,
-        permit_id: &str,
-        next_state: &str,
-        now: i64,
-    ) -> Result<()> {
-        let spent = if next_state == "spent" { now } else { 0 };
-        self.exec(
-            "UPDATE git_permit SET state=?, spent_at_ms=CASE WHEN ? THEN ? ELSE spent_at_ms END, updated_at_ms=? WHERE permit_id=?",
-            vec![
-                next_state.into(),
-                if next_state == "spent" { 1i64 } else { 0i64 }.into(),
-                spent.into(),
-                now.into(),
-                permit_id.into(),
-            ],
-        )
     }
 }

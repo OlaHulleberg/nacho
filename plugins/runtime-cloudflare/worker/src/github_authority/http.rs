@@ -53,7 +53,7 @@ impl AuthorityHost for KernelHost {
 }
 
 fn host_error(error: KernelError) -> HostError {
-    HostError::new("kernel", error.to_string())
+    HostError::new(error.to_string())
 }
 
 fn worker_failure(error: worker::Error) -> KernelError {

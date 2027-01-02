@@ -269,14 +269,6 @@ impl StreamHub {
             .unwrap_or_else(|err| err.into_inner())
     }
 
-    pub fn try_begin_turn(
-        &self,
-        session_id: &str,
-        initial_root_seq: u64,
-    ) -> Option<ActiveTurnGuard> {
-        self.try_begin_logical_turn(session_id, session_id, initial_root_seq)
-    }
-
     pub fn try_begin_logical_turn(
         &self,
         session_id: &str,

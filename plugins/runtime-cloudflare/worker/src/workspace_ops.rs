@@ -5,7 +5,6 @@ use nacho_contracts::exec::ExecWorkspaceRes;
 use nacho_kernel::KernelError;
 use sha2::{Digest, Sha256};
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn dynamic_worker_id(prefix: &str, parts: &[&[u8]]) -> String {
     let mut hasher = Sha256::new();
     for part in parts {
@@ -22,12 +21,10 @@ pub(crate) fn dynamic_worker_id(prefix: &str, parts: &[&[u8]]) -> String {
     id
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn is_valid_workspace_path(path: &str) -> bool {
     nacho_contracts::workspace::normalize_workspace_path(path).is_some()
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn validate_workspace_path(path: &str) -> Result<(), KernelError> {
     if is_valid_workspace_path(path) {
         Ok(())
@@ -39,7 +36,6 @@ pub(crate) fn validate_workspace_path(path: &str) -> Result<(), KernelError> {
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn validate_workspace_paths(paths: &[String]) -> Result<(), KernelError> {
     for path in paths {
         validate_workspace_path(path)?;
@@ -47,7 +43,6 @@ pub(crate) fn validate_workspace_paths(paths: &[String]) -> Result<(), KernelErr
     Ok(())
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn read_file_response(
     path: &str,
     content: Option<&str>,
@@ -66,7 +61,6 @@ pub(crate) fn read_file_response(
     })
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn write_file_response(
     path: &str,
     previous: &str,
@@ -81,7 +75,6 @@ pub(crate) fn write_file_response(
     })
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn edit_file_response(
     path: &str,
     current: &str,
@@ -105,7 +98,6 @@ pub(crate) fn edit_file_response(
     })
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn list_files_response(keys: Vec<String>, prefix: &str) -> ExecWorkspaceRes {
     let mut listed = keys
         .into_iter()
@@ -119,7 +111,6 @@ pub(crate) fn list_files_response(keys: Vec<String>, prefix: &str) -> ExecWorksp
     }
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) fn file_sizes_response(
     file_sizes: BTreeMap<String, usize>,
 ) -> Result<ExecWorkspaceRes, KernelError> {

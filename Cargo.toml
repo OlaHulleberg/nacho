@@ -101,7 +101,6 @@ todo = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
-nacho-wit = { path = "crates/nacho-wit" }
 nacho-contracts = { path = "crates/nacho-contracts" }
 nacho-kernel = { path = "crates/nacho-kernel" }
 nacho-sdk = { path = "crates/nacho-sdk" }

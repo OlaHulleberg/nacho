@@ -1010,7 +1010,6 @@ fn synthetic_push_binding(req: &WorkspaceGitPushReq, session: &str, workspace: &
         instance_id: req.target.instance_id.clone(),
         instance_generation: req.target.instance_generation,
         boot_id: req.target.boot_id.clone(),
-        updated_at_ms: 0,
     }
 }
 

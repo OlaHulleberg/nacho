@@ -211,18 +211,6 @@ pub struct NachoApp {
 }
 
 impl NachoApp {
-    pub fn with_backend(
-        runtime: Arc<tokio::runtime::Runtime>,
-        backend: Arc<dyn UiBackend>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        crate::theme::apply_gpui_theme(NachoThemeMode::Dark, cx);
-        let app = Self::mount(runtime, Session::Injected(backend), window, cx);
-        app.request_update();
-        app
-    }
-
     pub fn with_backend_and_snapshot(
         runtime: Arc<tokio::runtime::Runtime>,
         backend: Arc<dyn UiBackend>,
@@ -313,6 +301,7 @@ impl NachoApp {
         self.injected_backend().is_none()
     }
 
+    #[cfg(feature = "desktop")]
     fn mount(
         runtime: Arc<tokio::runtime::Runtime>,
         session: Session,

@@ -98,8 +98,3 @@ pub fn asset(path: &str) -> Option<&'static WebAsset> {
     let path = if path.is_empty() { "index.html" } else { path };
     ASSETS.iter().find(|asset| asset.path == path)
 }
-
-pub fn assets() -> &'static [WebAsset] {
-    &ASSETS
-}
-

@@ -105,7 +105,6 @@ impl<D: Database> Broker<'_, D> {
         )?;
         self.status()
     }
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn has_blob(&self, key: &str) -> Result<bool> {
         Ok(!self
             .db

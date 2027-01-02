@@ -1,5 +1,3 @@
-#![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-
 use std::collections::BTreeMap;
 
 use nacho_contracts::timer::ScheduleTimerReq;

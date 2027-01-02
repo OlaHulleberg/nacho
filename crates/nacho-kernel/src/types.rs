@@ -45,10 +45,6 @@ pub enum CallerPolicy {
 }
 
 impl CallerPolicy {
-    pub fn allow_all() -> Self {
-        Self::AllowAll
-    }
-
     pub fn allow_list(
         allow_host: bool,
         plugins: impl IntoIterator<Item = impl Into<PluginId>>,
@@ -56,23 +52,6 @@ impl CallerPolicy {
         Self::AllowList {
             allow_host,
             plugins: plugins.into_iter().map(Into::into).collect(),
-        }
-    }
-
-    pub fn allow_plugins(plugins: impl IntoIterator<Item = impl Into<PluginId>>) -> Self {
-        Self::allow_list(false, plugins)
-    }
-
-    pub fn allow_host_and_plugins(
-        plugins: impl IntoIterator<Item = impl Into<PluginId>>,
-    ) -> Self {
-        Self::allow_list(true, plugins)
-    }
-
-    pub fn host_only() -> Self {
-        Self::AllowList {
-            allow_host: true,
-            plugins: BTreeSet::new(),
         }
     }
 
