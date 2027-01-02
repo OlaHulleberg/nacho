@@ -183,7 +183,6 @@ fn live_turn(events: &[SessionEvent], tools: &ToolIndex<'_>) -> (Option<u64>, To
 fn render_events(events: &[SessionEvent], ctx: ToolRunCtx<'_>, running: bool) -> Vec<UiNode> {
     let mut state = EventRenderState {
         ctx,
-        spawned_items: Vec::new(),
         nodes: Vec::new(),
         turn_items: Vec::new(),
         pending_tools: Vec::new(),
@@ -200,9 +199,8 @@ fn render_events(events: &[SessionEvent], ctx: ToolRunCtx<'_>, running: bool) ->
 
 struct EventRenderState<'a> {
     ctx: ToolRunCtx<'a>,
-    spawned_items: Vec<UiNode>,
     nodes: Vec<UiNode>,
-    turn_items: Vec<UiNode>,
+    turn_items: Vec<turns::TurnItem<'a>>,
     pending_tools: Vec<&'a SessionEvent>,
     attachments: attachments::Outputs,
     last_model: Option<model_switch::TurnModelMeta>,
@@ -218,7 +216,8 @@ impl<'a> EventRenderState<'a> {
                 "user_message" => self.apply_user_message(event),
                 "compacted" | "compaction_failed" | "compaction_cancelled" => {
                     self.flush_tools();
-                    flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
+                    let items = turns::unwrap_items(std::mem::take(&mut self.turn_items));
+                    flush_assistant_turn(items, &mut self.nodes);
                     self.nodes.push(stamp(event, divider::compaction(&event.kind)));
                     reply_at = None;
                 }
@@ -226,21 +225,16 @@ impl<'a> EventRenderState<'a> {
                     reply_at = None;
                     self.record_call(event);
                 }
-                "agent_activity" | "delegated_task_updated" => {
-                    let node = match event.kind.as_str() {
-                        "agent_activity" => activity.node(event),
-                        _ => self.ctx.plan.completion(event.seq, self.ctx.providers),
-                    };
-                    if let Some(node) = node {
-                        self.flush_tools();
-                        self.turn_items.push(stamp(event, node));
-                    }
-                }
+                "agent_activity" => self.record_activity(event, &activity),
+                "delegated_task_updated" => self.record_status_update(event),
                 "assistant_attachment" => self.attachments.record(event),
                 "assistant_message" | "reasoning_summary" => {
                     self.flush_tools();
                     if let Some(summary) = turns::summary(event) {
-                        self.turn_items.push(stamp(event, summary));
+                        self.turn_items.push(turns::TurnItem::Step {
+                            event,
+                            node: stamp(event, summary),
+                        });
                     }
                     if event.kind == "assistant_message" {
                         let last = terminal.is_some_and(|end| end.seq == event.seq);
@@ -262,11 +256,35 @@ impl<'a> EventRenderState<'a> {
             Some((end, at)) => (Some(end), self.turn_items.split_off(at)),
             None => (None, Vec::new()),
         };
-        turns::finish(&mut self.turn_items, turn, end, self.ctx.settled);
-        self.turn_items.append(&mut self.spawned_items);
-        self.turn_items.extend(reply);
+        let mut rendered = turns::finish(
+            std::mem::take(&mut self.turn_items),
+            turn,
+            end,
+            self.ctx.settled,
+        );
+        rendered.extend(turns::unwrap_items(reply));
         self.attachments = attachments::Outputs::default();
-        flush_assistant_turn(&mut self.turn_items, &mut self.nodes);
+        flush_assistant_turn(rendered, &mut self.nodes);
+    }
+
+    fn record_activity(&mut self, event: &'a SessionEvent, activity: &activity::Activity) {
+        if let Some(node) = activity.node(event) {
+            self.flush_tools();
+            self.turn_items.push(turns::TurnItem::Step {
+                event,
+                node: stamp(event, node),
+            });
+        }
+    }
+
+    fn record_status_update(&mut self, event: &'a SessionEvent) {
+        if let Some(node) = self.ctx.plan.status_update(event, self.ctx.providers) {
+            self.flush_tools();
+            self.turn_items.push(turns::TurnItem::Pinned {
+                event,
+                node: stamp(event, node),
+            });
+        }
     }
 
     fn record_note(
@@ -282,12 +300,15 @@ impl<'a> EventRenderState<'a> {
             "empty_response" => empty_response_note(event),
             _ => error_note(event, retry_source(events, event.seq).is_some()),
         };
-        self.turn_items.push(stamp(event, note));
+        self.turn_items.push(turns::TurnItem::Step {
+            event,
+            node: stamp(event, note),
+        });
     }
 
     fn record_response(
         &mut self,
-        event: &SessionEvent,
+        event: &'a SessionEvent,
         last: bool,
         revision: Option<&str>,
     ) -> Option<usize> {
@@ -296,8 +317,10 @@ impl<'a> EventRenderState<'a> {
         }
         let text = revision.map_or_else(|| content(&event.payload), str::to_owned);
         let at = self.turn_items.len();
-        self.turn_items
-            .push(assistant_message(event, last, &self.attachments, text));
+        self.turn_items.push(turns::TurnItem::Step {
+            event,
+            node: assistant_message(event, last, &self.attachments, text),
+        });
         Some(at)
     }
 
@@ -317,7 +340,7 @@ impl<'a> EventRenderState<'a> {
         }
     }
 
-    fn record_spawn(&mut self, event: &SessionEvent) {
+    fn record_spawn(&mut self, event: &'a SessionEvent) {
         let plan = self.ctx.plan;
         let card = if let Some(group) = plan.groups.get(&event.seq) {
             let expanded = plan.expanded.contains(&group.key);
@@ -327,7 +350,11 @@ impl<'a> EventRenderState<'a> {
         } else {
             return;
         };
-        self.spawned_items.push(stamp(event, card));
+        self.flush_tools();
+        self.turn_items.push(turns::TurnItem::Pinned {
+            event,
+            node: stamp(event, card),
+        });
     }
 
     fn flush_tools(&mut self) {
@@ -358,11 +385,10 @@ impl<'a> EventRenderState<'a> {
     }
 }
 
-fn flush_assistant_turn(turn_items: &mut Vec<UiNode>, out: &mut Vec<UiNode>) {
-    if turn_items.is_empty() {
+fn flush_assistant_turn(items: Vec<UiNode>, out: &mut Vec<UiNode>) {
+    if items.is_empty() {
         return;
     }
-    let items = std::mem::take(turn_items);
     out.push(nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
@@ -381,10 +407,10 @@ struct ToolRunCtx<'a> {
     settled: bool,
 }
 
-fn flush_tool_run(
-    pending: &mut Vec<&SessionEvent>,
+fn flush_tool_run<'a>(
+    pending: &mut Vec<&'a SessionEvent>,
     ctx: &ToolRunCtx<'_>,
-    out: &mut Vec<UiNode>,
+    out: &mut Vec<turns::TurnItem<'a>>,
 ) {
     if pending.is_empty() {
         return;
@@ -394,8 +420,11 @@ fn flush_tool_run(
     if rows.is_empty() {
         return;
     }
-    let first_seq = batch.first().map_or(0, |event| event.seq);
-    out.push(nodes::boxed(
+    let Some(&first) = batch.first() else {
+        return;
+    };
+    let first_seq = first.seq;
+    let node = nodes::boxed(
         NodeStyle {
             axis: Axis::Vertical,
             gap: Some(6),
@@ -405,7 +434,8 @@ fn flush_tool_run(
             ..NodeStyle::default()
         },
         rows,
-    ));
+    );
+    out.push(turns::TurnItem::Step { event: first, node });
 }
 
 fn build_tool_rows(
@@ -1219,3 +1249,6 @@ fn file_row(path: &str, len: usize) -> UiNode {
         ],
     )
 }
+
+#[cfg(test)]
+mod tests;
