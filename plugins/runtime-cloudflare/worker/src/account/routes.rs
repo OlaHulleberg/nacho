@@ -2,7 +2,7 @@ use super::{
     DENIED, Db, Failure, INVALID, Result, STORAGE, edge,
     enrollment::{CHALLENGE_TTL_MS, Challenge, Enroll, IssueChallenge},
     index::Update,
-    plugins,
+    plugins, relay,
     sync::full_sync,
     watch,
 };
@@ -272,6 +272,7 @@ fn change_plugins(
         json!({"type":"plugins_changed","rev":result["rev"]}),
         None,
     );
+    relay::notify_plugins(state);
     Ok(result)
 }
 
@@ -484,6 +485,25 @@ async fn handle(state: &State, env: &Env, req: &mut Request) -> Result<Value> {
     route.device(method.as_ref(), path.as_str()).await
 }
 
+async fn respond(state: &State, env: &Env, req: &mut Request) -> Result<Response> {
+    let path = req.path();
+    let get = req.method() == worker::Method::Get;
+    match path.as_str() {
+        "/sync/watch" if get => watch::open(state, req),
+        relay::SOCKET_PATH if get => relay::open(state, req),
+        path if get && path.starts_with(relay::ARTIFACT_PREFIX) => {
+            relay::download_plugin(state, env, req, path).await
+        }
+        path if path.starts_with(crate::plugin_proxy::RELAY_PREFIX) => {
+            relay::internal(state, req).await
+        }
+        _ => {
+            let value = handle(state, env, req).await?;
+            Response::from_json(&value).map_err(|_| STORAGE)
+        }
+    }
+}
+
 pub(crate) async fn dispatch(
     state: &State,
     env: &Env,
@@ -495,11 +515,7 @@ pub(crate) async fn dispatch(
             Db(state.storage().sql()).initialize()?;
             ready.set(true);
         }
-        if req.method() == worker::Method::Get && req.path() == "/sync/watch" {
-            return watch::open(state, req);
-        }
-        let value = handle(state, env, req).await?;
-        Response::from_json(&value).map_err(|_| STORAGE)
+        respond(state, env, req).await
     }
     .await;
     let mut response = match result {

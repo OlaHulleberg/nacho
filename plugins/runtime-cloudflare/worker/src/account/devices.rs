@@ -20,7 +20,7 @@ fn random<const N: usize>() -> Result<[u8; N]> {
     Ok(bytes)
 }
 
-fn hex<const N: usize>() -> Result<String> {
+pub(super) fn hex<const N: usize>() -> Result<String> {
     use std::fmt::Write;
     let mut out = String::with_capacity(N * 2);
     for byte in random::<N>()? {

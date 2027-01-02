@@ -67,9 +67,12 @@ impl NachoSessionDo {
     }
 
     async fn plugin_event(&self, body: EventBody) -> Result<Response, KernelError> {
-        let kernel = self
-            .singleton_kernel(&body.plugin_id, Some(&body.sha256))
-            .await?;
+        let kernel = if self.role() == Role::Ui && body.plugin_id.is_empty() {
+            self.kernel().await?
+        } else {
+            self.singleton_kernel(&body.plugin_id, Some(&body.sha256))
+                .await?
+        };
         for event in body.events {
             kernel.emit(&event.topic, event.payload.try_into()?).await?;
         }
