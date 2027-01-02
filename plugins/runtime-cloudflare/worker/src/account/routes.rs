@@ -2,6 +2,7 @@ use super::{
     DENIED, Db, Failure, INVALID, Result, STORAGE, edge,
     enrollment::{CHALLENGE_TTL_MS, Challenge, Enroll, IssueChallenge},
     index::Update,
+    plugins,
     sync::full_sync,
     watch,
 };
@@ -258,6 +259,22 @@ fn internal_notify(state: &State, method: &str, path: &str) -> Option<Value> {
     Some(json!({"ok": true}))
 }
 
+fn change_plugins(
+    state: &State,
+    work: impl FnOnce(Db) -> Result<Value> + 'static,
+) -> Result<Value> {
+    let result = atomic(state, work)?;
+    if result["conflict"] == true {
+        return Err(plugins::CONFLICT);
+    }
+    watch::broadcast(
+        state,
+        json!({"type":"plugins_changed","rev":result["rev"]}),
+        None,
+    );
+    Ok(result)
+}
+
 struct Route<'a> {
     state: &'a State,
     env: &'a Env,
@@ -271,6 +288,40 @@ impl Route<'_> {
         let id=v["zone_id"].as_str().ok_or(INVALID)?;
         let rows=self.db.rows("SELECT 1 FROM threads WHERE zone_id=? AND archived=0 AND deleted=0 LIMIT 1",vec![id.into()])?;
         Ok(json!({"in_use":!rows.is_empty()}))
+    }
+
+    async fn plugins(&mut self, method: &str, path: &str) -> Result<Value> {
+        let internal = self
+            .req
+            .headers()
+            .get(crate::github_authority::internal::INTERNAL_HEADER)
+            .ok()
+            .flatten();
+        if internal.as_deref() != Some("1") {
+            return Err(Failure(404, "not_found"));
+        }
+        let now = edge::now();
+        match (method, path) {
+            ("GET", "plugins") => {
+                let known = query(self.req, "rev")?
+                    .map(|rev| rev.parse().map_err(|_| INVALID))
+                    .transpose()?;
+                self.db.plugins(known)
+            }
+            ("POST", "plugins/upsert") => {
+                let input = body(self.req, 1_048_576).await?;
+                change_plugins(self.state, move |db| db.upsert_plugins(input, now))
+            }
+            ("POST", "plugins/enabled") => {
+                let input = body(self.req, 4096).await?;
+                change_plugins(self.state, move |db| db.toggle_plugin(input, now))
+            }
+            ("POST", "plugins/remove") => {
+                let input = body(self.req, 4096).await?;
+                change_plugins(self.state, move |db| db.remove_plugin(input))
+            }
+            _ => Err(Failure(404, "not_found")),
+        }
     }
 
     async fn threads(&mut self, path: &str) -> Result<Value> {
@@ -316,6 +367,9 @@ impl Route<'_> {
     async fn internal(&mut self, method: &str, path: &str) -> Option<Result<Value>> {
         if let Some(value) = internal_notify(self.state, method, path) {
             return Some(Ok(value));
+        }
+        if let Some(path) = path.strip_prefix("/sync/internal/") {
+            return Some(self.plugins(method, path).await);
         }
         let db = self.db;
         let zone = self.zone();

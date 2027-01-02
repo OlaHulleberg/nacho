@@ -1,10 +1,18 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
-use nacho_contracts::protocol::{PersistedPluginsRes, PluginToggleReq, PluginUnloadReq};
+use futures_util::lock::Mutex;
+use nacho_contracts::protocol::{PluginToggleReq, PluginUnloadReq};
 use nacho_contracts::storage::{KvGetReq, KvGetRes, KvPutReq};
-use nacho_contracts::{CONTRACTS_VERSION, services, topics};
-use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, PluginInstance};
+use nacho_contracts::{CONTRACTS_VERSION, services};
+use nacho_kernel::{
+    BoxFuture, Caller, Context, Kernel, KernelError, Manifest, Payload, PluginInstance,
+};
 use serde_json::json;
+
+use crate::plugin_store::{DynamicPlugins, emit_updated};
+
+mod install;
 
 const PLUGIN_ID: &str = "nacho.host.kernel-control";
 const VERSION: &str = "0.1.0";
@@ -13,35 +21,86 @@ const DISABLED_KEY: &str = "disabled_plugins";
 
 pub struct CfKernelControlPlugin {
     kernel: Kernel,
+    plugins: Arc<DynamicPlugins>,
+    mutation: Mutex<()>,
 }
 
 impl CfKernelControlPlugin {
-    pub fn new(kernel: Kernel) -> Self {
-        Self { kernel }
+    pub(crate) fn new(kernel: Kernel, plugins: Arc<DynamicPlugins>) -> Self {
+        Self {
+            kernel,
+            plugins,
+            mutation: Mutex::new(()),
+        }
+    }
+
+    fn status(&self) -> Result<Payload, KernelError> {
+        let mut value = serde_json::to_value(self.kernel.status())
+            .map_err(|error| KernelError::plugin("encode", error.to_string()))?;
+        value["contracts_version"] = json!(CONTRACTS_VERSION);
+        Payload::json(&value)
     }
 
     async fn enable_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginToggleReq = input.parse_json()?;
-        self.kernel.enable(&request.plugin_id).await?;
-        set_disabled_flag(&self.kernel, &request.plugin_id, false).await;
-        emit_ui_updated(&self.kernel).await;
+        if let Some(record) = self.record(&request.plugin_id).await? {
+            self.toggle(record, true).await?;
+        } else {
+            self.kernel.enable(&request.plugin_id).await?;
+            set_disabled_flag(&self.kernel, &request.plugin_id, false).await;
+            emit_updated(&self.kernel).await;
+        }
         Payload::json(&json!({ "enabled": request.plugin_id }))
     }
 
     async fn disable_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginToggleReq = input.parse_json()?;
-        set_disabled_flag(&self.kernel, &request.plugin_id, true).await;
-        self.kernel.disable(&request.plugin_id).await?;
-        emit_ui_updated(&self.kernel).await;
+        if let Some(record) = self.record(&request.plugin_id).await? {
+            self.toggle(record, false).await?;
+        } else {
+            set_disabled_flag(&self.kernel, &request.plugin_id, true).await;
+            self.kernel.disable(&request.plugin_id).await?;
+            emit_updated(&self.kernel).await;
+        }
         Payload::json(&json!({ "disabled": request.plugin_id }))
     }
 
     async fn unload_plugin(&self, input: Payload) -> Result<Payload, KernelError> {
         let request: PluginUnloadReq = input.parse_json()?;
-        set_disabled_flag(&self.kernel, &request.plugin_id, false).await;
-        self.kernel.unload(&request.plugin_id).await?;
-        emit_ui_updated(&self.kernel).await;
+        if let Some(record) = self.record(&request.plugin_id).await? {
+            self.remove(record).await?;
+        } else {
+            set_disabled_flag(&self.kernel, &request.plugin_id, false).await;
+            self.kernel.unload(&request.plugin_id).await?;
+            emit_updated(&self.kernel).await;
+        }
         Payload::json(&json!({ "unloaded": request.plugin_id }))
+    }
+
+    async fn mutate(
+        &self,
+        caller: &Caller,
+        method: &str,
+        input: Payload,
+    ) -> Result<Payload, KernelError> {
+        let Some(_guard) = self.mutation.try_lock() else {
+            return Err(KernelError::plugin(
+                "busy",
+                "Another plugin change is in progress",
+            ));
+        };
+        match method {
+            "load_plugin" => self.load_plugin(caller, input).await,
+            "reload_plugin" => self.reload_plugin(caller, input).await,
+            "install_batch" => self.install_batch(caller, input).await,
+            "enable_plugin" => self.enable_plugin(input).await,
+            "disable_plugin" => self.disable_plugin(input).await,
+            "unload_plugin" => self.unload_plugin(input).await,
+            other => Err(KernelError::plugin(
+                "unknown_method",
+                format!("unsupported method kernel_control.{other}"),
+            )),
+        }
     }
 }
 
@@ -66,8 +125,9 @@ impl PluginInstance for CfKernelControlPlugin {
         })
     }
 
-    fn invoke_service<'a>(
+    fn invoke_service_with_caller<'a>(
         &'a self,
+        caller: &'a Caller,
         service: &'a str,
         method: &'a str,
         input: Payload,
@@ -80,28 +140,9 @@ impl PluginInstance for CfKernelControlPlugin {
                 ));
             }
             match method {
-                "status" => {
-                    let mut value = serde_json::to_value(self.kernel.status())
-                        .map_err(|error| KernelError::plugin("encode", error.to_string()))?;
-                    if let Some(map) = value.as_object_mut() {
-                        map.insert(
-                            "contracts_version".to_owned(),
-                            serde_json::Value::String(CONTRACTS_VERSION.to_owned()),
-                        );
-                    }
-                    Payload::json(&value)
-                }
-                "list_persisted" => Payload::json(&PersistedPluginsRes {
-                    contracts_version: CONTRACTS_VERSION.to_owned(),
-                    plugins: Vec::new(),
-                }),
-                "enable_plugin" => self.enable_plugin(input).await,
-                "disable_plugin" => self.disable_plugin(input).await,
-                "unload_plugin" => self.unload_plugin(input).await,
-                other => Err(KernelError::plugin(
-                    "unknown_method",
-                    format!("unsupported method kernel_control.{other}"),
-                )),
+                "status" => self.status(),
+                "list_persisted" => self.list_persisted().await,
+                method => self.mutate(caller, method, input).await,
             }
         })
     }
@@ -153,10 +194,4 @@ async fn set_disabled_flag(kernel: &Kernel, plugin_id: &str, disabled: bool) {
         return;
     };
     let _ = kernel.call_service(services::STORAGE, "kv_put", input).await;
-}
-
-async fn emit_ui_updated(kernel: &Kernel) {
-    if let Ok(payload) = Payload::json(&json!({ "kind": "plugins" })) {
-        let _ = kernel.emit(topics::UI_UPDATED, payload).await;
-    }
 }

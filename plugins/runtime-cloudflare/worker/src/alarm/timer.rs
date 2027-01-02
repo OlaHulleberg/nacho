@@ -11,7 +11,7 @@ pub(crate) struct TimerPlugin(pub Arc<Owner>);
 impl PluginInstance for TimerPlugin {
     fn describe(&self) -> Manifest {
         Manifest {
-            id: "nacho.cf.timer".into(),
+            id: super::TIMER_ID.into(),
             version: env!("CARGO_PKG_VERSION").into(),
             provides: vec![services::TIMER.into()],
             requires: Vec::new(),

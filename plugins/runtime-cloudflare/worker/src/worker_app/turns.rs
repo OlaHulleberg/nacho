@@ -32,6 +32,7 @@ pub(crate) struct TurnHost {
     alarms: SendWrapper<Arc<alarm::Owner>>,
     state: SendWrapper<Arc<State>>,
     env: Env,
+    dynamic: Arc<crate::plugin_store::DynamicPlugins>,
     pub(super) hub: StreamHub,
     pub(super) queue: Arc<followup_queue::DoFollowUpStore>,
     pub(super) engine: Arc<nacho_durable_loop::DurableLoopNativePlugin>,
@@ -43,6 +44,7 @@ impl TurnHost {
         env: Env,
         hub: StreamHub,
         alarms: Arc<alarm::Owner>,
+        dynamic: Arc<crate::plugin_store::DynamicPlugins>,
     ) -> Self {
         let queue = Arc::new(followup_queue::DoFollowUpStore::new(
             state.storage(),
@@ -57,6 +59,7 @@ impl TurnHost {
             alarms: SendWrapper::new(alarms),
             state: SendWrapper::new(state),
             env,
+            dynamic,
             hub,
         }
     }
@@ -352,6 +355,7 @@ impl TurnHost {
             }
         };
         let heartbeat = crate::busy::heartbeat(&self.env, meta, gate);
+        self.dynamic.before_turn(&kernel).await;
         let start = account::Publication {
             running: Some(true),
             fallback_title,

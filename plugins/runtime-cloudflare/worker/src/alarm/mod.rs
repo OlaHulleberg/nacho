@@ -37,6 +37,7 @@ use schedule::{Grant, MAX_OPERATION, MINUTE, Schedule, Ticket};
 pub(crate) use timer::TimerPlugin;
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) const TIMER_ID: &str = "nacho.cf.timer";
 pub(crate) const INTERNAL_PATH: &str = "/internal/lease";
 pub(crate) const ALARM_BUDGET_MS: u64 = 25_000;
 pub(crate) const ALARM_RESCHEDULE_MS: u64 = 1_000;

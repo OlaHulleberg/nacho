@@ -32,6 +32,7 @@ pub(crate) fn protected_namespace(namespace: &str) -> bool {
         lower.as_str(),
         "orchestration_mailbox"
             | "zone_hub"
+            | "plugin_hub"
             | "channels_meta"
             | "channels_members"
             | "channels_member_index"

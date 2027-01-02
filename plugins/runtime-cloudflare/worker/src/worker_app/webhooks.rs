@@ -40,7 +40,7 @@ pub(super) async fn dispatch(
     owner: &NachoSessionDo,
     req: &mut Request,
 ) -> Option<Result<Response, KernelError>> {
-    match owner.role {
+    match owner.role() {
         super::Role::Ui => Some(receive(owner, &route(req)?, req).await),
         super::Role::Session if req.path() == FORWARD && req.method() == Method::Post => {
             Some(deliver(owner, req).await)

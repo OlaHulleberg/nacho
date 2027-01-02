@@ -183,7 +183,7 @@ impl NachoSessionDo {
         }
         let caller = header(CALLER_ZONE_HEADER)?;
         let sid = header(CALLER_SESSION_HEADER)?;
-        if req.path() == UPDATED && self.role == Role::Ui {
+        if req.path() == UPDATED && self.role() == Role::Ui {
             self.kernel()
                 .await?
                 .emit(
@@ -206,7 +206,7 @@ impl NachoSessionDo {
             self.record_owner(&sid, owner, &input)?;
         }
         let mut hub = self.clone();
-        hub.role = Role::Zone;
+        hub.role = Rc::new(std::cell::Cell::new(Role::Zone));
         let kernel = hub.kernel().await?;
         let output = kernel
             .call_service(services::CHANNELS, "_apply", Payload::json(&input)?)

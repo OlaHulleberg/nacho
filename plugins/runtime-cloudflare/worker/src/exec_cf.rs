@@ -35,9 +35,9 @@ use isolate_cf::{ShellIsolateOutcome, ShellRunFlags};
 
 const PLUGIN_ID: &str = "nacho.cf.exec";
 const VERSION: &str = "0.2.0";
-const LOADER_BINDING: &str = "LOADER";
+pub(crate) const LOADER_BINDING: &str = "LOADER";
 const ISOLATE_BACKEND: &str = "cf-isolate";
-const COMPATIBILITY_DATE: &str = "2026-11-01";
+pub(crate) const COMPATIBILITY_DATE: &str = "2026-11-01";
 const MAIN_MODULE: &str = "nacho-exec.js";
 const USER_MODULE: &str = "user-code.js";
 const EXEC_URL: &str = "https://nacho.internal/exec";

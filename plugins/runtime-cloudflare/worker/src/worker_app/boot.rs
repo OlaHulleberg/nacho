@@ -39,9 +39,10 @@ use session_log::SessionLogNativePlugin;
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Role {
+pub(crate) enum Role {
     Account,
     Zone,
+    Plugin,
     Pool,
     Session,
     Ui,
@@ -61,6 +62,10 @@ impl Role {
             Self::Pool
         } else if channels_hub::zone(state).is_some_and(|z|named(&format!("zone:{z}"))){
             Self::Zone
+        } else if crate::plugin_store::plugin_object(&state.storage().sql())
+            .is_some_and(|id| named(&crate::plugin_proxy::object(&id)))
+        {
+            Self::Plugin
         } else if named(UI_OBJECT) {
             Self::Ui
         } else {
@@ -187,7 +192,7 @@ impl NachoSessionDo {
             self.state.clone(), self.env.clone(), self.origin.clone(),
         ));
         let mut orchestration = OrchestrationNativePlugin::with_executor(executor);
-        if self.role == Role::Session {
+        if self.role() == Role::Session {
             orchestration = orchestration.with_peer_threads(peers.clone());
         }
         let exec = self.exec.get_or_init(|| {
@@ -210,7 +215,7 @@ impl NachoSessionDo {
             Arc::new(CodeModeNativePlugin::new_deferred()),
             Arc::new(ProjectsNativePlugin::new()),
             Arc::new(nacho_permissions::PermissionsNativePlugin::with_authority(
-                self.role == Role::Ui,
+                self.role() == Role::Ui,
             )),
             Arc::new(ToolsCoreNativePlugin::new()),
             Arc::new(WebSearchExaNativePlugin::new()),
@@ -228,7 +233,7 @@ impl NachoSessionDo {
     fn plugins(&self, kernel: &Kernel, restoring: bool) -> Plugins {
         let sql = self.state.storage().sql();
         let mut plugins = self.base_plugins(kernel);
-        match self.role {
+        match self.role() {
             Role::Pool => {
                 plugins.push(Arc::new(AcpHostBoatNativePlugin::new()));
                 mount_timer(&mut plugins, self.alarms.clone(), restoring);
@@ -236,24 +241,42 @@ impl NachoSessionDo {
             Role::Session => self.session_role_plugins(&mut plugins, sql, restoring),
             Role::Ui => self.ui_role_plugins(&mut plugins, sql),
             Role::Zone=>return plugins,
+            Role::Plugin => {
+                mount_timer(&mut plugins, self.alarms.clone(), restoring);
+                return plugins;
+            }
             Role::Account => {}
         }
-        if matches!(self.role, Role::Session | Role::Ui) {
+        if matches!(self.role(), Role::Session | Role::Ui) {
             plugins.push(Arc::new(nacho_agents_md::AgentsMd::default()));
         }
-        if self.role != Role::Pool {
+        if self.role() != Role::Pool {
             plugins.push(Arc::new(nacho_thread_titles::ThreadTitlesNativePlugin::new()));
         }
         plugins
     }
 
+    fn kernel_control(&self, kernel: &Kernel) -> Arc<dyn PluginInstance> {
+        Arc::new(kernel_control_cf::CfKernelControlPlugin::new(
+            kernel.clone(),
+            self.dynamic.clone(),
+        ))
+    }
+
     fn base_plugins(&self, kernel: &Kernel) -> Plugins {
         let storage =
             DoSqliteStoragePlugin::new(self.state.clone(), self.hub.clone(), self.env.clone());
-        let storage = match self.role {
+        let storage = match self.role() {
             Role::Pool => storage.for_pool(),
             Role::Session => storage.for_session(),
-            Role::Zone=>return vec![Arc::new(storage),Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone())),self.channels_plugin(true)],
+            Role::Zone=>return vec![Arc::new(storage),Arc::new(kernel_control_cf::CfKernelControlPlugin::new(kernel.clone(),self.dynamic.clone())),self.channels_plugin(true)],
+            Role::Plugin => {
+                return vec![
+                    Arc::new(storage),
+                    Arc::new(CfHttpPlugin::new(self.alarms.clone())),
+                    self.kernel_control(kernel),
+                ];
+            }
             Role::Ui | Role::Account => storage,
         };
         let mut plugins: Plugins = vec![
@@ -265,17 +288,15 @@ impl NachoSessionDo {
                 self.hub.clone(),
                 self.session_gates.clone(),
             )),
-            Arc::new(kernel_control_cf::CfKernelControlPlugin::new(
-                kernel.clone(),
-            )),
+            self.kernel_control(kernel),
         ];
-        if self.role != Role::Pool {
+        if self.role() != Role::Pool {
             let bridge = pool::Bridge::new(
                 self.env.clone(),
                 self.origin.clone(),
                 kernel.clone(),
                 self.turns.clone(),
-                self.role == Role::Ui,
+                self.role() == Role::Ui,
             );
             plugins.push(Arc::new(bridge));
             plugins.extend(self.session_plugins(kernel));
@@ -338,7 +359,7 @@ impl NachoSessionDo {
     }
 
     async fn boot_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {
-        if self.role == Role::Account {
+        if self.role() == Role::Account {
             return Err(KernelError::plugin(
                 "account",
                 "Account storage has no kernel",
@@ -346,11 +367,19 @@ impl NachoSessionDo {
         }
         let kernel = Kernel::new();
         let plugins = self.plugins(&kernel, restoring);
+        let mut pending = matches!(self.role(), Role::Session | Role::Ui | Role::Plugin);
         for plugin in plugins {
+            if restoring && pending && plugin.describe().id == alarm::TIMER_ID {
+                self.dynamic.reconcile_on_boot(&kernel).await;
+                pending = false;
+            }
             kernel.register_plugin(plugin, Payload::empty()).await?;
         }
+        if pending {
+            self.dynamic.reconcile_on_boot(&kernel).await;
+        }
         kernel_control_cf::apply_persisted_disabled(&kernel).await;
-        if self.role == Role::Session {
+        if self.role() == Role::Session {
             self.turns.recover_queues(&kernel)?;
         }
         tracing::debug!("cloud kernel booted");

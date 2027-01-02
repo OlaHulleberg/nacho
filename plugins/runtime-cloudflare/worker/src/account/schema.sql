@@ -34,3 +34,10 @@ CREATE TABLE IF NOT EXISTS decision_roots (
     root_session_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,
     has_pending INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS plugins (
+    plugin_id TEXT PRIMARY KEY, version TEXT NOT NULL, sha256 TEXT NOT NULL, size_bytes INTEGER NOT NULL,
+    scope TEXT NOT NULL, provides TEXT NOT NULL, requires TEXT NOT NULL, events TEXT NOT NULL,
+    enabled INTEGER NOT NULL, device_id TEXT, updated_at_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plugin_meta (id INTEGER PRIMARY KEY CHECK(id=1), rev INTEGER NOT NULL);
+INSERT OR IGNORE INTO plugin_meta VALUES(1,0);

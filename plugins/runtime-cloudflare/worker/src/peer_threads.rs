@@ -201,7 +201,7 @@ pub(crate) fn parse_peer_error(status: u16, body: &str) -> KernelError {
     KernelError::plugin("peer_error", format!("Peer thread returned HTTP {status}"))
 }
 
-fn indexed_parent(row: &Value) -> Option<&str> {
+pub(crate) fn indexed_parent(row: &Value) -> Option<&str> {
     if row["kind"] == "subagent" || (row["kind"] == "thread" && row["forked_from_seq"].is_null()) {
         return row["parent_session_id"]
             .as_str()
