@@ -122,10 +122,19 @@ pub(super) struct PushGate {
     flushing: Cell<bool>,
 }
 
+fn fresh_epoch() -> u64 {
+    let mut bytes = [0u8; 8];
+    if getrandom::fill(&mut bytes).is_ok() {
+        u64::from_le_bytes(bytes).max(1)
+    } else {
+        (js_sys::Date::now() as u64).max(1)
+    }
+}
+
 impl PushGate {
     pub(super) fn new() -> Self {
         Self {
-            epoch: js_sys::Date::now() as u64,
+            epoch: fresh_epoch(),
             pending: Cell::new(false),
             flushing: Cell::new(false),
         }
@@ -292,8 +301,11 @@ impl NachoSessionDo {
         if let Some(since) = since {
             seen.version = since;
         }
-        if let Some(valid) = client_context.and_then(client::validate) {
+        if let Some(valid) = client_context.and_then(client::validate)
+            && seen.client_context.as_ref() != Some(&valid)
+        {
             seen.client_context = Some(valid);
+            seen.version = 0;
         }
         self.sync_socket(&kernel, ws, &seen).await
     }
