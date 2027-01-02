@@ -359,6 +359,7 @@ impl NachoSessionDo {
             ),
         ));
         plugins.push(Arc::new(GithubNativePlugin::cloud()));
+        plugins.push(Arc::new(ui_ws::CfUiPushPlugin::new(self.clone())));
     }
 
     async fn boot_kernel(&self, restoring: bool) -> Result<Kernel, KernelError> {

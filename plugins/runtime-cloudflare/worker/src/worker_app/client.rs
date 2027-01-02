@@ -6,7 +6,10 @@ fn parse(raw: &str) -> Option<UiClientContext> {
     if raw.len() > 512 {
         return None;
     }
-    let client: UiClientContext = serde_json::from_str(raw).ok()?;
+    validate(serde_json::from_str(raw).ok()?)
+}
+
+pub(super) fn validate(client: UiClientContext) -> Option<UiClientContext> {
     let valid = (1..=32).contains(&client.os.len())
         && client
             .os
@@ -15,11 +18,23 @@ fn parse(raw: &str) -> Option<UiClientContext> {
     valid.then_some(client)
 }
 
-fn wrap<T: Serialize>(raw: Option<&str>, request: T) -> Result<Payload, KernelError> {
+pub(super) fn with_context<T: Serialize>(
+    client_context: Option<UiClientContext>,
+    request: T,
+) -> Result<Payload, KernelError> {
     Payload::json(&UiClientRequest {
         request,
-        client_context: raw.and_then(parse),
+        client_context,
     })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn context(req: &worker::Request) -> Result<Option<UiClientContext>, KernelError> {
+    let raw = req
+        .headers()
+        .get("x-nacho-ui-client")
+        .map_err(super::worker_failure)?;
+    Ok(raw.as_deref().and_then(parse))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -27,10 +42,6 @@ pub(super) fn input<T: Serialize>(
     req: &worker::Request,
     request: T,
 ) -> Result<Payload, KernelError> {
-    let raw = req
-        .headers()
-        .get("x-nacho-ui-client")
-        .map_err(super::worker_failure)?;
-    wrap(raw.as_deref(), request)
+    with_context(context(req)?, request)
 }
 

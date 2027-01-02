@@ -77,6 +77,8 @@ mod plugins;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod turns;
 #[cfg(target_arch = "wasm32")]
+mod ui_ws;
+#[cfg(target_arch = "wasm32")]
 mod webhooks;
 #[cfg(target_arch = "wasm32")]
 pub(crate) use boot::Role;
@@ -279,7 +281,15 @@ fn attach_public_origin(req: &mut Request, path: &str) -> worker::Result<()> {
 
 #[cfg(target_arch = "wasm32")]
 fn is_ui_path(path: &str) -> bool {
-    matches!(path, "/ui" | "/ui/action" | "/ui/integrations/github")
+    matches!(
+        path,
+        "/ui" | "/ui/action" | "/ui/integrations/github" | "/ui/update" | "/ui/ws"
+    )
+}
+
+#[cfg(target_arch = "wasm32")]
+fn is_ui_route(path: &str) -> bool {
+    path == ui_ws::REVOKE_PATH || is_ui_path(path)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -379,7 +389,8 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
                 "account_sync_v1", "pairing_challenge_v1", "account_watch_v1", "turn_watch_v1",
                 "pause_resume_updates_v1","cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
-                "integration_settings_v1", "followups_push_v1", "device_relay_v1"
+                "integration_settings_v1", "followups_push_v1", "device_relay_v1",
+                "ui_ws_v1"
             ],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
@@ -391,9 +402,11 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
     };
     let namespace = env.durable_object(SESSION_BINDING)?;
     let stub = namespace.id_from_name(name)?.get_stub()?;
+    let revocation = (path == "/sync/devices/revoke").then(|| req.clone().ok());
     let response = stub.fetch_with_request(req).await?;
-    if path == "/sync/devices/revoke" {
+    if let Some(probe) = revocation {
         account::edge::invalidate();
+        ui_ws::notify_revoked(&env, &response, probe).await;
     }
     Ok(response)
 }
@@ -419,6 +432,7 @@ pub struct NachoSessionDo {
     resume_inflight: Rc<RefCell<BTreeSet<String>>>,
     updates: Rc<pool::updates::Coordinator>,
     turn_gate: Rc<pool::turn_gate::TurnGate>,
+    ui_push: Rc<ui_ws::PushGate>,
     hub: StreamHub,
     turns: turns::TurnHost,
     state: Arc<State>,
@@ -1096,10 +1110,15 @@ impl NachoSessionDo {
         if self.role() != Role::Ui {
             return json_response(&json!({ "error": NOT_FOUND }), 404);
         }
+        if path == ui_ws::REVOKE_PATH {
+            return self.ui_revoke(req).await;
+        }
         let kernel = self.kernel().await?;
         match (req.method().as_ref(), path) {
             ("GET", "/ui") => self.ui_snapshot(&kernel, req, true).await,
             ("POST", "/ui/action") => self.ui_action(&kernel, req).await,
+            ("GET", "/ui/update") => self.session_ui_update(&kernel, req).await,
+            ("GET", "/ui/ws") => self.ui_ws(&kernel, req).await,
             ("GET" | "POST", "/ui/integrations/github") => {
                 crate::github_authority::http::dispatch_settings(
                     &self.state,
@@ -1473,7 +1492,7 @@ impl NachoSessionDo {
         {
             return self.dispatch_pool_route(method, req).await;
         }
-        if is_ui_path(&path) {
+        if is_ui_route(&path) {
             return self.dispatch_ui(&path, req).await;
         }
         self.route_session(&path, req).await
@@ -1672,6 +1691,7 @@ impl DurableObject for NachoSessionDo {
             resume_inflight: Rc::new(RefCell::new(BTreeSet::new())),
             updates: Rc::new(pool::updates::Coordinator::default()),
             turn_gate: Default::default(),
+            ui_push: Rc::new(ui_ws::PushGate::new()),
             hub,
             turns,
             state,
@@ -1684,8 +1704,12 @@ impl DurableObject for NachoSessionDo {
         ws: worker::WebSocket,
         message: worker::WebSocketIncomingMessage,
     ) -> worker::Result<()> {
-        if self.role() == Role::Account {
-            account::relay::on_message(self.state.as_ref(), &self.env, ws, message);
+        match self.role() {
+            Role::Account => {
+                account::relay::on_message(self.state.as_ref(), &self.env, ws, message);
+            }
+            Role::Ui => self.ui_ws_message(ws, message).await,
+            _ => {}
         }
         Ok(())
     }
