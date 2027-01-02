@@ -16,15 +16,18 @@ use nacho_contracts::{services, topics};
 use nacho_kernel::{CallClass, DispatchPolicy, Kernel, KernelError, KernelStatus, Payload};
 use rpc_acp::RpcAcpPlugin;
 use serde_json::Value;
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 mod plugins;
 pub(crate) mod wire;
 use tokio::sync::mpsc;
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 use crate::WasmtimeLoader;
 use crate::auth::WsTicketStore;
+use crate::capabilities::{LocalHttpPlugin, SqliteStoragePlugin};
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 use crate::capabilities::{
-    KernelControlPlugin, LocalEnvPlugin, LocalHttpPlugin, LocalTimerPlugin, LocalWasmExecPlugin,
-    SqliteStoragePlugin,
+    KernelControlPlugin, LocalEnvPlugin, LocalTimerPlugin, LocalWasmExecPlugin,
 };
 
 #[cfg(feature = "desktop")]
@@ -320,6 +323,7 @@ pub async fn restore_cloud_runtime(
     kernel.reload_plugin(&id, runtime, None).await
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 enum Profile {
     #[cfg(feature = "desktop")]
     Desktop(HostBootOverrides),
@@ -331,6 +335,7 @@ enum Profile {
     ),
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 impl Profile {
     fn into_options(self) -> (bool, HostBootOverrides) {
         match self {
@@ -350,6 +355,7 @@ impl Profile {
     }
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 async fn boot_kernel(
     db_path: Option<&Path>,
     safe_mode: bool,
@@ -375,7 +381,7 @@ async fn boot_kernel(
     Ok((kernel, rpc))
 }
 
-async fn mount_storage(
+pub(crate) async fn mount_storage(
     kernel: &Kernel,
     db_path: Option<&Path>,
 ) -> Result<Arc<SqliteStoragePlugin>, KernelError> {
@@ -393,6 +399,7 @@ async fn mount_storage(
     Ok(storage)
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 fn default_file_store_dirs(db_path: Option<&Path>) -> FileStoreDirs {
     let root = db_path
         .and_then(Path::parent)
@@ -407,6 +414,7 @@ fn default_file_store_dirs(db_path: Option<&Path>) -> FileStoreDirs {
     }
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 async fn mount_file_store(
     kernel: &Kernel,
     db_path: Option<&Path>,
@@ -420,6 +428,7 @@ async fn mount_file_store(
         .map(|_| ())
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 async fn mount_app_update(
     kernel: &Kernel,
     plugin: Option<Arc<dyn nacho_kernel::PluginInstance>>,
@@ -436,6 +445,7 @@ async fn mount_app_update(
     Ok(())
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 async fn mount_host_capabilities(
     kernel: &Kernel,
     db_path: Option<&Path>,
@@ -492,6 +502,7 @@ async fn mount_host_capabilities(
     Ok(kernel_control)
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 async fn mount_standard_plugins(
     kernel: &Kernel,
     desktop: bool,

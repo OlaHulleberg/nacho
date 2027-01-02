@@ -62,9 +62,14 @@ fn compile_guest(target: &str) -> TestResult<Vec<u8>> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn core_plugin_lifecycle() -> TestResult {
-    let bytes = compile_guest("wasm32-unknown-unknown")?;
-    assert!(is_core_module(&bytes));
-    exercise_plugin(&bytes).await
+    let bytes = core_guest();
+    assert!(is_core_module(bytes));
+    exercise_plugin(bytes).await
+}
+
+pub(crate) fn core_guest() -> &'static [u8] {
+    static GUEST: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    GUEST.get_or_init(|| compile_guest("wasm32-unknown-unknown").unwrap())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -765,6 +765,7 @@ impl SqliteStoragePlugin {
         self.tail_payload(&req.tail.stream, through, req.tail.limit, req.sequence_only)
     }
 
+    #[cfg(any(feature = "desktop", feature = "mobile"))]
     pub(crate) fn raw_kv_namespace(
         &self,
         namespace: &str,

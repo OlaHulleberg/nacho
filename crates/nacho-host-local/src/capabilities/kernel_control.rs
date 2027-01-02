@@ -16,7 +16,9 @@ use nacho_kernel::{BoxFuture, Context, Kernel, KernelError, Manifest, Payload, P
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 use tokio::sync::Semaphore;
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 use tokio::task::JoinSet;
 
 use crate::WasmtimeLoader;
@@ -25,6 +27,7 @@ use nacho_kernel::Caller;
 mod activation;
 pub(crate) use activation::PluginStage;
 mod parallel;
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 mod recovery;
 
 const PLUGIN_ID: &str = "nacho.host.kernel-control";
@@ -35,6 +38,7 @@ const WASM_META_NAMESPACE: &str = "kernel_wasm_meta";
 const DISABLED_KEY: &str = "disabled_plugins";
 
 type PersistedCache = Arc<RwLock<Option<BTreeMap<String, PersistedPluginEntry>>>>;
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 type CompileOutcome = (String, Result<Arc<dyn PluginInstance>, KernelError>);
 type StatusStamp = ((u64, usize, usize, usize), usize);
 
@@ -453,6 +457,7 @@ async fn read_persisted_entries(
     entries
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 async fn sync_persisted_meta_on_boot(
     kernel: &Kernel,
     records: &[StoredWasmRecord],
@@ -487,6 +492,7 @@ async fn delete_persisted_wasm(kernel: &Kernel, cache: &PersistedCache, plugin_i
     remove_persisted_cache(cache, plugin_id);
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 async fn put_persisted_meta(kernel: &Kernel, meta: &PersistedPluginEntry) {
     let Ok(value) = serde_json::to_value(meta) else {
         return;
@@ -542,6 +548,7 @@ fn wasm_parallelism() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 12))
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 fn normalize_stored_record(key: String, mut record: StoredWasmRecord) -> StoredWasmRecord {
     if record.plugin_id != key {
         record.plugin_id = key;
@@ -550,6 +557,7 @@ fn normalize_stored_record(key: String, mut record: StoredWasmRecord) -> StoredW
     record
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 fn fallback_corrupt_record(key: String) -> StoredWasmRecord {
     StoredWasmRecord {
         plugin_id: key,
@@ -560,6 +568,7 @@ fn fallback_corrupt_record(key: String) -> StoredWasmRecord {
     }
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 async fn load_persisted_records(
     kernel: &Kernel,
     storage: Option<&SqliteStoragePlugin>,
@@ -606,7 +615,7 @@ async fn load_persisted_records(
         .collect()
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -616,6 +625,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 pub(crate) async fn apply_persisted_disabled(kernel: &Kernel, startup: Option<&str>) {
     let disabled = load_disabled_set(kernel).await;
     for plugin_id in disabled {
