@@ -17,6 +17,7 @@ impl BootGate {
         self.0.send_replace(true);
     }
 
+    #[cfg(any(feature = "desktop", feature = "mobile"))]
     pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
         self.0.subscribe()
     }

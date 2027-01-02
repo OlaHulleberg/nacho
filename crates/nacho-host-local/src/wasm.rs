@@ -655,4 +655,4 @@ fn trap_to_kernel_err(e: wasmtime::Error) -> KernelError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

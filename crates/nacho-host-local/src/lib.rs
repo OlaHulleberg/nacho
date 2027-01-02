@@ -9,6 +9,8 @@ pub mod client;
 pub mod diagnostics;
 pub mod files;
 mod mcp_http;
+pub mod relay;
+pub use relay::boot_headless_kernel;
 pub mod remote_http;
 pub mod server;
 mod ui_client;

@@ -10,6 +10,10 @@ name = "nacho-host-local"
 path = "src/main.rs"
 required-features = ["desktop"]
 
+[[bin]]
+name = "nacho-headless"
+path = "src/bin/nacho_headless.rs"
+
 [features]
 default = ["desktop"]
 desktop = [
@@ -111,7 +115,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 session-log = { path = "../../plugins/session-log", features = ["native"] }
 sha2 = "0.11"
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["signal"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

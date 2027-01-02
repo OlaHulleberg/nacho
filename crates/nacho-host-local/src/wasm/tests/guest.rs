@@ -45,6 +45,9 @@ impl NachoPlugin for Probe {
                 "Invalid caller, clock, entropy or mount",
             ));
         }
+        if matches!(method, "emit_remote" | "call_remote") {
+            return ctx.call_service("service.relay", method, input);
+        }
         if method == "read" {
             return Payload::json(&STORAGE.get::<String>("event")?);
         }
