@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use nacho_contracts::plugin_abi::{PluginCallReq, PluginRecord, PluginScope};
+use nacho_contracts::relay::RelayError;
 use nacho_kernel::{BoxFuture, Caller, Context, KernelError, Manifest, Payload, PluginInstance};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -21,6 +22,9 @@ pub(crate) const PREFIX: &str = "/internal/plugin/";
 pub(crate) const CALL_PATH: &str = "/internal/plugin/call";
 pub(crate) const EVENT_PATH: &str = "/internal/plugin/event";
 pub(crate) const RECONCILE_PATH: &str = "/internal/plugin/reconcile";
+pub(crate) const RELAY_PREFIX: &str = "/sync/internal/relay/";
+pub(crate) const RELAY_CALL_PATH: &str = "/sync/internal/relay/call";
+pub(crate) const RELAY_EVENT_PATH: &str = "/sync/internal/relay/event";
 const HOP_HEADER: &str = "x-nacho-plugin-hop";
 const MAX_HOPS: u32 = 8;
 const MAX_PENDING: usize = 1024;
@@ -97,9 +101,18 @@ impl From<WireError> for KernelError {
     }
 }
 
+pub(crate) fn relay_error(error: &KernelError) -> RelayError {
+    let wire = WireError::from(error);
+    RelayError {
+        code: wire.code,
+        message: wire.error,
+    }
+}
+
 pub(crate) fn error_response(error: &KernelError) -> Result<Response, KernelError> {
     let status = match error {
         KernelError::ServiceNotFound(_) | KernelError::PluginNotFound(_) => 404,
+        KernelError::Plugin { code, .. } if code == "device_offline" => 404,
         _ => 500,
     };
     json_response(&WireError::from(error), status)
@@ -169,8 +182,8 @@ pub(crate) struct CallBody {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WirePayload {
-    content_type: String,
-    body_base64: String,
+    pub content_type: String,
+    pub body_base64: String,
 }
 
 impl From<Payload> for WirePayload {
@@ -301,6 +314,20 @@ pub(crate) struct EventBody {
     pub events: Vec<WireEvent>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RelayCall {
+    #[serde(default)]
+    pub device_id: Option<String>,
+    pub call: PluginCallReq,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct RelayEvents {
+    #[serde(default)]
+    pub device_id: Option<String>,
+    pub events: Vec<WireEvent>,
+}
+
 #[derive(Default)]
 struct Pending {
     events: VecDeque<Event>,
@@ -390,26 +417,38 @@ struct Target {
 impl Target {
     async fn relay(&self, events: Vec<Event>) {
         let hop = events.iter().map(|event| event.hop).max().unwrap_or(0);
-        let body = EventBody {
-            plugin_id: self.record.plugin_id.clone(),
-            sha256: self.record.sha256.clone(),
-            events: events
-                .into_iter()
-                .map(|event| WireEvent {
-                    topic: event.topic,
-                    payload: Payload {
-                        content_type: format!("{}{RELAYED}", event.payload.content_type),
-                        body: event.payload.body,
-                    }
-                    .into(),
-                })
-                .collect(),
-        };
-        let target = object(&self.record.plugin_id);
-        let send = post::<Value>(&self.env, &target, EVENT_PATH, &body);
-        if let Err(error) = with_hop(hop, send).await {
-            worker::console_warn!("Event relay to {} failed: {}", target, error);
+        let events = events
+            .into_iter()
+            .map(|event| WireEvent {
+                topic: event.topic,
+                payload: Payload {
+                    content_type: format!("{}{RELAYED}", event.payload.content_type),
+                    body: event.payload.body,
+                }
+                .into(),
+            })
+            .collect();
+        if let Err(error) = with_hop(hop, self.send_events(events)).await {
+            let id = &self.record.plugin_id;
+            worker::console_warn!("Event relay to {} failed: {}", id, error);
         }
+    }
+
+    async fn send_events(&self, events: Vec<WireEvent>) -> Result<Value, KernelError> {
+        let record = &self.record;
+        if record.scope == PluginScope::Client {
+            let body = RelayEvents {
+                device_id: record.device_id.clone(),
+                events,
+            };
+            return post(&self.env, account::edge::OBJECT, RELAY_EVENT_PATH, &body).await;
+        }
+        let body = EventBody {
+            plugin_id: record.plugin_id.clone(),
+            sha256: record.sha256.clone(),
+            events,
+        };
+        post(&self.env, &object(&record.plugin_id), EVENT_PATH, &body).await
     }
 }
 
@@ -444,7 +483,7 @@ impl PluginInstance for RemotePlugin {
             for service in &record.provides {
                 ctx.provide_service(service.clone())?;
             }
-            if record.scope == PluginScope::Singleton {
+            if matches!(record.scope, PluginScope::Singleton | PluginScope::Client) {
                 for topic in &record.events {
                     ctx.subscribe(topic.clone())?;
                 }
@@ -467,17 +506,20 @@ impl PluginInstance for RemotePlugin {
     ) -> BoxFuture<'a, Result<Payload, KernelError>> {
         Box::pin(async move {
             let record = &self.target.record;
-            if record.scope != PluginScope::Singleton {
-                return Err(KernelError::plugin(
-                    "device_offline",
-                    format!("{} runs on a device that is not connected", record.plugin_id),
-                ));
-            }
+            let env = &self.target.env;
             let mut body = CallBody::new(&record.plugin_id, (service, method), input);
+            if record.scope == PluginScope::Client {
+                let body = RelayCall {
+                    device_id: record.device_id.clone(),
+                    call: body.call,
+                };
+                return post::<WirePayload>(env, account::edge::OBJECT, RELAY_CALL_PATH, &body)
+                    .await?
+                    .try_into();
+            }
             body.caller = caller.clone();
             body.sha256 = Some(record.sha256.clone());
-            body.send(&self.target.env, &object(&record.plugin_id))
-                .await
+            body.send(env, &object(&record.plugin_id)).await
         })
     }
 

@@ -284,7 +284,7 @@ fn is_ui_path(path: &str) -> bool {
 
 #[cfg(target_arch = "wasm32")]
 fn object_name(path: &str) -> Option<&str> {
-    if path.starts_with("/sync/") {
+    if path.starts_with("/sync/") || path == "/devices/ws" || path.starts_with("/devices/plugins/") {
         return Some(account::edge::OBJECT);
     }
     if is_ui_path(path) {
@@ -379,7 +379,7 @@ async fn fetch(req: Request, env: Env, _ctx: WorkerContext) -> worker::Result<Re
                 "pool_revisions_v1", "boat_inventory_v1", "pool_busy_v1",
                 "account_sync_v1", "pairing_challenge_v1", "account_watch_v1", "turn_watch_v1",
                 "pause_resume_updates_v1","cloud_updates_v1", "git_smart_http_v1", "cloud_decisions_v1",
-                "integration_settings_v1", "followups_push_v1"
+                "integration_settings_v1", "followups_push_v1", "device_relay_v1"
             ],
             "worker_api": WORKER_API_VERSION,
             "release": release(),
@@ -1681,9 +1681,12 @@ impl DurableObject for NachoSessionDo {
 
     async fn websocket_message(
         &self,
-        _ws: worker::WebSocket,
-        _message: worker::WebSocketIncomingMessage,
+        ws: worker::WebSocket,
+        message: worker::WebSocketIncomingMessage,
     ) -> worker::Result<()> {
+        if self.role() == Role::Account {
+            account::relay::on_message(self.state.as_ref(), &self.env, ws, message);
+        }
         Ok(())
     }
 
@@ -1694,15 +1697,21 @@ impl DurableObject for NachoSessionDo {
         reason: String,
         _was_clean: bool,
     ) -> worker::Result<()> {
+        if self.role() == Role::Account {
+            account::relay::on_close(&ws);
+        }
         let _ = ws.close(Some(code as u16), Some(reason));
         Ok(())
     }
 
     async fn websocket_error(
         &self,
-        _ws: worker::WebSocket,
+        ws: worker::WebSocket,
         _error: worker::Error,
     ) -> worker::Result<()> {
+        if self.role() == Role::Account {
+            account::relay::on_close(&ws);
+        }
         Ok(())
     }
 

@@ -1,5 +1,5 @@
 use super::{Db, Failure, INVALID, Result, STORAGE, flag, valid_key};
-use nacho_contracts::plugin_abi::PluginRecord;
+use nacho_contracts::plugin_abi::{PluginRecord, PluginScope};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -60,16 +60,24 @@ impl Db {
         if known == Some(rev) {
             return Ok(json!({"rev": rev, "unchanged": true}));
         }
-        let plugins = self
-            .rows(
-                "SELECT plugin_id,version,sha256,size_bytes,scope,provides,requires,events,enabled,device_id
-                 FROM plugins ORDER BY plugin_id",
-                vec![],
-            )?
-            .into_iter()
-            .map(decode)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"rev": rev, "plugins": plugins}))
+        Ok(json!({"rev": rev, "plugins": self.plugin_records()?}))
+    }
+
+    fn plugin_records(&self) -> Result<Vec<PluginRecord>> {
+        self.rows(
+            "SELECT plugin_id,version,sha256,size_bytes,scope,provides,requires,events,enabled,device_id
+             FROM plugins ORDER BY plugin_id",
+            vec![],
+        )?
+        .into_iter()
+        .map(decode)
+        .collect()
+    }
+
+    pub fn client_plugins(&self) -> Result<Vec<PluginRecord>> {
+        let mut records = self.plugin_records()?;
+        records.retain(|record| record.enabled && record.scope == PluginScope::Client);
+        Ok(records)
     }
 
     pub fn upsert_plugins(&self, input: Upsert, now: i64) -> Result<Value> {
