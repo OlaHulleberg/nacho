@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
-use nacho_kernel::dispatch::{DEFAULT_STANDARD_TIMEOUT, in_plugin_scope};
+use nacho_kernel::dispatch::{DEFAULT_STANDARD_TIMEOUT, DispatchScope, in_plugin_scope};
 use nacho_kernel::{
     BoxFuture, Caller, CallerPolicy, Context, InterceptOutcome, KernelError, Manifest, Payload,
     PluginInstance, PluginLoader,
@@ -58,7 +58,8 @@ impl HostState {
     where
         F: Future<Output = Result<Payload, KernelError>> + Send + 'static,
     {
-        let mut task = AbortOnDrop(tokio::spawn(call));
+        let scope = DispatchScope::capture();
+        let mut task = AbortOnDrop(tokio::spawn(scope.run(call)));
         let joined = std::future::poll_fn(|cx| {
             let result = std::pin::Pin::new(&mut task.0).poll(cx);
             if result.is_pending() {
