@@ -1,10 +1,13 @@
+#[cfg(feature = "desktop")]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(feature = "desktop")]
 use std::path::PathBuf;
 
-use nacho_host_local::{
-    boot_full_kernel_with_options, init_tracing_default, serve_stdio, serve_with_token,
-};
+#[cfg(feature = "desktop")]
+use nacho_host_local::{boot_full_kernel_with_options, serve_stdio, serve_with_token};
+use nacho_host_local::{init_tracing_default, relay};
 
+#[cfg(feature = "desktop")]
 struct ServeOptions {
     host: IpAddr,
     port: u16,
@@ -18,6 +21,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing_default();
 
     let args: Vec<String> = std::env::args().collect();
+    if relay::is_headless_invocation(&args[1..]) {
+        return relay::run_cli(&args[1..]).await;
+    }
     let bin = args
         .first()
         .map(String::as_str)
@@ -28,7 +34,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     match command.as_str() {
+        "-h" | "--help" => print_usage(bin),
+        #[cfg(feature = "desktop")]
         "serve" => run_serve(&args[2..]).await?,
+        #[cfg(feature = "desktop")]
         "acp" => run_acp(&args[2..]).await?,
         other => {
             eprintln!("Unknown subcommand: {other}");
@@ -41,11 +50,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn print_usage(bin: &str) {
-    eprintln!(
-        "Usage:\n  {bin} serve [--host 127.0.0.1] [--port 7420] [--db path] [--token secret] [--safe-mode]\n  {bin} acp [--db path] [--safe-mode]"
+    println!("Usage:\n  {bin} relay [OPTIONS]\n  {bin} --headless [OPTIONS]");
+    #[cfg(feature = "desktop")]
+    println!(
+        "  {bin} serve [--host 127.0.0.1] [--port 7420] [--db path] [--token secret] [--safe-mode]\n  {bin} acp [--db path] [--safe-mode]"
     );
+    println!("Run '{bin} relay --help' for relay options.");
 }
 
+#[cfg(feature = "desktop")]
 async fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let options = parse_options(args)?;
     let (kernel, rpc) =
@@ -61,6 +74,7 @@ async fn run_serve(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 async fn run_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let options = parse_options(args)?;
     let (kernel, rpc) =
@@ -69,6 +83,7 @@ async fn run_acp(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[cfg(feature = "desktop")]
 fn parse_options(args: &[String]) -> Result<ServeOptions, Box<dyn std::error::Error>> {
     let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
     let mut port = 7420_u16;

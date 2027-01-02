@@ -22,7 +22,9 @@ use crate::WasmtimeLoader;
 use crate::capabilities::{KernelControlPlugin, LocalHttpPlugin, LocalTimerPlugin};
 
 mod bridge;
+mod cli;
 use bridge::{Outbound, RelayBridgePlugin, Reply};
+pub use cli::{is_headless_invocation, run_cli};
 #[cfg(test)]
 mod tests;
 
