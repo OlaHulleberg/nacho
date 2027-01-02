@@ -8,11 +8,6 @@ description = "Local Wasmtime host runtime for Nacho with live WASM Component ho
 [[bin]]
 name = "nacho-host-local"
 path = "src/main.rs"
-required-features = ["desktop"]
-
-[[bin]]
-name = "nacho-headless"
-path = "src/bin/nacho_headless.rs"
 
 [features]
 default = ["desktop"]

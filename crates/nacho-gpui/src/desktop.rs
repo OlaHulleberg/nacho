@@ -32,7 +32,24 @@ fn restore_appimage_cwd() {
 pub fn run() {
     restore_appimage_cwd();
     nacho_host_local::init_tracing_default();
-    let launch_mode = parse_launch_args(std::env::args().skip(1));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if nacho_host_local::relay::is_headless_invocation(&args) {
+        if let Err(error) = run_headless(&args) {
+            eprintln!("Relay failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    run_gui(args.into_iter());
+}
+
+fn run_headless(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    runtime.block_on(nacho_host_local::relay::run_cli(args))
+}
+
+fn run_gui(args: impl Iterator<Item = String>) {
+    let launch_mode = parse_launch_args(args);
     let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

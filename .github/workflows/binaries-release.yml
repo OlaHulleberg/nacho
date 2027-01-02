@@ -57,16 +57,16 @@ jobs:
         arch: [x86_64, aarch64]
     runs-on: ${{ matrix.arch == 'x86_64' && 'ubuntu-latest' || 'ubuntu-24.04-arm' }}
     env:
-      OUT: nacho-headless-linux-${{ matrix.arch }}
+      OUT: nacho-linux-${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: headless-${{ matrix.arch }}
       - run: |
-          cargo build --release --locked -p nacho-host-local --no-default-features --bin nacho-headless
-          install -s target/release/nacho-headless "$OUT"
-          "./$OUT" --help | grep -F "nacho-headless relay"
+          cargo build --release --locked -p nacho-host-local --no-default-features --bin nacho-host-local
+          install -s target/release/nacho-host-local "$OUT"
+          "./$OUT" relay --help | grep -F "relay"
       - uses: actions/upload-artifact@v7
         with: {name: '${{ env.OUT }}', path: '${{ env.OUT }}'}
   publish:
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/download-artifact@v8
         with: {pattern: nacho-workspaced-linux-*, merge-multiple: true, path: owner}
       - uses: actions/download-artifact@v8
-        with: {pattern: nacho-headless-linux-*, merge-multiple: true, path: headless}
+        with: {pattern: nacho-linux-*, merge-multiple: true, path: headless}
       - working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
@@ -117,7 +117,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum nacho-headless-linux-{aarch64,x86_64} > SHA256SUMS
+          sha256sum nacho-linux-{aarch64,x86_64} > SHA256SUMS
           if gh release view headless-latest >/dev/null 2>&1; then
             gh release upload headless-latest ./* --clobber
           else
